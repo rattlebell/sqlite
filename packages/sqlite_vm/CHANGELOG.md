@@ -68,11 +68,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - let a connection set what a PRAGMA sets (#74)
   - `MachineSettings` has the new field `is_query_only`. `false` keeps what it did.
 - leave the encoding open until the first table (#NN)
-  - A database gets its encoding with the first `HeaderField::SchemaFormat` that a program writes, as that of the
-    program, and no longer with its first page. Until then `Machine::change_new_database` changes it.
+  - A database gets its encoding with the new `HeaderField::TextEncoding`, and no longer with its first page. So a program
+    that makes the first table writes that beside `HeaderField::SchemaFormat`. It reads as 0 while the encoding is open.
+  - Until then the new `Machine::set_open_encodings` changes the encoding of every database that has none in its header.
   - A program over an empty database fails with `VmError::EncodingDiffers` where its encoding is not the one that the
     database would get. It ran in any.
-  - `HeaderField` has the new variant `TextEncoding`, 0 while the encoding is open.
 
 ### Features
 

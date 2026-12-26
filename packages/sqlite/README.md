@@ -223,7 +223,9 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
   they fail with it too.
 - **What the connection may, the file may**: the one of a connection that only reads is attached to be read. It comes
   through `Settings::vfs`, a new one gets the encoding of the main one, and one with another encoding is refused, as in
-  SQLite. Without `Flag::AttachCreate` no file is created, and without `Flag::AttachWrite` none is written.
+  SQLite. One that gets another encoding later, from another connection, is in the way of the statements that name it,
+  where SQLite then refuses every statement over a schema. Without `Flag::AttachCreate` no file is created, and without
+  `Flag::AttachWrite` none is written.
 - **A name is a path**, also one that begins with `file:`, until `Settings::attaches_uris` is on.
 - Where the program sets `cache_bytes`, `synchronous`, and what else holds for each database, it holds for one that is
   attached later too. The journal mode is that of the file.
@@ -558,7 +560,8 @@ Each changes the same setting as the field of `Settings` for it. These have an a
   setting for all.
 - `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
 - `encoding` never changes that of a file that had a table once. SQLite takes another one there where every table was
-  dropped and it has read that, and then no longer reads what it writes.
+  dropped and it has read that, and then no longer reads what it writes. Beside an attached file of that kind it changes
+  nothing either, where SQLite takes the other one for the main database and cannot read the attached one any more.
 
 There is no table-valued function of a PRAGMA, such as `pragma_table_info`.
 

@@ -68,8 +68,25 @@ struct KnownSchemas {
     with_old_tables: BTreeSet<DatabaseId>,
     /// Those whose statistics are still to be read: the schema was read, or ANALYZE wrote new ones.
     without_statistics: BTreeSet<DatabaseId>,
-    /// Whether a row of one was read once, behind which the encoding stays. `DBFLAG_EncodingFixed` of SQLite
+    /// Whether a row of one was read once, or a header that names an encoding, behind which that of the connection stays.
+    /// `DBFLAG_EncodingFixed`, which SQLite sets for a row alone.
     is_encoding_known: bool,
+}
+
+/// What `Schemas::read_outdated_in_reach` found.
+pub(crate) struct Reread {
+    /// Whether a schema was not that of now.
+    pub(crate) is_any_outdated: bool,
+    /// The failure of a database that has another encoding than the main one by now, whose schema stays unknown. What a
+    /// text names can be there.
+    pub(crate) other_encoding: Option<CompileFailure>,
+}
+
+/// What stands in a database of its schema.
+struct FetchedSchema {
+    rows: SchemaRows,
+    /// Whether its header names the encoding, also where every table is gone.
+    names_encoding: bool,
 }
 
 impl Schemas {
@@ -131,7 +148,7 @@ impl Schemas {
         !known.old.is_empty() || (!is_within_statement && is_one_waiting)
     }
 
-    /// Whether a row of one was read before, so that the encoding of the texts is settled.
+    /// Whether what was read of one before settles the encoding of the texts.
     pub(crate) fn is_encoding_known(&self) -> bool {
         self.known.lock().is_encoding_known
     }
@@ -156,10 +173,10 @@ impl Schemas {
         answer
     }
 
-    /// Reads a schema that a statement is changing, within that statement. It stays noted as old where it cannot be
-    /// read, since the failure undoes the change. The handles of its virtual tables stay, since the machine ends that
-    /// of each table which the statement drops or renames.
-    pub(crate) fn read_changed(
+    /// Reads a schema that the statement at hand changes, or that of a database which it attaches. It stays noted as old
+    /// where it cannot be read. The handles of its virtual tables stay: the machine ends that of each table which the
+    /// statement drops or renames, and a database that was attached right now has none.
+    pub(crate) fn read_now(
         &self,
         database: DatabaseId,
         reading: SchemaReading,
@@ -167,16 +184,6 @@ impl Schemas {
     ) -> Result<(), CompileFailure> {
         self.known.lock().note_old(database, reading);
         self.read(database, reading, runner)
-    }
-
-    /// Reads the schema of a database that was attached right now. It stays noted as old where it cannot be read.
-    pub(crate) fn read_attached(
-        &self,
-        database: DatabaseId,
-        runner: &mut dyn RunProgram,
-    ) -> Result<(), CompileFailure> {
-        self.note_old([database], SchemaReading::Attached);
-        self.read(database, SchemaReading::Attached, runner)
     }
 
     /// Reads those of `databases` that are noted as old or whose cookie is not the one that the state has, and answers
@@ -200,20 +207,25 @@ impl Schemas {
     /// The same for every database, behind a text that is refused already. That stays the answer where a database is
     /// out of reach, but for a schema that is damaged. One behind the lock of another connection is noted, so that the
     /// next text tries again.
-    pub(crate) fn read_outdated_in_reach(&self, runner: &mut dyn RunProgram) -> Result<bool, CompileFailure> {
-        let mut is_any_outdated = false;
+    pub(crate) fn read_outdated_in_reach(&self, runner: &mut dyn RunProgram) -> Result<Reread, CompileFailure> {
+        let mut reread = Reread { is_any_outdated: false, other_encoding: None };
         for database in self.databases() {
-            if !self.is_outdated(database, runner).unwrap_or(false) {
-                continue;
+            match self.is_outdated(database, runner) {
+                Ok(true) => (),
+                Err(failure) if matches!(failure.machine_error(), Some(VmError::EncodingDiffers)) => {
+                    reread.other_encoding = Some(failure);
+                    continue;
+                }
+                Ok(false) | Err(_) => continue,
             }
-            is_any_outdated = true;
+            reread.is_any_outdated = true;
             self.note_old([database], SchemaReading::Anew);
             match self.read(database, SchemaReading::Anew, runner) {
                 Err(failure) if !failure.is_busy() => return Err(failure),
                 _ => (),
             }
         }
-        Ok(is_any_outdated)
+        Ok(reread)
     }
 
     /// Whether the schema of a database is not the one that the state has.
@@ -227,7 +239,7 @@ impl Schemas {
         let state = self.state.get();
         let mut cookie = None;
         let ran = runner.run(header_program(state.encoding, database)?, &mut |row| {
-            cookie = header_of(row, state.encoding).map(|(header, _)| header.cookie);
+            cookie = header_of(row, state.encoding).map(|header| header.schema.cookie);
             Ok(())
         });
         match ran {
@@ -268,9 +280,9 @@ impl Schemas {
             self.state.replace(CompilerState::empty_temporary)
         } else {
             let opened = known.opened().clone();
-            let rows = fetch_schema(&state, database, runner)?;
+            let FetchedSchema { rows, names_encoding } = fetch_schema(&state, database, runner)?;
             // Also where a row is malformed.
-            self.known.lock().is_encoding_known |= !rows.rows().is_empty();
+            self.known.lock().is_encoding_known |= names_encoding || !rows.rows().is_empty();
             let is_within_statement =
                 runner.is_within_statement() || matches!(reading, SchemaReading::NewRows | SchemaReading::AllRows);
             let origin = TextOrigin::Stored { is_within_statement };
@@ -373,7 +385,7 @@ fn fetch_schema(
     state: &CompilerState,
     database: DatabaseId,
     runner: &mut dyn RunProgram,
-) -> Result<SchemaRows, CompileFailure> {
+) -> Result<FetchedSchema, CompileFailure> {
     if database != DatabaseId::MAIN {
         return fetch_schema_in(state.encoding, state, database, runner);
     }
@@ -385,13 +397,14 @@ fn fetch_schema_in(
     state: &CompilerState,
     database: DatabaseId,
     runner: &mut dyn RunProgram,
-) -> Result<SchemaRows, CompileFailure> {
+) -> Result<FetchedSchema, CompileFailure> {
     let is_within_statement = runner.is_within_statement();
-    let (mut rows, mut refusal, mut budget) = (None, None, RowBudget::new(state.limits.schema_bytes));
+    let (mut fetched, mut refusal, mut budget) = (None, None, RowBudget::new(state.limits.schema_bytes));
     let ran = runner.run(schema_program(encoding, database)?, &mut |row| {
-        let Some(rows) = &mut rows else {
-            let (header, page_size) = header_of(row, encoding).ok_or(VmError::DamagedSchema)?;
-            rows = Some(SchemaRows::new(header, page_size));
+        let Some(FetchedSchema { rows, .. }) = &mut fetched else {
+            let header = header_of(row, encoding).ok_or(VmError::DamagedSchema)?;
+            let rows = SchemaRows::new(header.schema, header.page_size);
+            fetched = Some(FetchedSchema { rows, names_encoding: header.names_encoding });
             return Ok(());
         };
         spend_schema_row(&mut budget, row)?;
@@ -409,7 +422,7 @@ fn fetch_schema_in(
         return Err(refusal.into());
     }
     ran?;
-    Ok(rows.ok_or(VmError::DamagedSchema)?)
+    Ok(fetched.ok_or(VmError::DamagedSchema)?)
 }
 
 /// Whether every column behind the rowid is NULL.
