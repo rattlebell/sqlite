@@ -34,6 +34,8 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 - keep a large journal of a temporary database in a temporary file (#67)
   - The journal of `Pager::open_temporary` and the pages its savepoints need leave memory past 64 KiB each, for files of
     `Vfs::open_temporary`, so that the memory of a transaction stays bounded and the file system sees all it takes.
+- compare and copy a budget for locks (#67)
+  - `LockBudget` has `Debug`, `Clone`, and the lawful `Eq`, `Ord`, and `Hash`.
 
 ## 0.1.0
 
