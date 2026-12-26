@@ -10,9 +10,9 @@ use rattlebell__sqlite_pager::{
     CheckpointMode, CheckpointOutcome, JournalMode, Pager, PagerError, PagerSettings, Patience, Synchronous,
     TransactionState, Waiting, WriteIntent,
 };
-use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, SharedVfs, Vfs, VfsErrorKind};
+use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, SharedMemory, SharedVfs, Vfs, VfsErrorKind};
 use sqlite_test_support::files::{plant_file, read_file};
-use sqlite_test_support::logs::{join_index, CHECKPOINT_MODES, MARK_LOCKS};
+use sqlite_test_support::logs::{join_index, CHECKPOINT_MODES, DATABASE_LOCK, MARK_LOCKS, WRITE_LOCK};
 use sqlite_test_support::pages::page;
 use sqlite_test_support::watched_vfs::{
     files_without_write, interrupt_every_call, refuse_every_call, Interlude, Refusal, WatchedVfs,
@@ -31,6 +31,8 @@ pub fn run() {
     check_snapshots();
     check_two_writers();
     check_marks_that_others_hold();
+    check_marks_that_others_take();
+    check_locks_behind_writers_without_change();
     check_writers_without_change();
     check_automatic_checkpoint_beside_a_reader();
     check_checkpoints_that_wait();
@@ -167,26 +169,63 @@ fn check_two_writers() {
     assert_eq!(read_once(&mut second), vec![10, 20, 30]);
 }
 
-/// The first change of a transaction that read the database file alone needs a read mark. Others who take all of them
-/// before any call of that change refuse it, also once it has started the log anew. The transaction has changed nothing
-/// then, and goes on once they are gone, or ends as any other.
+/// Three pages of the marks 1, 20, and 3, whose log has one frame that the database file has too, so that a transaction
+/// begins on that file alone. With it the pager that wrote them, and the index as one more program has it.
+fn copied_database() -> (MemoryVfs, Pager, SharedMemory) {
+    let vfs = logged_database(3);
+    let mut other = open_plain(&vfs);
+    commit_and_end(&mut other, &[(2, 20)]);
+    assert_eq!(other.checkpoint(CheckpointMode::Passive), outcome(false, 1, 1));
+    let shared: SharedVfs = Arc::new(vfs.clone());
+    let index = join_index(&shared, DATABASE);
+    (vfs, other, index)
+}
+
+/// A transaction that reads the database file alone needs a read mark before it writes. Others who hold all of them
+/// refuse its begin, before anything can change, and leave it what it was. It goes through once they are gone.
 fn check_marks_that_others_hold() {
+    for (intent, reads_first) in INTENTS.into_iter().flat_map(|intent| [(intent, false), (intent, true)]) {
+        let context = (intent, reads_first);
+        let (vfs, mut other, mut holder) = copied_database();
+        assert_eq!(holder.try_lock(MARK_LOCKS, LockKind::Exclusive), Ok(true));
+        let mut pager = open_plain(&vfs);
+        if reads_first {
+            pager.begin_read().unwrap();
+        }
+        let before = pager.transaction();
+        for _ in 0..2 {
+            assert_eq!(pager.begin_write(intent), Err(PagerError::Protocol), "{:?}", context);
+            assert_eq!(pager.transaction(), before, "{:?}", context);
+            if reads_first {
+                assert_eq!(marks(&mut pager), vec![1, 20, 3], "{:?}", context);
+            }
+            // The right to write is free again.
+            assert_eq!(holder.try_lock(WRITE_LOCK, LockKind::Exclusive), Ok(true), "{:?}", context);
+            holder.unlock(WRITE_LOCK).unwrap();
+        }
+        holder.unlock(MARK_LOCKS).unwrap();
+        assert_eq!(pager.begin_write(intent), Ok(()), "{:?}", context);
+        fill(&mut pager, 2, 21);
+        pager.commit().unwrap();
+        pager.end_read().unwrap();
+        assert_eq!((read_once(&mut other), read_once(&mut pager)), (vec![1, 21, 3], vec![1, 21, 3]), "{:?}", context);
+        assert_eq!(stored_marks(&crash_of_program(&vfs)), vec![1, 21, 3], "{:?}", context);
+    }
+}
+
+/// Once a transaction may write, others who take the marks they can get before any call of its first change refuse
+/// nothing, whether the log starts anew or not.
+fn check_marks_that_others_take() {
     for (intent, reads_first, commits) in INTENTS.into_iter().flat_map(|intent| {
         [(false, false), (false, true), (true, false), (true, true)]
             .map(|(reads_first, commits)| (intent, reads_first, commits))
     }) {
-        // The frames of the log at each refusal: none once it was started anew.
+        // The frames of the log behind each first change: none where it starts anew.
         let mut frame_counts = BTreeSet::new();
         interrupt_every_call(|call| {
             let context = (intent, reads_first, commits, call);
-            let vfs = logged_database(3);
-            let mut other = open_plain(&vfs);
-            commit_and_end(&mut other, &[(2, 20)]);
-            assert_eq!(other.checkpoint(CheckpointMode::Passive), outcome(false, 1, 1));
-            let shared: SharedVfs = Arc::new(vfs.clone());
-            let holder = join_index(&shared, DATABASE);
-            let holder = Arc::new(Mutex::new((holder, false)));
-
+            let (vfs, mut other, holder) = copied_database();
+            let holder = Arc::new(Mutex::new(holder));
             let watched = WatchedVfs::new(vfs.clone());
             let mut pager = open_with(watched.clone(), OpenMode::ReadWrite, plain());
             if reads_first {
@@ -195,44 +234,56 @@ fn check_marks_that_others_hold() {
             pager.begin_write(intent).unwrap();
             let taker = holder.clone();
             let take: Interlude = Box::new(move || {
-                let (memory, is_held) = &mut *taker.lock().unwrap();
-                *is_held = memory.try_lock(MARK_LOCKS, LockKind::Exclusive).unwrap();
+                let mut index = taker.lock().unwrap();
+                for lock in MARK_LOCKS {
+                    index.try_lock(lock..lock + 1, LockKind::Exclusive).unwrap();
+                }
             });
             watched.interrupt(vec![(call, take)]);
-            let answer = try_fill(&mut pager, 2, 21);
+            assert_eq!(try_fill(&mut pager, 2, 21), Ok(()), "{:?}", context);
             let is_reached = watched.lift_interludes();
-            let (holder, is_held) = &mut *holder.lock().unwrap();
-            assert_eq!(answer, if *is_held { Err(PagerError::Protocol) } else { Ok(()) }, "{:?}", context);
-            if !*is_held {
-                return is_reached;
-            }
-
             frame_counts.insert(pager.log_frame_count());
-            for _ in 0..2 {
-                assert_eq!(pager.transaction(), TransactionState::Write, "{:?}", context);
-                assert_eq!(pager.open_savepoint(), Ok(0), "{:?}", context);
-                assert_eq!(marks(&mut pager), vec![1, 20, 3], "{:?}", context);
-                assert_eq!(try_fill(&mut pager, 2, 21), Err(PagerError::Protocol), "{:?}", context);
-                assert_eq!((pager.rollback_to_savepoint(0), pager.release_savepoint(0)), (Ok(()), Ok(())));
-            }
+
+            // The marks stay with the others until the end.
             let expected = if commits {
-                holder.unlock(MARK_LOCKS).unwrap();
-                fill(&mut pager, 2, 21);
-                pager.commit().unwrap();
+                assert_eq!(pager.commit(), Ok(()), "{:?}", context);
                 vec![1, 21, 3]
             } else {
                 assert_eq!((pager.rollback(), pager.transaction()), (Ok(()), TransactionState::Read), "{:?}", context);
                 assert_eq!(marks(&mut pager), vec![1, 20, 3], "{:?}", context);
-                holder.unlock(MARK_LOCKS).unwrap();
-                commit(&mut pager, &[(3, 30)]).unwrap();
+                assert_eq!(commit(&mut pager, &[(3, 30)]), Ok(()), "{:?}", context);
                 vec![1, 20, 30]
             };
+            assert_eq!(marks(&mut pager), expected, "{:?}", context);
             pager.end_read().unwrap();
+            holder.lock().unwrap().unlock(MARK_LOCKS).unwrap();
             assert_eq!((read_once(&mut other), read_once(&mut pager)), (expected.clone(), expected.clone()));
             assert_eq!(stored_marks(&crash_of_program(&vfs)), expected, "{:?}", context);
             is_reached
         });
         assert_eq!(frame_counts, BTreeSet::from([Some(0), Some(1)]), "{:?}", (intent, reads_first, commits));
+    }
+}
+
+/// A transaction that took the right to write and changed nothing keeps no lock but that of a reader, and leaves the
+/// log as it was.
+fn check_locks_behind_writers_without_change() {
+    let ends: [fn(&mut Pager) -> Result<(), PagerError>; 3] = [Pager::commit, Pager::rollback, Pager::end_read];
+    for (end, intent) in ends.into_iter().flat_map(|end| INTENTS.map(|intent| (end, intent))) {
+        let (vfs, mut other, mut index) = copied_database();
+        let log = read_file(&vfs, WAL);
+        let mut pager = open_plain(&vfs);
+        pager.begin_write(intent).unwrap();
+        end(&mut pager).unwrap();
+        let is_reading = pager.transaction() == TransactionState::Read;
+        for lock in 0..MARK_LOCKS.end {
+            let is_free = index.try_lock(lock..lock + 1, LockKind::Exclusive).unwrap();
+            assert_eq!(is_free, !(is_reading && DATABASE_LOCK.contains(&lock)), "{:?}", (intent, is_reading, lock));
+        }
+        index.unlock(0..MARK_LOCKS.end).unwrap();
+        assert_eq!((pager.log_frame_count(), read_file(&vfs, WAL) == log), (Some(1), true));
+        pager.end_read().unwrap();
+        assert_eq!((read_once(&mut other), other.log_frame_count()), (vec![1, 20, 3], Some(1)));
     }
 }
 
