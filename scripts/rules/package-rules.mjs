@@ -117,6 +117,7 @@ const packageModules = {
     'core::row_budget': [],
     'core::statement_cache': [],
     'core::transaction_end': [],
+    backup: ['connection', 'engine', 'error'],
     connection: ['engine', 'error', 'flags', 'limits', 'settings'],
     definitions: ['connection', 'error'],
     engine: ['core', 'error', 'flags', 'limits', 'settings'],

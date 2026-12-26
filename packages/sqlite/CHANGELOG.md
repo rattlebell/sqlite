@@ -31,3 +31,8 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     out again. They get and give UTF-8, whatever the encoding of the database is.
   - `Connection::set_authorizer` has a closure asked for each access of a statement as it is prepared.
   - The types that these name are exported, such as `FunctionDefinition`, `Module`, `HostStatement`, and `Access`.
+- copy a whole database into another one, into bytes, and out of them (#NN)
+  - `Backup` puts a database of one connection in place of that of another one, in steps or at once with `run`, while
+    others go on to use the source. The destination stays the old database until the last step.
+  - `Connection::serialize` gives the bytes that the file of a database would have, and `DatabasePlace::Image` opens a
+    database in memory that begins as such bytes.

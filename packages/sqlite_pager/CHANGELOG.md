@@ -45,6 +45,8 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
     transaction has changed a page. Until it has, `Pager::change_settings` changes its journal mode, its `synchronous`,
     and its `auto_checkpoint_frames` too.
   - `Pager::last_geometry` tells the size of the pages outside of a transaction, without a look at the file.
+- open a database that begins as bytes (#NN)
+  - `Pager::open_image` opens it over a file that no path names, out of WAL mode where its header names that.
 
 ## 0.1.0
 
