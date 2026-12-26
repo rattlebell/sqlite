@@ -281,8 +281,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - What is wrong with the values in constant rows of VALUES, such as `row value misused`, goes before any other fault
     of the statement, also in an UPDATE, a DELETE, an INSERT, and an ATTACH, since SQLite computes such rows while it
     parses. So it is reported too where nothing needs the rows, as in
-    `SELECT 0 AND (VALUES (1), ((1, 1) = (1, 2, 3)))`, which was taken. Of several such faults the first row decides. The
-    fault of a constant operand, as in `1 + (1, 2)`, goes behind any other one instead.
+    `SELECT 0 AND (VALUES (1), ((1, 1) = (1, 2, 3)))`, which was taken. Of several such faults the first row decides.
   - In `(abs(x) IS b) + abs(y)`, where neither x nor y is there and b is a column, x is reported. It was y.
   - ALTER TABLE looks at the WHERE, each ON, and the ON CONFLICT of a step in a trigger as at expressions of their own.
     Only the values of an UPDATE stand in a query.

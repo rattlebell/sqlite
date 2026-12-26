@@ -400,7 +400,10 @@ limit. Beside them:
   DEFAULT that REPLACE needs and that cannot be computed. SQLite decides by the order in which it writes code, so it can
   report the other one: it writes a constant row value last, as in `WHERE (1, 2)`, and of two faults that it finds as it
   writes the query of an UPDATE with a FROM clause it reports the last one. Behind a fault in that query it also reports
-  what a CHECK, an index, or a generated column of the target gets wrong, which is left to the planner here.
+  what a CHECK, an index, or a generated column of the target gets wrong, which is left to the planner here. In constant
+  rows of VALUES the first wrong row goes before any other fault here, and in SQLite too where a value or a call in it is
+  wrong. A constant operand SQLite writes last there as well: `INSERT INTO absent VALUES (1), (1 + (1, 2))` is
+  `row value misused` here and `no such table: absent` there.
 - **The order of ANALYZE and REINDEX.** Both go through a database table by table in the order that the hash table of
   SQLite has once it has read the schema. The rowids in `sqlite_stat1`, the questions to the authorizer, and the first
   of several unique indexes that fail follow it. A connection of SQLite that dropped a table since can have another order
