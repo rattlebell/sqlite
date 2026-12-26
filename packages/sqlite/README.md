@@ -265,21 +265,21 @@ fn back_up(shop: &Connection, copy: &mut Connection) -> Result<(), Error> {
 - A destination within a transaction that SQL began is refused, and so is one in WAL mode whose pages have another size.
   Behind a DETACH of the source each step fails, where SQLite refuses the DETACH.
 
-`serialize` gives the bytes that the file of a database would have, also of one in memory, and `DatabasePlace::Image`
-opens such bytes as a database in memory:
+`serialize` gives the bytes that the file of a database would have, also of one in memory, and `Settings::image` opens
+such bytes as a database in memory:
 
 ```rust
 /// The shop as it is now in a database of its own, to try a change on.
 fn rehearsal_of(shop: &Connection) -> Result<Connection, Error> {
-    let place = DatabasePlace::Image(shop.serialize("main")?);
-    Connection::open_with(Settings { place, ..Settings::default() })
+    Connection::open_with(Settings::image(shop.serialize("main")?))
 }
 ```
 
 - The bytes have what the connection has not committed yet, and what stands in the write-ahead log alone. All of them
   are in memory at once, and no limit bounds them.
-- An image comes from anywhere, so it is as hostile as a file, and a hardened connection looks through it. It can have
-  up to 2 GiB. One in WAL mode has a rollback journal here, and the log that lay beside its file is no part of it.
+- An image comes from anywhere, so it is as hostile as a file, and a hardened connection looks through it: put it as the
+  `DatabasePlace::Image` of `place` into `Settings::hardened()`. It can have up to 2 GiB. One in WAL mode has a rollback
+  journal here, and the log that lay beside its file is no part of it.
 
 These differ from SQLite:
 
@@ -512,7 +512,7 @@ These differ from SQLite:
 `Settings`, whose public fields a program sets:
 
 - `place`, a `DatabasePlace`: a file with its `OpenMode`, memory, memory that begins as the bytes of a file, or a
-  temporary file. `Settings::from_uri` reads it from a path or a URI.
+  temporary file. `Settings::from_uri` reads it from a path or a URI, and `Settings::image` takes the bytes.
 - `busy_timeout`, how long one call waits for the locks of others: in all, whatever it reads and writes, a whole script
   too. With `Rows` each row is a call. `set_busy_handler` puts a closure of the program in its place.
 - `journal_mode`, which the open gives the file, also into WAL mode and out of it, or `None` for the one that it has.

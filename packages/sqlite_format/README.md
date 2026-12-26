@@ -70,8 +70,9 @@ Places and numbers:
 
 The database header:
 
-- `DatabaseHeader`: `new(&NewDatabase)`, `parse(page)`, `write_to(page)`, `stated_page_count()`, which is `None` where
-  the size of the file counts instead, and `record_commit(page_count)`.
+- `DatabaseHeader`: `new(&NewDatabase)`, `parse(page)`, `write_to(page)`, `write_versions_to(page)`, which writes the
+  two versions alone, `stated_page_count()`, which is `None` where the size of the file counts instead, and
+  `record_commit(page_count)`.
 - `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, and `AutoVacuum`. The `Default` of `NewDatabase` is
   what SQLite starts with: pages of 4096 bytes with none reserved, UTF-8, and no auto-vacuum.
 - `SchemaFormat`: `new(number)`, `UNSET`, which the header of a new database has, and `NEWEST`, which the first table
