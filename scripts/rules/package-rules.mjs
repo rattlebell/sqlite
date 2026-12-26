@@ -650,8 +650,8 @@ const findPackageBreaches = (params) =>
 };
 
 // files are those below packages/ and tests/, each { path, text } with the path from the root of the repository.
-// manifests holds one { packageName, manifest } for each folder in packages/, with null for a manifest that is missing
-// or no object.
+// manifests holds one { packageName, manifest } for each name that findPackageNames gives, with null for a manifest that
+// is missing or no object.
 export const findRuleBreaches = (params) =>
 {
   const tableRows = parsePackageTable(params.readme);
