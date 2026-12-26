@@ -54,7 +54,18 @@ enum Work {
     CopiesInOtherSizes,
 }
 
-/// How the pager of a sweep works.
+/// What a second pager does while the first one runs a chain over the log. It opens the log as the first one of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Companion {
+    /// There is none.
+    Nobody,
+    /// It reads between the commits, and has the log open in between.
+    Open,
+    /// It holds a snapshot from before each commit in the log until the checkpoint behind that is over.
+    Reading,
+}
+
+/// How the pagers of a sweep work.
 #[derive(Debug, Clone, Copy)]
 struct Setup {
     /// What the grown and the cut database are committed over. The journal of a change of the mode is always that of
@@ -63,19 +74,33 @@ struct Setup {
     settings: PagerSettings,
     page_size: u32,
     work: Work,
+    companion: Companion,
+}
+
+/// The pagers of a chain. The first one runs the steps.
+struct Pagers {
+    pager: Pager,
+    companion: Option<Pager>,
 }
 
 impl Setup {
     fn over_journal(mode: JournalMode, synchronous: Synchronous, cache_limit: usize) -> Setup {
         let settings = settings(mode, synchronous, cache_limit);
-        Setup { mode: CommitMode::Journal(mode), settings, page_size: 1024, work: Work::Changes }
+        let mode = CommitMode::Journal(mode);
+        Setup { mode, settings, page_size: 1024, work: Work::Changes, companion: Companion::Nobody }
     }
 
     /// Over the log, with a checkpoint from `auto_checkpoint_frames` frames on, beside a journal of `mode`.
     fn over_log(mode: JournalMode, synchronous: Synchronous, auto_checkpoint_frames: u32) -> Setup {
         let settings = settings(mode, synchronous, SMALL_CACHE);
         let settings = PagerSettings { auto_checkpoint_frames, ..settings };
-        Setup { mode: CommitMode::Log, settings, page_size: 1024, work: Work::Changes }
+        let mode = CommitMode::Log;
+        Setup { mode, settings, page_size: 1024, work: Work::Changes, companion: Companion::Nobody }
+    }
+
+    fn open_pager(&self, vfs: &CrashVfs) -> Result<Pager, PagerError> {
+        let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings: self.settings };
+        Pager::open(Arc::new(vfs.clone()), DATABASE, options)
     }
 
     fn chain(&self) -> &'static [Step] {
@@ -115,6 +140,17 @@ pub fn run() {
         for synchronous in SYNCHRONOUS_LEVELS {
             let setup = Setup::over_log(JournalMode::Persist, synchronous, auto_checkpoint_frames);
             check_log(Setup { work: Work::Copies, ..setup }, is_in_file);
+        }
+    }
+    // Beside another pager. A checkpoint copies no commit that came after the snapshot of that one.
+    for (companion, auto_checkpoint_frames, is_in_file) in [
+        (Companion::Open, 1, [true, true]),
+        (Companion::Open, 0, [false, false]),
+        (Companion::Reading, 1, [false, false]),
+    ] {
+        for synchronous in SYNCHRONOUS_LEVELS {
+            let setup = Setup::over_log(JournalMode::Persist, synchronous, auto_checkpoint_frames);
+            check_log(Setup { companion, ..setup }, is_in_file);
         }
     }
     for mode in DISK_JOURNAL_MODES {
@@ -240,27 +276,48 @@ fn convert_back(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
 impl CrashChain for Setup {
     /// Every page of a database.
     type State = Vec<PageImage>;
-    type Database = Pager;
+    type Database = Pagers;
     type Error = PagerError;
 
     fn step_count(&self) -> usize {
         self.chain().len()
     }
 
-    fn open(&self, vfs: &CrashVfs) -> Result<Pager, PagerError> {
-        let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings: self.settings };
-        Pager::open(Arc::new(vfs.clone()), DATABASE, options)
+    fn open(&self, vfs: &CrashVfs) -> Result<Pagers, PagerError> {
+        Ok(Pagers { pager: self.open_pager(vfs)?, companion: None })
     }
 
-    /// The end of the transaction belongs to the step, since the checkpoint of the log comes behind it.
-    fn run_step(&self, index: usize, mut pager: Pager, _vfs: &CrashVfs) -> Result<Pager, PagerError> {
-        self.chain()[index](&mut pager, self.page_size)?;
-        pager.end_read()?;
-        Ok(pager)
+    /// The end of the transaction belongs to the step, since the checkpoint of the log comes behind it. The companion
+    /// goes before the step that needs the log alone.
+    fn run_step(&self, index: usize, mut pagers: Pagers, vfs: &CrashVfs) -> Result<Pagers, PagerError> {
+        let is_in_log = (STEPS_BEFORE_LOG..self.step_count() - 1).contains(&index);
+        if self.companion == Companion::Nobody || !is_in_log {
+            pagers.companion = None;
+            self.chain()[index](&mut pagers.pager, self.page_size)?;
+            pagers.pager.end_read()?;
+            return Ok(pagers);
+        }
+        let mut companion = match pagers.companion.take() {
+            Some(companion) => companion,
+            None => self.open_pager(vfs)?,
+        };
+        companion.begin_read()?;
+        let snapshot = pages_of(&mut companion)?;
+        if self.companion == Companion::Open {
+            companion.end_read()?;
+        }
+        self.chain()[index](&mut pagers.pager, self.page_size)?;
+        pagers.pager.end_read()?;
+        if self.companion == Companion::Reading {
+            assert!(pages_of(&mut companion)? == snapshot, "{:?}", (self, index));
+            companion.end_read()?;
+        }
+        pagers.companion = Some(companion);
+        Ok(pagers)
     }
 
     fn read_state(&self, vfs: &CrashVfs) -> Result<Vec<PageImage>, PagerError> {
-        let mut pager = self.open(vfs)?;
+        let mut pager = self.open_pager(vfs)?;
         pager.begin_read()?;
         pages_of(&mut pager)
     }
@@ -343,15 +400,15 @@ struct Progress {
 
 fn progress_of(setup: Setup, states: &[Vec<PageImage>]) -> Vec<Progress> {
     let vfs = CrashVfs::new(1);
-    let mut pager = setup.open(&vfs).unwrap();
+    let mut pagers = setup.open(&vfs).unwrap();
     let mut progress = Vec::new();
     for (i, state) in states[1..].iter().enumerate() {
-        pager = setup.run_step(i, pager, &vfs).unwrap();
+        pagers = setup.run_step(i, pagers, &vfs).unwrap();
         let device_steps = vfs.steps();
         let is_in_file = read_file(&vfs, DATABASE) == state.iter().flat_map(|page| page.to_vec()).collect::<Vec<u8>>();
         // Behind the change to WAL mode this opens the log, as the step after it does else. Elsewhere it writes nothing.
-        pager.begin_read().unwrap();
-        pager.end_read().unwrap();
+        pagers.pager.begin_read().unwrap();
+        pagers.pager.end_read().unwrap();
         progress.push(Progress { device_steps, is_in_file, kept_from: Some(device_steps) });
         // `Normal` does not sync the cut that ends a journal under `Truncate`. Of the first journal the second one
         // does, of the second one the log when it opens, and of the last one nobody.
@@ -406,8 +463,11 @@ fn check_log(setup: Setup, is_logged_in_file: [bool; 2]) {
         let ordered = sweep(&setup, &states, Crash::OrderedPowerLoss, 100);
         assert_eq!(ordered.broken, vec![], "{:?}", setup);
         let context = (setup, &ordered.forgotten);
-        // Both commits in the log can go at once, unless the first one is in the file.
-        assert_eq!(ordered.forgotten.iter().any(|forgotten| forgotten.count > 1), !first, "{:?}", context);
+        // Both commits in the log can go at once, unless the first one is in the file, or the second one answers only
+        // behind the checkpoint that syncs both, since the companion reads after that.
+        let is_synced_by_second = setup.companion == Companion::Reading && setup.settings.auto_checkpoint_frames > 0;
+        let can_lose_both = !first && !is_synced_by_second;
+        assert_eq!(ordered.forgotten.iter().any(|forgotten| forgotten.count > 1), can_lose_both, "{:?}", context);
         for forgotten in ordered.forgotten.iter().chain(&unordered.forgotten) {
             let is_kept =
                 |step: &Progress| step.is_in_file && step.kept_from.is_some_and(|steps| steps < forgotten.stop);
@@ -580,7 +640,7 @@ fn check_raise(mode: JournalMode, raise: &Raise, last_call: LastCall) {
     let writer = Setup::over_log(mode, raise.first_level, 0);
     let reader = Setup::over_log(mode, Synchronous::Full, 0);
     let vfs = CrashVfs::new(1);
-    let mut pager = writer.open(&vfs).unwrap();
+    let mut pager = writer.open_pager(&vfs).unwrap();
     create(&mut pager, writer.page_size).unwrap();
     pager.end_read().unwrap();
     convert_to_log(&mut pager, writer.page_size).unwrap();
@@ -599,7 +659,7 @@ fn check_raise(mode: JournalMode, raise: &Raise, last_call: LastCall) {
         vfs.stop_at(0);
         drop(pager);
         vfs.stop_at(usize::MAX);
-        pager = reader.open(&vfs).unwrap();
+        pager = reader.open_pager(&vfs).unwrap();
     }
     pager.change_settings(|settings| settings.synchronous = Synchronous::Full);
     for commit in raise.behind {
