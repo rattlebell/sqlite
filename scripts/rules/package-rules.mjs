@@ -191,7 +191,7 @@ const packageModules = {
     environment: ['cost', 'error'],
     error: [],
     expression: ['error'],
-    plan: ['cost', 'expression'],
+    plan: ['expression'],
     rewrite: ['error', 'expression'],
     write: ['depth', 'error', 'expression', 'plan'],
   },
