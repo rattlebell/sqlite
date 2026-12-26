@@ -724,10 +724,25 @@ task runs a statement in between, and one whose task is dropped still runs to it
 ## Files that others use too
 
 A program with the C library, another process, or another connection can use a file at the same time, with the locks of
-SQLite. **A database in WAL mode is the exception: one connection has it alone**, from its first statement that reads
-the file to its end, and any other is refused as busy meanwhile. `PRAGMA journal_mode` and `Settings::journal_mode` put a
-database into WAL mode and out of it. An attached file is locked like the main one, and one in WAL mode is free again
-behind its DETACH.
+SQLite. An attached file is locked like the main one, until its DETACH.
+
+**For a pool of connections put the database into WAL mode**, by `PRAGMA journal_mode = WAL` or by
+`Settings::journal_mode`. The file remembers it, and any number of connections, processes, and programs with the C
+library share it then:
+
+- **Readers go on while one writes**, each on the snapshot of its first read, and wait for no commit. One writes at a
+  time, and the next one waits for it by `busy_timeout`.
+- **A transaction that reads first and then writes can come too late.** Where another connection committed since its
+  first read, the write is `ErrorKind::Busy` at once, with the code 517. No wait helps, so roll it back and begin it
+  anew, or begin with `TransactionMode::Immediate`.
+- **A transaction or a `Rows` that stays open lets the log grow**, since no checkpoint copies what was committed behind
+  its snapshot. The last connection copies the log into the database and deletes it, with the file `-shm` beside it.
+- **The way out of WAL mode needs that nobody else uses the database.** It is `ErrorKind::Busy` at once otherwise, and
+  the mode stays. `PRAGMA locking_mode = EXCLUSIVE` needs the same for the next write, and keeps all others out then.
+- **A connection that only reads can take part.** Where the user may not write the files `-wal` and `-shm`, both have to
+  be there already. It copies nothing and deletes nothing, so the log stays behind it.
+- **All of them have to run on one machine**, since they share the index of the log in `-shm`. A file system of the
+  network does not do.
 
 ## How it is held against SQLite
 
