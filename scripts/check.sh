@@ -10,9 +10,8 @@ set -eu
 
 . "$(dirname "$0")/script-base.sh"
 
-# The distroless image bell builds in. A copy of COMPILER_CONTAINER_IMAGE in
-# apps/cli/src/toolchain/container.ts of rattlebell/rattlebell at the bell version package.json pins;
-# no command of bell prints it, so renew it with that version.
+# What the test program runs in on a machine that cannot run it. The compiler links it statically, so it needs
+# nothing of the image, which holds no shell and no library.
 runner_image="gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f"
 
 finish() {
