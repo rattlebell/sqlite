@@ -1,5 +1,5 @@
-//! The statements of a text, each of which is read and put together where it is over a virtual table. Its values are
-//! computed before, by statements of their own.
+//! The statements of a text, each of which is read and put together where it is over a virtual table and not taken by
+//! the planner. Its values are computed before, by statements of their own.
 
 use std::iter;
 use std::mem;
@@ -27,20 +27,22 @@ use crate::support::{Answer, Description, Failure, FailureStage, PlannedConnecti
 
 const ROWID_NAMES: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
-const GIVEN_PARAMETERS: &str = "parameters with values";
-
-/// Runs the statements of a text one behind the other, as `PlannedConnection::run` does. A statement over a virtual
-/// table fails as the connection refuses it, and as unsupported where no part of this module reads it, such as a join.
+/// Runs the statements of a text one behind the other, as `PlannedConnection::run` does. One over a virtual table that
+/// the planner does not take yet is put together here. It fails as unsupported where no part of this module reads it
+/// either, such as a join.
 pub fn run(connection: &mut PlannedConnection, text: impl AsRef<[u8]>) -> Answer {
     run_with(connection, text, &[])
 }
 
-/// The same, where the parameters have these values, which no statement over a virtual table takes.
+/// The same, where the parameters have these values, which no statement takes that is put together here.
 pub fn run_with(connection: &mut PlannedConnection, text: impl AsRef<[u8]>, parameters: &[Value]) -> Answer {
     connection.run_each_first(text.as_ref(), |connection, text, rows| {
-        let Some(read) = read(connection, text) else { return connection.run_first(text, parameters, rows) };
-        refuse(!parameters.is_empty(), GIVEN_PARAMETERS)?;
-        OverTable::open(connection, text, read.target)?.run(&read.statement, rows)?;
+        let refused = match connection.run_first(text, parameters, rows) {
+            Err(failure) => failure,
+            taken => return taken,
+        };
+        let read = read_refused(connection, text, parameters, refused)?;
+        OverTable::open(connection, read.target)?.run(&read.statement, rows)?;
         Ok(read.tail)
     })
 }
@@ -57,9 +59,12 @@ pub fn describe_with(
     parameters: &[Value],
 ) -> Description {
     let text = text.as_ref();
-    let Some(read) = read(connection, text) else { return connection.describe_with(text, parameters) };
-    refuse(!parameters.is_empty(), GIVEN_PARAMETERS)?;
-    let mut table = OverTable::open(connection, text, read.target)?;
+    let refused = match connection.describe_with(text, parameters) {
+        Err(failure) => failure,
+        taken => return taken,
+    };
+    let read = read_refused(connection, text, parameters, refused)?;
+    let mut table = OverTable::open(connection, read.target)?;
     let select = table.select_for(&read.statement)?;
     let lines = table.lines_of(&select)?;
     refuse(table.lines_of(&with_ranges(&select))? != lines, "a pattern of which SQLite makes a range too")?;
@@ -92,8 +97,21 @@ struct Read {
     tail: usize,
 }
 
-/// The first statement of a text, or `None` for one that the connection answers: over anything but a virtual table,
-/// behind an EXPLAIN, and in a text that is none of SQL.
+/// The first statement of a text, with which the connection failed, where that is because the planner does not take it
+/// yet. Every other failure stands.
+fn read_refused(
+    connection: &PlannedConnection,
+    text: &[u8],
+    parameters: &[Value],
+    failure: Failure,
+) -> Result<Read, Failure> {
+    let is_missing = failure.stage == FailureStage::Unsupported;
+    let read = is_missing.then(|| read(connection, text)).flatten().ok_or(failure)?;
+    refuse(!parameters.is_empty(), "parameters with values")?;
+    Ok(read)
+}
+
+/// The first statement of a text, or `None` for one over anything but a virtual table and for one behind an EXPLAIN.
 fn read(connection: &PlannedConnection, text: &[u8]) -> Option<Read> {
     let parsed = parse(text, &ParseSettings::default()).ok()?;
     let statement = parsed.statement.filter(|statement| statement.explain.is_none())?.kind;
@@ -155,9 +173,7 @@ struct OverTable<'c> {
 }
 
 impl<'c> OverTable<'c> {
-    /// For the first statement of a text, which the connection has to take. So whatever that refuses fails here.
-    fn open(connection: &'c mut PlannedConnection, text: &[u8], target: Target) -> Result<OverTable<'c>, Failure> {
-        connection.prepare(text)?;
+    fn open(connection: &'c mut PlannedConnection, target: Target) -> Result<OverTable<'c>, Failure> {
         let declared = connection.declared_table(&target.database_name, &target.table)?;
         Ok(OverTable { connection, target, declared })
     }
@@ -182,18 +198,18 @@ impl<'c> OverTable<'c> {
         }
     }
 
-    /// Every row is computed before the first one goes in. So where a later one fails, `last_insert_rowid()` stays as
-    /// it was, while SQLite has it from the rows before, which it takes back.
+    /// An INSERT of the rows of a virtual table or of a compound query, since the planner takes every other one. Each
+    /// row is computed before the first one goes in. So where a later one fails, `last_insert_rowid()` stays as it was,
+    /// while SQLite has it from the rows before, which it takes back.
     fn insert(&mut self, insert: &Insert) -> Result<(), Failure> {
         refuse(!insert.with.is_empty() || !insert.returning.is_empty(), "WITH and RETURNING")?;
         let InsertSource::Query(source) = &insert.source else { return Err(unsupported("DEFAULT VALUES")) };
-        refuse(!source.upserts.is_empty(), "ON CONFLICT")?;
         let names = insert.target.columns.iter().map(|name| self.place_of(name.text()));
         let mut places: Vec<Place> = names.collect::<Result<_, _>>()?;
         if places.is_empty() {
             places = self.columns_of(false).map(Some).collect();
         }
-        let rows = self.rows_of(&source.select);
+        let rows = self.rows_of_source(&source.select);
         let mut changes = Vec::new();
         for row in self.or_change_nothing(rows)? {
             let mut rowid = Value::Null;
@@ -211,12 +227,10 @@ impl<'c> OverTable<'c> {
             changes.push(Stored(Change::Insert(rowid, columns)));
         }
         let resolution = resolution_of(insert.target.conflict);
-        let has_one_row = given_rows(&source.select).is_some_and(|rows| rows.len() == 1);
         self.change(|routine, table| {
-            let push = |routine: &mut RoutineBuilder| {
+            push_under_savepoint(routine, |routine| {
                 changes.iter().for_each(|change| change.write(routine, table, resolution));
-            };
-            if has_one_row { push(routine) } else { push_under_savepoint(routine, push) }
+            });
         })
     }
 
@@ -577,16 +591,15 @@ impl<'c> OverTable<'c> {
         }
     }
 
-    /// The rows that an `INSERT` takes.
-    fn rows_of(&mut self, source: &SelectTree) -> Result<Rows, Failure> {
-        // Several rows of `VALUES` can be a compound query, which the planner does not take yet.
-        if let Some(rows) = given_rows(source) {
-            return rows.iter().map(|row| Ok(self.rows_of_one(row_of(row.clone()))?.remove(0))).collect();
-        }
-        self.rows_of_one(source.clone())
+    /// The rows that an `INSERT` takes. Rows of `VALUES` that are no constants, such as those that call a function, are
+    /// a compound query, whose parts are read here one by one.
+    fn rows_of_source(&mut self, source: &SelectTree) -> Result<Rows, Failure> {
+        let SelectCore::Values(rows) = &source.first else { return self.rows_of(source.clone()) };
+        refuse(!source.with.is_empty() || !source.compounds.is_empty(), "VALUES as a part of a query")?;
+        rows.iter().map(|row| Ok(self.rows_of(row_of(row.clone()))?.remove(0))).collect()
     }
 
-    fn rows_of_one(&mut self, select: SelectTree) -> Result<Rows, Failure> {
+    fn rows_of(&mut self, select: SelectTree) -> Result<Rows, Failure> {
         let answer = run(self.connection, text_of(select).as_bytes());
         answer.failure.map_or(Ok(answer.rows), |(_, failure)| Err(failure))
     }
@@ -605,7 +618,7 @@ impl<'c> OverTable<'c> {
         let mark = Expression { kind: ExpressionKind::Function(Box::new(mark)), span: Span::default() };
         // Otherwise the name of a column in double quotes is a string there.
         let was_taken = self.take_quoted_strings(false);
-        let rows = self.rows_of_one(row_of(vec![expression.clone(), mark]));
+        let rows = self.rows_of(row_of(vec![expression.clone(), mark]));
         self.take_quoted_strings(was_taken);
         let mut row = match rows {
             Err(failure) if failure.stage == FailureStage::Preparing => {
@@ -621,15 +634,6 @@ impl<'c> OverTable<'c> {
     fn take_quoted_strings(&self, is_taken: bool) -> bool {
         let settings = &mut self.connection.schema().environment.settings;
         mem::replace(&mut settings.takes_quoted_strings_in_statements, is_taken)
-    }
-}
-
-/// The rows of a source that is `VALUES` and nothing else.
-fn given_rows(source: &SelectTree) -> Option<&[Vec<Expression>]> {
-    let is_alone = source.with.is_empty() && source.compounds.is_empty();
-    match &source.first {
-        SelectCore::Values(rows) if is_alone && source.order_by.is_empty() && source.limit.is_none() => Some(rows),
-        _ => None,
     }
 }
 
