@@ -6,33 +6,68 @@ use rattlebell__sqlite_vfs::{LockKind, OpenFile};
 use crate::core::checksum::{Checksum, CHECKSUM_LENGTH};
 use crate::core::index::header::IndexHeader;
 use crate::core::index::lock::{IndexLock, ReadSlot};
+use crate::core::index::marks::MarkSlot;
 use crate::core::log::format::{FrameFormat, FrameHeader, LogHeader, FRAME_HEADER_LENGTH};
-use crate::core::state::{CommitWork, FileNeed, LogBase, LogTransaction, PagePlace, Undo};
+use crate::core::state::{CommitWork, FileNeed, LogBase, LogTransaction, PagePlace, Undo, WriteSlot};
 use crate::core::sync::WalSync;
 use crate::error::WalError;
 use crate::wal::Wal;
 
 impl Wal {
     /// Lets the transaction alone write, until it commits, rolls back, or ends. `WalError::Busy` where another one
-    /// does, and `WalError::Stale` where another one has committed since this one began. The transaction reads on after
-    /// both. With this right already it has it still.
+    /// does, `WalError::Stale` where another one has committed since this one began, and `WalError::Protocol` where the
+    /// others left no moment to take a read mark. After any error the transaction reads on as before. With this right
+    /// already it has it still.
+    ///
+    /// SQLite takes the mark only as it writes the first frames (`walRestartLog` of `wal.c`), where a refusal costs the
+    /// whole transaction. Here it comes before the caller has changed anything.
     pub fn begin_write(&mut self) -> Result<(), WalError> {
-        match self.state.transaction() {
+        let slot = match self.state.transaction() {
             LogTransaction::None => return Err(WalError::NoTransaction),
             LogTransaction::Locked(_) | LogTransaction::Write(..) => return Ok(()),
-            LogTransaction::Read(_) => {}
-        }
+            LogTransaction::Read(slot) => *slot,
+        };
         if !self.is_writable() {
             return Err(WalError::ReadOnly);
         }
         if !self.index.try_lock(IndexLock::Write, LockKind::Exclusive)? {
             return Err(WalError::Busy);
         }
-        if let Err(error) = self.require_newest_commit() {
-            return self.index.unlock_after(IndexLock::Write, Err(error));
+        match self.find_write_slot(slot) {
+            Ok(slot) => {
+                self.state.note_write_lock(slot);
+                Ok(())
+            }
+            Err(error) => self.unlock_write(slot == ReadSlot::Database, Err(error)),
         }
-        self.state.note_write_lock();
-        Ok(())
+    }
+
+    /// Makes sure that a transaction which reads by `slot` can write behind the last commit, and takes the mark it
+    /// needs for that beside the lock of the database file. The caller holds `IndexLock::Write`.
+    fn find_write_slot(&mut self, slot: ReadSlot) -> Result<WriteSlot, WalError> {
+        self.require_newest_commit()?;
+        match slot {
+            ReadSlot::Mark(mark) => Ok(WriteSlot::Mark(mark)),
+            ReadSlot::Database => self.try_often(Wal::try_take_newest_mark).map(WriteSlot::Database),
+            // Only a connection that cannot write the index reads without one that somebody keeps.
+            ReadSlot::Unattended => Err(WalError::ReadOnly),
+        }
+    }
+
+    fn try_take_newest_mark(&mut self) -> Result<Option<MarkSlot>, WalError> {
+        let header = *self.state.header();
+        match self.index.read_progress(&header)? {
+            Some(progress) => self.try_take_mark(&progress.marks),
+            None => Ok(None),
+        }
+    }
+
+    /// Gives `IndexLock::Write` up behind what was done under it, whose `answer` it hands on, and before it the marks
+    /// where the transaction `has_spare_mark`. All four go, since an error may have left more than the one. An error of
+    /// the `answer` comes first. A lock that stays goes with a later transaction that takes it, or with the file.
+    fn unlock_write<T>(&mut self, has_spare_mark: bool, answer: Result<T, WalError>) -> Result<T, WalError> {
+        let answer = if has_spare_mark { self.index.unlock_after(IndexLock::Marks, answer) } else { answer };
+        self.index.unlock_after(IndexLock::Write, answer)
     }
 
     /// Refuses a transaction that does not see the last commit. The caller holds `IndexLock::Write`.
@@ -51,7 +86,11 @@ impl Wal {
 
     /// Lets the transaction write pages of `geometry`, once behind `begin_write`. The `database` stays as it is, but may
     /// have to be made durable before the log starts anew. Pages of another size than those of the log are
-    /// `WalFault::PageSize`. After an error the transaction still holds what `begin_write` gave it.
+    /// `WalFault::PageSize`. Others in the way refuse nothing here.
+    ///
+    /// After an error the transaction still may write, holds a mark, and sees what it saw, so the same call can be
+    /// tried again. Where the error broke off the start of a new log in the header of the index, that answers
+    /// `WalError::Stale`: only `roll_back` and `end_read` go on, and a transaction that begins anew can write.
     pub fn prepare_pages(
         &mut self,
         database: &mut OpenFile,
@@ -60,43 +99,48 @@ impl Wal {
     ) -> Result<(), WalError> {
         let LogTransaction::Locked(slot) = *self.state.transaction() else { return Err(WalError::NoTransaction) };
         self.settle(database, sync)?;
-        let mut is_restarted = false;
-        if slot == ReadSlot::Database {
-            is_restarted = self.try_restart()?;
-            // The database file lacks what follows, so from here on the transaction needs the log.
-            let mark = self.try_often(|wal| {
-                let header = *wal.state.header();
-                match wal.index.read_progress(&header)? {
-                    Some(progress) => wal.try_take_mark(&progress.marks),
-                    None => Ok(None),
-                }
-            })?;
-            self.state.note_slot(ReadSlot::Mark(mark));
-            self.index.unlock(IndexLock::Database)?;
-        }
+        let is_restarted = match slot {
+            WriteSlot::Database(mark) => self.try_restart(mark)?,
+            WriteSlot::Mark(_) => false,
+        };
         self.load_pages()?;
         let base = match self.state.last_commit(geometry)? {
             Some(commit) => commit,
             None => LogBase::NewLog(self.design_log(geometry, is_restarted)?),
         };
+        if self.state.has_spare_mark() {
+            // The database file lacks what follows, so from here on the transaction reads the log by its mark. The lock
+            // goes last, so that every error before leaves it.
+            self.index.unlock(IndexLock::Database)?;
+        }
         self.state.begin_pages(base, sync);
         Ok(())
     }
 
-    /// Starts the log anew where the database file has all of it and nobody reads it, or gives `false`
-    /// (`walRestartLog` of `wal.c`).
-    fn try_restart(&mut self) -> Result<bool, WalError> {
+    /// Starts the log anew where the database file has all of it and nobody else reads it, or gives `false`
+    /// (`walRestartLog` of `wal.c`). The transaction shares `mark`, and the first one behind a new start.
+    fn try_restart(&mut self, mark: MarkSlot) -> Result<bool, WalError> {
+        if self.index.holds(IndexLock::Mark(mark)) {
+            // A call before this one failed as it gave the marks up.
+            self.index.share_mark(mark)?;
+        }
         let header = *self.state.header();
-        let is_backfilled =
-            self.index.read_progress(&header)?.is_some_and(|now| now.backfilled == header.committed.frame);
-        if header.committed.frame == 0 || !is_backfilled {
+        let Some(progress) = self.index.read_progress(&header)? else { return Err(WalError::Stale) };
+        if header.committed.frame == 0 || progress.backfilled != header.committed.frame {
             return Ok(false);
         }
+        // The lock of the own mark turns into an exclusive one in the same step.
         if !self.index.try_lock(IndexLock::Marks, LockKind::Exclusive)? {
             return Ok(false);
         }
-        let answer = self.restart().map(|()| true);
-        self.index.unlock_after(IndexLock::Marks, answer)
+        let answer = self.restart();
+        // The first slot has the mark 0 then, and the others are for nobody.
+        let mark = if answer.is_ok() { MarkSlot::all()[0] } else { mark };
+        self.state.note_mark(mark);
+        let shared = self.index.share_mark(mark);
+        answer?;
+        shared?;
+        Ok(true)
     }
 
     /// Lets the index tell of a log that starts anew. The caller holds `IndexLock::Write` and `IndexLock::Marks`, and
@@ -154,8 +198,9 @@ impl Wal {
         match self.state.begin_commit(pages.len()) {
             None => return Err(WalError::NoTransaction),
             Some(CommitWork::Nothing) => {
+                let has_spare_mark = self.state.has_spare_mark();
                 self.state.end_write();
-                return Ok(self.index.unlock(IndexLock::Write)?);
+                return self.unlock_write(has_spare_mark, Ok(()));
             }
             Some(CommitWork::Pages) => {}
         }
@@ -181,9 +226,10 @@ impl Wal {
     /// Undoes what the transaction wrote; it reads on as before, and others may write. After an error the log may still
     /// hold a commit that failed: drop the `Wal` then, and the next one finds out.
     pub fn roll_back(&mut self) -> Result<(), WalError> {
+        let has_spare_mark = self.state.has_spare_mark();
         let Some(undo) = self.state.roll_back() else { return Err(WalError::NoTransaction) };
         let answer = self.undo(undo);
-        self.index.unlock_after(IndexLock::Write, answer)
+        self.unlock_write(has_spare_mark, answer)
     }
 
     fn undo(&mut self, undo: Undo) -> Result<(), WalError> {
