@@ -186,22 +186,110 @@ const topics = [
   },
   {
     // FTS5 writes out what waits at a savepoint, which a change of one row by its rowid goes without. changes() behind
-    // the COMMIT tells which of the two it was where the change finds no row. The runner of the package takes a savepoint
-    // also for a condition beside the rowid, unlike SQLite, so an INSERT stands behind each of those, which hides it.
+    // the COMMIT tells which of the two it was.
     name: 'changes with and without a savepoint within a transaction',
     setup: plainTable,
     statements: [
-      ...['rowid = 99', "rowid = '99'", 'rowid IN (98, 99)', 'rowid = b', "a = 'nothing'"].flatMap((condition, i) => [
-        ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${50 + i}, 'waits')`, `DELETE FROM ft WHERE ${condition}`, 'COMMIT'],
-        ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${60 + i}, 'waits')`, `UPDATE ft SET b = 'new' WHERE ${condition}`, 'COMMIT'],
-      ]),
+      ...['rowid = 99', "rowid = '99'", "rowid = 99 AND a = 'x'", 'rowid IN (98, 99)', 'rowid = b', "a = 'nothing'"]
+        .flatMap((condition, i) => [
+          ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${50 + i}, 'waits')`, `DELETE FROM ft WHERE ${condition}`, 'COMMIT'],
+          ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${60 + i}, 'waits')`, `UPDATE ft SET b = 'new' WHERE ${condition}`, 'COMMIT'],
+        ]),
       ...['rowid = 1', "rowid = 1 AND a = 'one two three'", 'rowid = b', 'rowid = 1 AND rowid IN (1, 2)', 'rowid IN (1, 9)', "ft MATCH 'one' AND rowid = 1"]
         .flatMap((condition, i) => [
           ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${30 + i}, 'waits')`, `UPDATE ft SET b = 'changed ${i}' WHERE ${condition}`],
-          ...[`INSERT INTO ft(rowid, a) VALUES(${40 + i}, 'waits too')`, 'COMMIT'],
+          'COMMIT',
         ]),
     ],
     tables: ['ft'],
+  },
+  {
+    name: 'changes of what a query finds',
+    setup: plainTable,
+    statements: [
+      ...["UPDATE ft SET b = 'found' WHERE ft MATCH 'one'", "UPDATE ft SET a = a || ' one' WHERE ft MATCH 'one' AND rowid <> 1"],
+      ...["UPDATE ft SET rowid = rowid + 100 WHERE ft MATCH 'one OR runs'", "UPDATE ft SET c = rank < 0 WHERE ft MATCH 'one'"],
+      ...["UPDATE ft SET a = highlight(ft, 0, '[', ']'), b = bm25(ft) < 0 WHERE ft MATCH 'two'", 'SELECT rowid, * FROM ft'],
+      ...["UPDATE ft SET a = 'x' WHERE a MATCH 'nothing'", "UPDATE ft SET a = 'x' WHERE ft MATCH 'one AND'"],
+      ...["UPDATE ft SET a = 'first', a = 'last' WHERE rowid = 101", 'UPDATE ft SET (a, b) = (b, a) WHERE rowid IN (101, 102)'],
+      ...['SELECT rowid, * FROM ft', command('integrity-check')],
+      ...["DELETE FROM ft WHERE ft MATCH 'last' AND rowid = 101", "DELETE FROM ft WHERE ft MATCH 'one' AND rowid < 100"],
+      ...["DELETE FROM ft WHERE ft MATCH 'one' OR rowid = 102", 'SELECT rowid, * FROM ft', command('integrity-check')],
+      ...['DELETE FROM ft', 'SELECT count(*) FROM ft', command('integrity-check')],
+    ],
+    tables: ['ft'],
+  },
+  {
+    // What SQLite leaves behind a joined UPDATE that fails within a transaction, the README of sqlite_planner names.
+    name: 'joined updates',
+    setup: [
+      ...plainTable,
+      'CREATE TABLE src(id INTEGER PRIMARY KEY, target, word TEXT)',
+      "INSERT INTO src VALUES (1, 1, 'uno'), (2, -3, 'tres'), (3, 1, 'one'), (4, 77, 'nobody'), (5, NULL, 'nothing')",
+      ...['CREATE VIRTUAL TABLE other USING fts5(x)', "INSERT INTO other VALUES('from two'), ('from the river')"],
+    ],
+    statements: [
+      'UPDATE ft SET b = word FROM src WHERE target = ft.rowid',
+      "UPDATE ft SET a = a || ' ' || word, c = id FROM src WHERE ft MATCH word",
+      ...['UPDATE ft SET rowid = ft.rowid + 10, c = max(word) FROM src WHERE target = ft.rowid', 'SELECT rowid, * FROM ft'],
+      "UPDATE ft SET c = x FROM other WHERE other MATCH 'river' AND other.rowid = ft.rowid",
+      ...["UPDATE ft SET a = 'a' FROM src WHERE id = 99", "UPDATE ft SET a = 'a' FROM src", 'SELECT rowid, * FROM ft'],
+      "UPDATE src SET word = ft.b, target = ft.rowid FROM ft WHERE id = ft.rowid RETURNING id, word",
+      'UPDATE OR REPLACE ft SET rowid = id FROM src WHERE ft.rowid = target AND id = 3',
+      ...['SELECT rowid, * FROM ft', 'SELECT * FROM src', command('integrity-check')],
+    ],
+    tables: ['ft', 'other'],
+  },
+  {
+    name: 'conflict clauses and refusals of changes',
+    setup: plainTable,
+    statements: [
+      ...['', 'OR ABORT', 'OR FAIL', 'OR IGNORE'].flatMap((clause) => [
+        `UPDATE ${clause} ft SET rowid = 2 WHERE rowid = 1`,
+        `UPDATE ${clause} ft SET rowid = 2, a = 'one more' WHERE ft MATCH 'one'`,
+        'SELECT rowid, a FROM ft',
+      ]),
+      ...['BEGIN', 'UPDATE OR ROLLBACK ft SET rowid = 2 WHERE rowid = 1', 'SELECT rowid, a FROM ft'],
+      ...['UPDATE OR REPLACE ft SET rowid = 2 WHERE rowid = 1', "UPDATE OR REPLACE ft SET rowid = 5, a = 'all'"],
+      ...['NULL', "'x'", '2.5', "'7'", '7.0'].map((rowid) => `UPDATE ft SET rowid = ${rowid}`),
+      ...['SELECT rowid, * FROM ft', "UPDATE ft SET a = 'x' RETURNING a", 'DELETE FROM ft RETURNING rowid'],
+      ...["UPDATE ft SET rank = 'x'", "UPDATE ft SET ft = 'x' WHERE rowid = 7", 'DELETE FROM ft WHERE rank < 0'],
+      command('integrity-check'),
+    ],
+    tables: ['ft'],
+  },
+  {
+    // The way in which the documentation of FTS5 keeps a table of the user in step.
+    name: 'triggers that keep an external content table',
+    setup: [
+      'CREATE TABLE docs(id INTEGER PRIMARY KEY, a, b)',
+      "CREATE VIRTUAL TABLE ft USING fts5(a, b, content='docs', content_rowid='id')",
+      'CREATE TABLE notes(id INTEGER PRIMARY KEY, a UNIQUE, b)',
+      'CREATE VIRTUAL TABLE own USING fts5(a, b)',
+      'CREATE TRIGGER docs_new AFTER INSERT ON docs BEGIN INSERT INTO ft(rowid, a, b) VALUES (new.id, new.a, new.b); END',
+      "CREATE TRIGGER docs_gone AFTER DELETE ON docs BEGIN INSERT INTO ft(ft, rowid, a, b) VALUES('delete', old.id, old.a, old.b); END",
+      `CREATE TRIGGER docs_changed AFTER UPDATE ON docs BEGIN
+        INSERT INTO ft(ft, rowid, a, b) VALUES('delete', old.id, old.a, old.b);
+        INSERT INTO ft(rowid, a, b) VALUES (new.id, new.a, new.b); END`,
+      'CREATE TRIGGER notes_new AFTER INSERT ON notes BEGIN INSERT INTO own(rowid, a, b) VALUES (new.id, new.a, new.b); END',
+      'CREATE TRIGGER notes_gone BEFORE DELETE ON notes BEGIN DELETE FROM own WHERE rowid = old.id; END',
+      `CREATE TRIGGER notes_changed AFTER UPDATE ON notes BEGIN
+        UPDATE own SET rowid = new.id, a = new.a, b = new.b WHERE rowid = old.id;
+        UPDATE own SET b = b || ' too' WHERE own MATCH 'seen'; END`,
+    ],
+    statements: [
+      ...['docs', 'notes'].flatMap((table) => [
+        `INSERT INTO ${table}(a, b) VALUES('one two', 'seen'), ('three', 'one'), ('four', NULL)`,
+        ...[`UPDATE ${table} SET a = a || ' five' WHERE id > 1`, `UPDATE ${table} SET id = id + 10 WHERE id < 3`],
+        ...[`UPDATE OR IGNORE ${table} SET a = 'same'`, `UPDATE OR REPLACE ${table} SET a = 'same'`],
+        ...[`INSERT INTO ${table} VALUES(20, 'last one', 'x')`, `DELETE FROM ${table} WHERE b = 'x' OR id = 3`],
+        `SELECT * FROM ${table}`,
+      ]),
+      ...["SELECT rowid, a FROM ft('one OR same')", 'SELECT rowid, * FROM own', "SELECT rowid FROM own('seen')"],
+      ...['BEGIN', 'DELETE FROM notes', 'DELETE FROM docs', 'SELECT count(*) FROM own', 'ROLLBACK'],
+      ...[command('integrity-check', '1'), createCommandWriter('own')('integrity-check')],
+    ],
+    tables: ['ft', 'own'],
   },
   {
     name: 'joins, limits, and groups',
