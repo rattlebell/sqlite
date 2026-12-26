@@ -1,0 +1,332 @@
+//! Connections that take turns call by call, for many seeds: writers, readers of this package and of the C library, and
+//! one that checkpoints, opens, and closes. Some of them die in the middle of a call.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use rattlebell__sqlite_vfs::{LockKind, MemoryVfs};
+use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync};
+use sqlite_test_support::logs::CHECKPOINT_MODES;
+use sqlite_test_support::turns::{take_turns, Act, Part, Player, Step};
+use sqlite_test_support::watched_vfs::Refusal;
+
+use super::bank::{
+    check_files, is_in_the_way, lock, number_of, Change, Moment, Site, Teller, ANY_CHANGE, LEAST_ACCOUNTS,
+};
+use super::c_reader::CReader;
+use super::starts::new_bank;
+
+const SYNC: WalSync = WalSync::Commits;
+
+pub fn run() {
+    let reached = check_seeds(0..130);
+    assert!(reached.is_enough(), "{:?}", reached);
+}
+
+/// Where the seeds begin.
+struct Starts {
+    without_log: Moment,
+    /// A log whose hash slots need both of their bytes.
+    long: Moment,
+    /// A log that ends shortly before the border of two regions.
+    before_border: Moment,
+}
+
+impl Starts {
+    fn new() -> Starts {
+        let (_, site) = new_bank();
+        let without_log = Moment::of(&site);
+        let mut teller = Teller::open(&site, WalSync::Never).unwrap();
+        teller.fill_log(250);
+        let long = Moment::of(&site);
+        teller.fill_log(4056);
+        Starts { without_log, long, before_border: Moment::of(&site) }
+    }
+}
+
+/// What the seeds came by.
+#[derive(Debug, Default)]
+struct Reached {
+    commits: usize,
+    /// The connections that died.
+    deaths: usize,
+    /// The logs that started anew, and those of them while somebody read the database file alone.
+    restarts: usize,
+    restarts_beside_reader: usize,
+    /// The recoveries, and those of them while another connection looked for the start of the index.
+    recoveries: usize,
+    recoveries_beside_begin: usize,
+    /// The regions that a commit or a recovery read whole to build them anew.
+    rebuilt_regions: usize,
+    /// The checkpoints that found another log than they had begun with. Few seeds come by one.
+    outdated_checkpoints: usize,
+    /// The commits that wrote the first frame of the second region.
+    later_regions: usize,
+    c_reads: usize,
+}
+
+impl Reached {
+    fn is_enough(&self) -> bool {
+        [
+            self.commits,
+            self.deaths,
+            self.restarts_beside_reader,
+            self.recoveries_beside_begin,
+            self.rebuilt_regions,
+            self.later_regions,
+            self.c_reads,
+        ]
+        .iter()
+        .all(|count| *count > 0)
+    }
+
+    /// Counts what `steps` show.
+    fn note(&mut self, steps: &[Step]) {
+        // The locks of the index, by their bytes from 120 on: each with its handle.
+        let mut locks: Vec<(usize, u64, LockKind)> = Vec::new();
+        // The handle that recovers, and whether another one read the header meanwhile.
+        let mut recovery: Option<(usize, bool)> = None;
+        // The handle that copies pages, unless it has said so.
+        let mut silent_copier: Option<usize> = None;
+        for Step { handle, act, bytes, .. } in steps.iter().filter(|step| step.path.ends_with("-shm")) {
+            let holds = |number: u64| locks.contains(&(*handle, 120 + number, LockKind::Exclusive));
+            match act {
+                Act::Lock(kind) => {
+                    locks.retain(|(holder, byte, _)| holder != handle || !bytes.contains(byte));
+                    locks.extend(bytes.clone().map(|byte| (*handle, byte, *kind)));
+                    if (bytes.start, *kind) == (122, LockKind::Exclusive) {
+                        recovery = Some((*handle, false));
+                    }
+                    if (bytes.start, *kind) == (123, LockKind::Exclusive) {
+                        silent_copier = Some(*handle);
+                    }
+                }
+                Act::Unlock | Act::Close => {
+                    if bytes.contains(&123) && silent_copier == Some(*handle) {
+                        self.outdated_checkpoints += usize::from(*act == Act::Unlock);
+                        silent_copier = None;
+                    }
+                    if bytes.contains(&122) && recovery.is_some_and(|(holder, _)| holder == *handle) {
+                        let is_beside = recovery.take().is_some_and(|(_, is_beside)| is_beside);
+                        self.recoveries += 1;
+                        self.recoveries_beside_begin += usize::from(is_beside);
+                    }
+                    locks.retain(|(holder, byte, _)| holder != handle || !bytes.contains(byte));
+                }
+                Act::Read if bytes.start == 0 => {
+                    if let Some((holder, is_beside)) = &mut recovery {
+                        *is_beside |= holder != handle;
+                    }
+                }
+                Act::Read if bytes.end - bytes.start == 16384 && holds(0) => self.rebuilt_regions += 1,
+                Act::Write if bytes.start == 128 => silent_copier = None,
+                // The first copy of the header, by one who keeps everybody from the marks.
+                Act::Write if bytes.start == 0 && holds(4) => {
+                    let has_reader =
+                        locks.iter().any(|(holder, byte, _)| holder != handle && *byte == 123);
+                    self.restarts += 1;
+                    self.restarts_beside_reader += usize::from(has_reader);
+                }
+                _ => {}
+            }
+        }
+        self.later_regions += steps
+            .iter()
+            .filter(|step| step.path.ends_with("-shm") && step.act == Act::Write && step.bytes.start == 32768)
+            .count();
+    }
+}
+
+/// Runs each of `seeds`, and gives what they came by.
+fn check_seeds(seeds: Range<u64>) -> Reached {
+    let starts = Starts::new();
+    let mut reached = Reached::default();
+    for seed in seeds {
+        check_seed(&starts, seed, &mut reached);
+    }
+    reached
+}
+
+fn check_seed(starts: &Starts, seed: u64, reached: &mut Reached) {
+    let start = match seed % 8 {
+        0 => &starts.before_border,
+        1..=4 => &starts.long,
+        _ => &starts.without_log,
+    };
+    let (files, site) = start.plant();
+    let before = lock(&site.ledger).standing();
+    let (files_of_writers, site) = (&files, &site);
+    let mut c_reads = 0;
+    let mut deaths = [0; 3];
+    let [first_deaths, second_deaths, copier_deaths] = &mut deaths;
+    let c_reads_of_reader = &mut c_reads;
+    let parts: Vec<Part<'_>> = vec![
+        Box::new(move |player| *first_deaths = write(player, site, files_of_writers)),
+        Box::new(move |player| *second_deaths = write(player, site, files_of_writers)),
+        Box::new(move |player| *copier_deaths = copy(player, site, files_of_writers)),
+        Box::new(move |player| read(player, site)),
+        Box::new(move |player| *c_reads_of_reader = read_as_c(player, site)),
+    ];
+    let steps = take_turns(&files, seed, parts);
+    reached.note(&steps);
+    reached.c_reads += c_reads;
+    reached.deaths += deaths.iter().sum::<usize>();
+
+    // Whoever comes afterwards finds what the commits left, whatever those before went through.
+    check_files(&files, &site.ledger);
+    let mut last = Teller::open(site, SYNC).unwrap();
+    last.make(ANY_CHANGE).unwrap();
+    let number = number_of(&last.read().unwrap());
+    assert_eq!(number, lock(&site.ledger).standing());
+    let outcome = last.checkpoint(CheckpointMode::Truncate).unwrap();
+    assert_eq!((outcome.is_busy, outcome.frame_count), (false, 0));
+    last.read().unwrap();
+    assert_eq!(last.close(), Ok(true));
+    check_files(&files, &site.ledger);
+    reached.commits += number - before;
+}
+
+/// Opens a connection, which waits for one that closes the log.
+fn open(site: &Site) -> Teller {
+    loop {
+        match Teller::open(site, SYNC) {
+            Ok(teller) => return teller,
+            Err(error) => assert!(is_in_the_way(error), "{:?}", error),
+        }
+    }
+}
+
+/// What goes wrong in the next transaction, mostly nothing.
+fn next_refusal(player: &Player) -> Refusal {
+    let call = 1 + player.below(1 << player.below(8));
+    match player.below(20) {
+        0 => Refusal::Once(call),
+        1 => Refusal::Torn(call),
+        2..=4 => Refusal::From(call),
+        _ => Refusal::Nothing,
+    }
+}
+
+fn next_change(player: &Player) -> Change {
+    let from = player.below(LEAST_ACCOUNTS);
+    let to = (from + 1 + player.below(LEAST_ACCOUNTS - 1)) % LEAST_ACCOUNTS;
+    let amount = player.below(100) as i64;
+    Change { from, to, amount, resizes: player.below(3) == 0, spills: player.below(3) == 0 }
+}
+
+/// Runs `work` with `teller` while calls may fail. One that met a failure goes, as a pager drops its log then, which
+/// counts as one of `deaths`, and another one comes.
+fn survive(
+    player: &Player,
+    site: &Site,
+    files: &MemoryVfs,
+    deaths: &mut usize,
+    mut teller: Teller,
+    work: impl FnOnce(&mut Teller) -> Result<(), WalError>,
+) -> Teller {
+    player.refuse(next_refusal(player));
+    let answer = work(&mut teller);
+    let is_refused = player.lift_refusal();
+    let Err(error) = answer else { return teller };
+    assert!(is_refused || is_in_the_way(error), "{:?}", error);
+    if !is_refused {
+        return teller;
+    }
+    *deaths += 1;
+    drop(teller);
+    // The next program finds a commit even if everybody dies here.
+    check_files(files, &site.ledger);
+    open(site)
+}
+
+/// A writer. Gives how many of its connections died.
+fn write(player: Player, site: &Site, files: &MemoryVfs) -> usize {
+    let site = site.by_way_of(Arc::new(player.clone()));
+    let mut teller = open(&site);
+    let mut deaths = 0;
+    for _ in 0..8 {
+        let change = next_change(&player);
+        let is_undone = player.below(6) == 0;
+        let work = |teller: &mut Teller| {
+            if !is_undone {
+                return teller.make(change);
+            }
+            teller.begin_read()?;
+            let answer = teller.prepare().and_then(|()| teller.append(change)).and_then(|()| teller.roll_back());
+            let answer = answer.and_then(|()| teller.check_snapshot());
+            let ended = teller.end_read();
+            answer.and(ended)
+        };
+        teller = survive(&player, &site, files, &mut deaths, teller, work);
+    }
+    deaths
+}
+
+/// Runs checkpoints in changing modes, and closes and opens between them. Gives how many of its connections died.
+fn copy(player: Player, site: &Site, files: &MemoryVfs) -> usize {
+    let site = site.by_way_of(Arc::new(player.clone()));
+    let mut teller = open(&site);
+    let mut deaths = 0;
+    for _ in 0..10 {
+        let mode = CHECKPOINT_MODES[player.below(CHECKPOINT_MODES.len())];
+        let mut patience = player.below(30);
+        let work = |teller: &mut Teller| {
+            let mut wait = || {
+                patience = patience.saturating_sub(1);
+                patience > 0
+            };
+            teller.checkpoint_with(mode, &mut wait).map(|_| ())
+        };
+        teller = survive(&player, &site, files, &mut deaths, teller, work);
+        if player.below(4) == 0 {
+            if let Err(error) = teller.close() {
+                assert!(is_in_the_way(error), "{:?}", error);
+            }
+            teller = open(&site);
+        }
+    }
+    deaths
+}
+
+/// One thread with up to three connections, each of which begins, looks again, and ends.
+fn read(player: Player, site: &Site) {
+    let site = site.by_way_of(Arc::new(player.clone()));
+    let mut tellers: Vec<Teller> = (0..1 + player.below(3)).map(|_| open(&site)).collect();
+    for _ in 0..40 {
+        let index = player.below(tellers.len());
+        let teller = &mut tellers[index];
+        if !teller.is_reading() {
+            if let Err(error) = teller.begin_read() {
+                assert!(is_in_the_way(error), "{:?}", error);
+            }
+        } else if player.below(2) == 0 {
+            teller.check_snapshot().unwrap();
+        } else {
+            teller.check_snapshot().unwrap();
+            teller.end_read().unwrap();
+        }
+    }
+}
+
+/// As `read`, as a program with the C library. Gives how many transactions it had.
+fn read_as_c(player: Player, site: &Site) -> usize {
+    let site = site.by_way_of(Arc::new(player.clone().with_whole_loads()));
+    let mut readers: Vec<CReader> = Vec::new();
+    let mut count = 0;
+    for _ in 0..80 {
+        if readers.len() < 2 {
+            readers.extend(CReader::open(&site));
+            continue;
+        }
+        let reader = &mut readers[player.below(2)];
+        if !reader.is_reading() {
+            count += usize::from(reader.try_begin());
+        } else if player.below(2) == 0 {
+            reader.check_snapshot();
+        } else {
+            reader.check_snapshot();
+            reader.end();
+        }
+    }
+    count
+}
