@@ -25,3 +25,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     nor `VACUUM INTO` reaches a file.
   - `Flag::AttachCreate` and `Flag::AttachWrite` are on by default. Without them ATTACH creates and writes no file.
   - `Settings::attaches_uris` takes a URI behind ATTACH and `VACUUM INTO`, which is a path without it.
+- let a program add functions, collations, and modules, and bound statements by an authorizer (#NN)
+  - `Connection::add_function` takes a function of a row, of a group, or of a window, `add_collation` an order of texts,
+    and `add_module` a module of virtual tables. `remove_function`, `remove_collation`, and `remove_module` take them
+    out again. They get and give UTF-8, whatever the encoding of the database is.
+  - `Connection::set_authorizer` has a closure asked for each access of a statement as it is prepared.
+  - The types that these name are exported, such as `FunctionDefinition`, `Module`, `HostStatement`, and `Access`.

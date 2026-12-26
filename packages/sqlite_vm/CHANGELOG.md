@@ -191,6 +191,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     not reached it, as `DETACH` of SQLite does. Both were `VmError::DatabaseInUse`.
   - `Machine::is_statement_running` tells whether a statement stands on a row, which a `VACUUM` refuses, and
     `Machine::set_last_insert_rowid` sets what `last_insert_rowid()` answers.
+- let a module stand around another one (#NN)
+  - `ConnectedTable::into_parts`, `Row::new`, and `FilterCall::lists` with the new trait `ListSource` let a module change
+    what passes between another one and the machine, such as the encoding of the texts.
 
 ### Fixes
 

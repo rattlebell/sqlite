@@ -104,6 +104,27 @@ export const buildRunQuestion = (statement) =>
   };
 };
 
+const heardAccessPattern = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
+
+// The same question, whose value has accesses too: what the authorizer of the shell hears of until it is answered.
+export const addAccesses = ({ command, parseAnswer }) =>
+{
+  return {
+    command: `.auth on\n${command}\n.auth off`,
+    // An error stands before or behind these lines.
+    parseAnswer: (answer) => ({
+      ...parseAnswer(answer.replaceAll(heardAccessPattern, '')),
+      accesses: Array.from(answer.matchAll(heardAccessPattern), (match) => normalizeShownText(match.groups.access)),
+    }),
+  };
+};
+
+// The accesses of an answer of the test program, in the form that the shell shows them in.
+export const parseAccesses = (words) =>
+{
+  return words.split(',').filter((access) => access !== '').map((access) => normalizeShownText(decodeHex(access)));
+};
+
 // Runs a CREATE statement and takes it back. The value has schemaTexts too, the column sql of the schema tables in hex.
 export const buildCreateQuestion = (statement) =>
 {
