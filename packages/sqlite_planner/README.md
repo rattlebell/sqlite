@@ -18,11 +18,12 @@ aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and DELETE 
 constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with foreign keys and their
 actions where the connection enforces them. It plans an UPDATE with one stored table behind FROM, an INSERT into a view
 with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE,
-VACUUM, and EXPLAIN of all these. Where a database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built
-with `SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1` alone, as a build without it does. Everything else is an
-`Err` of the kind `Unsupported`, which names what is missing: of a query, a window, a compound, and a query within it,
-of a change, UPDATE and DELETE of a view or of a virtual table, several tables or a query behind the FROM of an UPDATE,
-and any FROM of an UPDATE within a trigger.
+VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check. Where a
+database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE
+writes `sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which
+names what is missing: of a query, a window, a compound, and a query within it, of a change, UPDATE and DELETE of a view
+or of a virtual table, several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE within a
+trigger.
 
 ## Example
 
@@ -57,6 +58,18 @@ assert_eq!(program.parameter_count(), 1);
 - `StatementPlan::read_parameters()` gives the `PlannedParameters`: what the plan rests on of the values that the
   parameters had. `PlannedParameters::fit(&values)` says whether the plan is right with other values too, and
   `PlannedParameters::byte_count()` how much memory the values in it take.
+- `plan_integrity_check(&check, &catalog, &environment)` gives an `IntegrityPlan`, whose `compile()` is the one
+  `Program` that holds the databases against their schemas, in the order of their ids: their pages, the rows of their
+  tables, and the entries of the indexes. It gives each message as a row, and one row `ok` where there is none in any of
+  them.
+- `IntegrityCheck { database, table, is_quick, most_messages }` says what it checks: one database or every one, every
+  table or the one of a name, whether it leaves out the look for each entry, as `PRAGMA quick_check` does, and how many
+  messages end it, over all databases together. `IntegrityCheck::of_pragma(database, value, is_quick)` reads the value
+  of the pragma.
+- `plan_foreign_key_check(database, table, &catalog, &environment)` gives a `ForeignKeyCheckPlan`, whose `compile()` is
+  the `Program` of `PRAGMA foreign_key_check`: a row with the table, the rowid, the parent, and the number of the key
+  for each row that has no parent. The rowid is NULL in a table WITHOUT ROWID. A parent that does not fit its key is an
+  error.
 - `PlanEnvironment { catalog, statistics, settings, parameters }` is what a plan rests on beside the statement: the
   schemas it was prepared with, what ANALYZE found out about their rows, the settings of the connection that only a plan
   reads, and the values that the parameters have right now, or fewer where the last ones have none yet. The other
@@ -73,8 +86,8 @@ assert_eq!(program.parameter_count(), 1);
   `sqlite3_error_offset` gives.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`,
-`ConnectionTask`, and `VacuumTask` hold functions and collations, `PlanEnvironment` holds the catalog, and
-`PlannedParameters` holds values, of which one can be a real number.
+`ConnectionTask`, `VacuumTask`, `IntegrityPlan`, and `ForeignKeyCheckPlan` hold functions and collations,
+`PlanEnvironment` holds the catalog, and `PlannedParameters` holds values, of which one can be a real number.
 
 ## What a connection does itself
 
@@ -84,9 +97,10 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   which is NULL without one. Then open the database, read its schema, and put it into the `Catalog` with `attach`.
 - `Detach { values }`: run the program, whose one row holds the name of the schema, then close that database and take it
   out of the `Catalog` with `detach`.
-- `Pragma { database, name, value }`: read or set what the PRAGMA names. The value is one text, without quotes and with
-  its minus. `read_schema_pragma` of `sqlite_schema` answers those that only read the schema. `page_size` without a
-  value is a program, since virtual tables ask for it within a statement, where no connection carries out a task.
+- `Pragma { database, name, value }`: read or set what the PRAGMA names. The value is a `PragmaValue` of
+  `sqlite_syntax`, whose `to_text` is its text without quotes and with its minus. `read_schema_pragma` of
+  `sqlite_schema` answers those that only read the schema. `page_size` without a value is a program, since virtual
+  tables ask for it within a statement, where no connection carries out a task.
 - `Vacuum(VacuumTask { database, file, new_database, begin, copy })`: write the database anew, as below.
 
 A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
@@ -112,6 +126,15 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
    `sqlite3BtreeCopyFile`, here `Machine::replace_with_copy`, which rolls the transaction back where it fails. The
    commit counts the change counter up.
 6. Commit, or roll back after a failure. Then close the new database and read every schema anew, also after a failure.
+
+For `PRAGMA integrity_check` and `quick_check`, give the database and the value of the task to
+`IntegrityCheck::of_pragma`, and run the one program of `plan_integrity_check`. A number is the most messages, by the
+digits that it begins with and without its sign, so `-3` is 3 and `2.9` is 2. It is 100 without one, and for 0. Any
+other value is the name of a table, which counts in the database where it is found first. So is a number in quotes, one
+that begins with a point, and one past 2147483647.
+
+`PRAGMA foreign_key_check` takes the name of a table alone, a number too, so give `plan_foreign_key_check` the text of
+the value. Without one it goes over the main database, or over the one that stands before its name.
 
 BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
 
@@ -180,7 +203,8 @@ rows and runs none, and without `0x02` it does nothing. Without a mask it is `0x
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
-`changes()`, `total_changes()`, and `last_insert_rowid()`.
+`changes()`, `total_changes()`, and `last_insert_rowid()`. A program names the table and the kind of each change of a
+row that `sqlite3_update_hook` hears of, for the hook of `Machine::set_update_hook`.
 
 ## How it is built
 
@@ -258,6 +282,10 @@ but rows without ORDER BY can come in another order:
 - An index has 1,000 samples at most, with 4,194,304 bytes together. One with more counts as an index without samples.
   ANALYZE writes 24. What a broken sample holds is read as SQLite reads it, and never past its end.
 
+A check reads a file that can be damaged anywhere. It ends for any, since a walk of `sqlite_btree` does, and gives at
+most as many messages as it may. What cannot be read is a message or an error of the program. In a tree that names one
+page many times, which is damage, a walk can take very long, as in SQLite.
+
 ## What differs from SQLite
 
 - **This version** turns no EXISTS into a join. SQLite can choose other loops by that, so rows without ORDER BY can come
@@ -306,6 +334,19 @@ but rows without ORDER BY can come in another order:
 - **Statistics that go.** SQLite keeps the `sz=` of an index, and the number of rows of a table that has none in
   `sqlite_stat1` any more, until it reads the schema again. Here both go as the statistics are read again, so behind a
   second ANALYZE the two can choose other loops.
+- **The checks over a damaged page** give the messages of SQLite in its order until they come to a cell or a header
+  that `sqlite_btree` refuses, such as a cell that begins outside its page or runs past its end. There the program ends
+  with `database disk image is malformed`, as an error, and SQLite goes on with the bytes that it finds. So it does with
+  a record that has no header, which SQLite takes for one without columns, and for which this package gives that text as
+  its last row. A CHECK with `IS NULL` or `typeof` reads the whole value here, so a damaged overflow chain ends it, and
+  SQLite looks at the type alone. Where the file ends within a page, the rest of that page is 0 here, and SQLite can
+  fail with `disk I/O error`.
+- **The checks of a value.** A value of the reserved types 10 and 11 is an error where a check reads it, and NULL in
+  SQLite. Where a computed real in an index differs from that of the row in its last bits alone, both say that the index
+  `stores an imprecise floating-point value`. If the index or its column names `COLLATE BINARY`, SQLite says
+  `values differ from index` too. This package takes that for the collation it has without the words, for which both say
+  no more.
+- **A check of a table without a tree**, whose row in the schema names no page, is refused before it runs.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
 - **`PRAGMA page_size`** reads the database in a transaction, so it says what is true now, also where another connection

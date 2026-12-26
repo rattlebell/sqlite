@@ -23,8 +23,11 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
     samples, as SQLite does: each fault counts for something, and none is an error.
 - let a module declare its table by SQL (#69)
   - The `Default` of `SortDirection` is `Ascending`.
-- tell how long a value of a record is by its type (#71)
-  - `content_length` gives the bytes of content that a type in the header of a record stands for.
+- check the rows of a database against its schema (#72)
+  - `RecordLayout` says by the header of a record where each of its values stands, as a `ValuePlace`, without the values.
+  - `rowid_of_entry` reads the rowid at the end of an entry of an index.
+  - `leading_integer` reads the number of 32 bits at the start of a text.
+  - `Varint::MAX_LENGTH` is the number of bytes of the longest varint.
 
 ### Fixes
 

@@ -62,6 +62,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `ConstraintKind` has the new variant `CommitHook`, and `SorterError` the new variant `Interrupted`.
   - A walk over a whole tree and the merge of a sorter ask the progress hook too, so it is asked more often than by the
     count of the instructions.
+- check the rows of a database against its schema (#72)
+  - `Instruction::CheckIntegrity` has the new field `scope`, the `IntegrityScope` of `sqlite_btree`, and the new field
+    `counts`, the registers that take how many entries each tree has.
 
 ### Features
 
@@ -165,6 +168,13 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `VmError::OutOfMemory`, and `bloom_filter_limit_bytes` that of a Bloom filter, past which the filter is left out.
 - name the primary result codes (#71)
   - `ResultCode` has a constant for each of them, such as `ResultCode::BUSY` for `SQLITE_BUSY`.
+- check the rows of a database against its schema (#72)
+  - `Instruction::JumpIfDamaged` and `Instruction::JumpByColumnType` look at the header of a stored record, without its
+    values.
+  - `Instruction::SeekNearKey` finds the entry whose computed reals differ from a key in their last bits, and
+    `Instruction::EntryRowid` reads the rowid of an entry.
+  - `StrictType::stored_types` gives the types of the values that a record holds for a column of a STRICT table, and
+    `ValueType::name` what `typeof` answers.
 
 ### Fixes
 
@@ -183,6 +193,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     loads its constants behind its `Instruction::Halt` and jumps back from there. So a table that keeps rows in memory,
     such as one of FTS5, does not write out each of them by itself any more.
   - One that gives rows, as with RETURNING, always takes a savepoint there, as in SQLite.
+- check the rows of a database against its schema (#72)
+  - `Instruction::Column` reads a value that stands before a damaged overflow page. It was an error of the code
+    `SQLITE_CORRUPT`.
 
 ## 0.2.0
 

@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+//! The check of the entries that a row has in the indexes beside its table.
+
+use rattlebell__sqlite_schema::BoundIndex;
+use rattlebell__sqlite_vm::{
+    Comparison, Direction, IndexCursor, Instruction, KeySource, Label, Register, RegisterRange, SeekBound,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::check::IndexCheck;
+use crate::write::check::messages::Messages;
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::TableRow;
+
+/// An index whose entries are checked, with the cursor on it.
+pub(crate) struct CheckedIndex<'p> {
+    pub(crate) check: &'p IndexCheck,
+    pub(crate) bound: &'p BoundIndex,
+    pub(crate) cursor: IndexCursor,
+    /// How many columns an entry has.
+    pub(crate) column_count: usize,
+    /// How many rows an index that leaves some out has an entry for, or `None` for one of every row.
+    pub(crate) row_count: Option<Register>,
+}
+
+impl RoutineWriter<'_> {
+    /// Checks that an index has the entry of a row, and that no other one has its key where it is unique. Of what is
+    /// wrong with an entry only the first has a message, but for a real that is off in its last bits, behind which the
+    /// check goes on.
+    pub(crate) fn check_entry(
+        &mut self,
+        row: &TableRow,
+        index: &CheckedIndex<'_>,
+        row_number: Register,
+        messages: &Messages,
+    ) -> Result<(), PlanError> {
+        let CheckedIndex { check, cursor, column_count, row_count, .. } = *index;
+        let done = self.code.label();
+        // Otherwise the statement is refused in the end.
+        if let Some(entry) = self.write_entry(row, check.index, column_count, done)? {
+            if let Some(row_count) = row_count {
+                self.code.push(Instruction::AddTo { register: row_count, amount: 1 });
+            }
+            self.seek_entry(index, entry, row_number, messages, done)?;
+            if row.table.table.has_rowid() {
+                self.check_end_of_entry(index, entry, row_number, messages, done)?;
+            }
+            if !check.collated.is_empty() {
+                self.check_texts_of_entry(index, entry, row_number, messages, done)?;
+            }
+            if let Some(nullable) = &check.nullable {
+                self.check_next_entry(index, entry, nullable, messages, done)?;
+            }
+        }
+        self.code.place(done);
+        Ok(())
+    }
+
+    /// Goes to the entry of a row.
+    fn seek_entry(
+        &mut self,
+        index: &CheckedIndex<'_>,
+        entry: RegisterRange,
+        row_number: Register,
+        messages: &Messages,
+        done: Label,
+    ) -> Result<(), PlanError> {
+        let (cursor, name) = (index.cursor, index.bound.index.name.as_bytes());
+        let (absent, missing, found) = (self.code.label(), self.code.label(), self.code.label());
+        self.code.push(Instruction::SeekKey { cursor, bound: SeekBound::Equal, key: entry, if_none: absent });
+        self.code.push(Instruction::Jump { to: found });
+        self.code.place(absent);
+        self.code.push(Instruction::SeekNearKey { cursor, key: entry, if_none: missing });
+        let imprecise = [b"index ", name, b" stores an imprecise floating-point value for row "];
+        let message = self.load_row_message(&imprecise, row_number, &[])?;
+        self.report(message, messages);
+        self.code.push(Instruction::Jump { to: found });
+        self.code.place(missing);
+        self.report_entry(&[b"row "], row_number, &[b" missing from index ", name], messages, done)?;
+        self.code.place(found);
+        Ok(())
+    }
+
+    /// Checks that an entry ends with its rowid, since a search by the index reads that from the end.
+    fn check_end_of_entry(
+        &mut self,
+        index: &CheckedIndex<'_>,
+        entry: RegisterRange,
+        row_number: Register,
+        messages: &Messages,
+        done: Label,
+    ) -> Result<(), PlanError> {
+        let rowid = register_of(entry, index.column_count.checked_sub(1).ok_or(PlanErrorKind::Inconsistent)?)?;
+        let (into, sound) = (self.code.register(), self.code.label());
+        self.code.push(Instruction::EntryRowid { cursor: index.cursor, into });
+        self.jump_by_registers(Comparison::Equal, into, rowid, false, sound);
+        let behind: [&[u8]; 2] = [b" of index ", index.bound.index.name.as_bytes()];
+        self.report_entry(&[b"rowid not at end-of-record for row "], row_number, &behind, messages, done)?;
+        self.code.place(sound);
+        Ok(())
+    }
+
+    /// Checks that an entry holds the very texts of the row where its collation takes others for them.
+    fn check_texts_of_entry(
+        &mut self,
+        index: &CheckedIndex<'_>,
+        entry: RegisterRange,
+        row_number: Register,
+        messages: &Messages,
+        done: Label,
+    ) -> Result<(), PlanError> {
+        let collated = &index.check.collated;
+        let (differs, sound) = (self.code.label(), self.code.label());
+        let column = *collated.last().ok_or(PlanErrorKind::Inconsistent)?;
+        let cursor = index.cursor.into();
+        self.code.push(Instruction::JumpIfDamaged { cursor, column, to: messages.damaged });
+        let stored = self.read_columns(index.cursor.into(), collated.iter().copied())?;
+        for (place, column) in collated.iter().enumerate() {
+            let (stored, of_row) = (register_of(stored, place)?, register_of(entry, *column)?);
+            self.jump_by_registers(Comparison::NotEqual, stored, of_row, false, differs);
+        }
+        self.code.push(Instruction::Jump { to: sound });
+        self.code.place(differs);
+        let behind: [&[u8]; 2] = [b" values differ from index ", index.bound.index.name.as_bytes()];
+        self.report_entry(&[b"row "], row_number, &behind, messages, done)?;
+        self.code.place(sound);
+        Ok(())
+    }
+
+    /// Checks that the entry behind that of a row has another key. A key with a NULL can be there more than once.
+    fn check_next_entry(
+        &mut self,
+        index: &CheckedIndex<'_>,
+        entry: RegisterRange,
+        nullable: &[usize],
+        messages: &Messages,
+        done: Label,
+    ) -> Result<(), PlanError> {
+        for place in nullable {
+            self.jump_if_null(register_of(entry, *place)?, done);
+        }
+        let definition = &index.bound.index;
+        let next = self.code.label();
+        let cursor = index.cursor.into();
+        self.code.push(Instruction::Step { cursor, direction: Direction::Forwards, to: next, counted_as: None });
+        self.code.push(Instruction::Jump { to: done });
+        self.code.place(next);
+        self.code.push(Instruction::CompareKey {
+            left: KeySource::Entry(index.cursor),
+            right: entry.part(0, definition.key.len()).ok_or(PlanErrorKind::Inconsistent)?,
+            if_less: None,
+            if_equal: None,
+            if_greater: Some(done),
+        });
+        let message = self.load_message(&[b"non-unique entry in index ", definition.name.as_bytes()])?;
+        self.report(message, messages);
+        Ok(())
+    }
+
+    /// Gives the message on the entry of a row that ends the check of that entry.
+    fn report_entry(
+        &mut self,
+        before: &[&[u8]],
+        row_number: Register,
+        behind: &[&[u8]],
+        messages: &Messages,
+        done: Label,
+    ) -> Result<(), PlanError> {
+        let message = self.load_row_message(before, row_number, behind)?;
+        self.report(message, messages);
+        self.code.push(Instruction::Jump { to: done });
+        Ok(())
+    }
+}

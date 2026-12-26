@@ -4,12 +4,13 @@ use std::cmp::Ordering;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError, CursorId, KeyCursorId, RowCursorId, SeekPosition};
 use rattlebell__sqlite_format::{
-    encode_record, KeyOrder, KeyProbe, PageNumber, RecordReader, SchemaFormat, TextEncoding, Value, ValueRef,
+    encode_record, rowid_of_entry, KeyOrder, KeyProbe, PageNumber, RecordLayout, RecordReader, SchemaFormat,
+    TextEncoding, Value, ValuePlace, ValueRef, Varint,
 };
 
+use crate::core::conversion::ValueType;
 use crate::core::database::DatabaseId;
 use crate::core::rowid::{seek_for, RowidSeek, SeekBound};
-use crate::core::value_place::{header_length, place_of, ValuePlace, LENGTH_SIZE};
 use crate::error::VmError;
 use crate::machine::hooks::Progress;
 use crate::program::instruction::Direction;
@@ -143,6 +144,15 @@ pub(crate) struct ReadRecord {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// Where a column of the entry of a cursor stands.
+enum ColumnPlace {
+    /// The cursor stands on no entry.
+    NoEntry,
+    /// The record ends before the column.
+    Missing,
+    At(ValuePlace),
+}
+
 impl CurrentRow {
     /// The record of the entry `cursor` stands on, read anew only after a change of the trees, or `None` without one.
     /// Before it is read it is held against `length_limit`, as in `payload_within`.
@@ -178,39 +188,29 @@ pub(crate) fn payload_within(
     }
 }
 
-/// The place of a value in the record of the entry `cursor` stands on, of which this reads the header alone.
+/// The place of a value in the record of the entry `cursor` stands on, of which this reads the header alone, or `None`
+/// where the record ends before the column.
 pub(crate) fn find_place(
     trees: &mut Btree,
     cursor: CursorId,
     column: usize,
 ) -> Result<Option<ValuePlace>, VmError> {
-    let record_length = trees.payload_length(cursor)?;
-    let mut start = vec![0; record_length.min(LENGTH_SIZE) as usize];
+    let length = trees.payload_length(cursor)?;
+    let mut start = vec![0; length.min(Varint::MAX_LENGTH as u64) as usize];
     trees.read_payload(cursor, 0, &mut start)?;
-    let mut header = vec![0; header_length(&start, record_length)?];
-    trees.read_payload(cursor, 0, &mut header)?;
-    Ok(place_of(&header, record_length, column)?)
-}
-
-/// As `column_of`, for a record that is too long to read whole: it reads no other value. One longer than `length_limit`
-/// is `VmError::TooLong`. `OP_Column` in `vdbe.c`.
-fn read_column_alone(
-    trees: &mut Btree,
-    cursor: CursorId,
-    column: usize,
-    missing: &Value,
-    length_limit: usize,
-) -> Result<Value, VmError> {
-    let Some(place) = find_place(trees, cursor, column)? else { return Ok(missing.clone()) };
-    if place.length > length_limit as u64 {
-        return Err(VmError::TooLong);
+    let header_length = RecordLayout::header_length(&start, length)?;
+    if header_length > start.len() {
+        start.resize(header_length, 0);
+        trees.read_payload(cursor, 0, &mut start)?;
     }
-    let mut record = place.own_header();
-    let start = record.len();
-    // The trees held the record against the pages of the database as they read its header, so it has these bytes.
-    record.resize(start + place.length as usize, 0);
-    trees.read_payload(cursor, place.start, &mut record[start..])?;
-    column_of(&record, 0, missing)
+    for (index, place) in RecordLayout::new(&start, length)?.enumerate() {
+        // A fault before the column is one of the record, not its end.
+        let place = place?;
+        if index == column {
+            return Ok(Some(place));
+        }
+    }
+    Ok(None)
 }
 
 /// `None` in place of the error that the trees give where the entry of a cursor is gone.
@@ -343,7 +343,9 @@ impl AnyCursor {
     }
 
     /// The value of a column of the record, or `missing` where the record ends before it. Of a record longer than
-    /// `length_limit` it reads that value alone, which is `VmError::TooLong` where it is longer too.
+    /// `length_limit` it reads that value alone, which is `VmError::TooLong` where it is longer too, and so of one
+    /// whose overflow chain is damaged, where the pages up to the damage still give their values. `OP_Column` in
+    /// `vdbe.c`.
     pub(crate) fn column(
         &mut self,
         trees: &mut VersionedTrees,
@@ -354,9 +356,81 @@ impl AnyCursor {
         match self.row.record(trees, self.id, length_limit) {
             Ok(Some(record)) => column_of(record, column, missing),
             Ok(None) => Ok(Value::Null),
-            Err(VmError::TooLong) => read_column_alone(trees.trees(), self.id, column, missing, length_limit),
+            Err(VmError::TooLong | VmError::Btree(BtreeError::Corrupt { .. })) => {
+                self.lone_column(trees, column, missing, length_limit)
+            }
             Err(error) => Err(error),
         }
+    }
+
+    /// As `column`, but it reads no other value.
+    fn lone_column(
+        &mut self,
+        trees: &mut VersionedTrees,
+        column: usize,
+        missing: &Value,
+        length_limit: usize,
+    ) -> Result<Value, VmError> {
+        let place = match self.place_of(trees, column)? {
+            ColumnPlace::NoEntry => return Ok(Value::Null),
+            ColumnPlace::Missing => return Ok(missing.clone()),
+            ColumnPlace::At(place) => place,
+        };
+        if place.length > length_limit as u64 {
+            return Err(VmError::TooLong);
+        }
+        // The trees held the record against the pages of the database as they read its header, so it has these bytes.
+        let mut content = vec![0; place.length as usize];
+        trees.trees().read_payload(self.id, place.offset, &mut content)?;
+        Ok(place.read(&content)?.to_value())
+    }
+
+    /// The type of a column of the record, or that of `missing` where the record ends before it. It comes from the
+    /// header alone.
+    pub(crate) fn column_type(
+        &mut self,
+        trees: &mut VersionedTrees,
+        column: usize,
+        missing: &Value,
+    ) -> Result<ValueType, VmError> {
+        Ok(match self.place_of(trees, column)? {
+            ColumnPlace::NoEntry => ValueType::Null,
+            ColumnPlace::Missing => ValueType::of(missing.as_value_ref()),
+            ColumnPlace::At(place) => ValueType::of_serial_type(place.serial_type),
+        })
+    }
+
+    /// Whether the header of the record is sound up to a column, and the record long enough for the values up to there.
+    pub(crate) fn is_sound_up_to(&mut self, trees: &mut VersionedTrees, column: usize) -> Result<bool, VmError> {
+        match self.place_of(trees, column) {
+            Ok(_) => Ok(true),
+            Err(VmError::DamagedRecord(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Where a column stands in the record. It reads the header alone.
+    fn place_of(&mut self, trees: &mut VersionedTrees, column: usize) -> Result<ColumnPlace, VmError> {
+        if !matches!(self.row, CurrentRow::Entry(_)) {
+            return Ok(ColumnPlace::NoEntry);
+        }
+        match find_place(trees.trees(), self.id, column) {
+            Ok(Some(place)) => Ok(ColumnPlace::At(place)),
+            Ok(None) => Ok(ColumnPlace::Missing),
+            Err(VmError::Btree(BtreeError::NoEntry)) => Ok(ColumnPlace::NoEntry),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The rowid at the end of the entry of an index, `None` for NULL. An entry longer than `length_limit` is
+    /// `VmError::TooLong`.
+    pub(crate) fn entry_rowid(
+        &mut self,
+        trees: &mut VersionedTrees,
+        length_limit: usize,
+    ) -> Result<Option<i64>, VmError> {
+        let entry = self.row.record(trees, self.id, length_limit)?;
+        Ok(entry.map(rowid_of_entry).transpose()?)
     }
 
     /// The whole record of the entry, `None` for NULL. One longer than `length_limit` is `VmError::TooLong`.

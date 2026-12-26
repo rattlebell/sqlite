@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+
+//! The checks of the databases: which trees, rows, and entries they go over, and in which order.
+//! `PRAGMA integrity_check`, `PRAGMA quick_check`, and `PRAGMA foreign_key_check` in `pragma.c`.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::PageNumber;
+use rattlebell__sqlite_schema::{
+    find_checked_children, find_checked_relations, BoundIndex, BoundTable, Catalog, CheckedRelation, CheckedRelations,
+    ColumnIndex, Environment, IndexPosition,
+};
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::{Affinity, DatabaseId, DatabaseUse, IntegrityScope};
+
+use crate::environment::encoding_of;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::check::{
+    ColumnCheck, DatabaseCheckPlan, ForeignKeyCheckPlan, IndexCheck, IntegrityCheck, IntegrityPlan, TableCheckPlan,
+    TypeCheck,
+};
+use crate::plan::loops::can_be_null;
+use crate::plan::statement::ProgramHeader;
+
+/// The collation that takes no two different texts for one.
+const BINARY: &[u8] = b"BINARY";
+
+/// `SQLITE_INTEGRITY_CHECK_ERROR_MAX`.
+const MOST_MESSAGES: u32 = 100;
+
+/// Chooses how `PRAGMA integrity_check` or `PRAGMA quick_check` goes over the databases, one after the other in the
+/// order of their ids. Each row of its program is a message, and the one row is `ok` where nothing is wrong. A row of a
+/// table that cannot be read ends the program with the message `database disk image is malformed`, and a tree that
+/// cannot be gone through ends it with an error.
+pub fn plan_integrity_check(
+    check: &IntegrityCheck,
+    catalog: &Catalog,
+    environment: &Environment,
+) -> Result<IntegrityPlan, PlanError> {
+    let checked = find_checked_relations(check.database, check.table.as_ref(), catalog, environment)?;
+    if checked.is_empty() {
+        return Err(PlanErrorKind::Inconsistent.into());
+    }
+    let header = header_of(checked.iter().map(|checked| checked.database), catalog, environment)?;
+    let databases = checked.into_iter().map(|checked| database_check(checked, check, catalog, environment));
+    Ok(IntegrityPlan {
+        header,
+        is_quick: check.is_quick,
+        most_messages: check.most_messages.map_or(MOST_MESSAGES, NonZeroU32::get),
+        databases: databases.collect::<Result<_, _>>()?,
+    })
+}
+
+/// Chooses how `PRAGMA foreign_key_check` goes over a database, the main one where none is written, or over the first
+/// table of a name alone. Each row of its program is a row of a child that points to none of its parent: the table, the
+/// rowid or NULL in a table without one, the name of the parent, and the number of the key.
+pub fn plan_foreign_key_check(
+    database: Option<DatabaseId>,
+    table: Option<&Text>,
+    catalog: &Catalog,
+    environment: &Environment,
+) -> Result<ForeignKeyCheckPlan, PlanError> {
+    let children = find_checked_children(database, table, catalog, environment)?;
+    let header = header_of(children.first().map(|child| child.database), catalog, environment)?;
+    Ok(ForeignKeyCheckPlan { header, children })
+}
+
+/// What a program says of itself that reads these databases.
+fn header_of(
+    databases: impl IntoIterator<Item = DatabaseId>,
+    catalog: &Catalog,
+    environment: &Environment,
+) -> Result<ProgramHeader, PlanError> {
+    let databases = databases.into_iter().map(|database| {
+        let schema_cookie = catalog.schema(database).map(|schema| schema.header().cookie);
+        DatabaseUse { database, write: None, schema_cookie }
+    });
+    Ok(ProgramHeader::new(encoding_of(catalog)?, databases.collect(), 0, &environment.settings))
+}
+
+fn database_check(
+    checked: CheckedRelations,
+    check: &IntegrityCheck,
+    catalog: &Catalog,
+    environment: &Environment,
+) -> Result<DatabaseCheckPlan, PlanError> {
+    let CheckedRelations { database, relations } = checked;
+    let schema = catalog.schema(database).ok_or(PlanErrorKind::Inconsistent)?;
+    // SQLite puts a 0 in front of the roots of a single table.
+    let mut trees = CheckedTrees { roots: Vec::new(), zero_count: usize::from(check.table.is_some()) };
+    let mut tables = Vec::with_capacity(relations.len());
+    let mut modules = Vec::new();
+    for relation in relations {
+        match relation {
+            CheckedRelation::Table(table) => {
+                let checks_conditions = !environment.settings.ignores_check_constraints;
+                tables.push(table_check(table, check.is_quick, checks_conditions, &mut trees)?);
+            }
+            CheckedRelation::Virtual(declared) => {
+                trees.pass_over();
+                modules.extend(declared);
+            }
+            CheckedRelation::View => trees.pass_over(),
+        }
+    }
+    let (name, scope) = (schema.name().clone(), trees.scope());
+    Ok(DatabaseCheckPlan { database, name, scope, roots: trees.roots, tables, modules })
+}
+
+/// The trees of the relations so far.
+struct CheckedTrees {
+    roots: Vec<PageNumber>,
+    /// How many roots of SQLite in front of the first tree are 0, which is that of a view and of a table of a module.
+    zero_count: usize,
+}
+
+impl CheckedTrees {
+    /// Goes on behind a relation without a tree.
+    fn pass_over(&mut self) {
+        if self.roots.is_empty() {
+            self.zero_count += 1;
+        }
+    }
+
+    fn add(&mut self, root: Option<PageNumber>) -> Result<(), PlanError> {
+        self.roots.push(root.ok_or(PlanErrorKind::MissingRoot)?);
+        Ok(())
+    }
+
+    /// What is checked beside the trees. SQLite takes a 0 in the first place for the sign that the roots are not all,
+    /// and then the freelist for a part of the schema table, which it looks for in the second place alone.
+    /// `sqlite3BtreeIntegrityCheck` in `btree.c`.
+    fn scope(&self) -> IntegrityScope {
+        match (self.zero_count, self.roots.first()) {
+            (0, _) => IntegrityScope::Database,
+            (1, Some(&PageNumber::FIRST)) => IntegrityScope::TreesAndFreelist,
+            _ => IntegrityScope::Trees,
+        }
+    }
+}
+
+fn table_check(
+    table: Arc<BoundTable>,
+    is_quick: bool,
+    checks_conditions: bool,
+    trees: &mut CheckedTrees,
+) -> Result<TableCheckPlan, PlanError> {
+    let definition = &table.table;
+    let own = table.indexes.iter().position(|bound| definition.is_own_tree(&bound.index));
+    let rows = trees.roots.len();
+    if definition.has_rowid() {
+        trees.add(definition.root)?;
+    }
+    let first_index_tree = trees.roots.len();
+    for bound in &table.indexes {
+        trees.add(bound.index.root)?;
+    }
+    let tree = match own {
+        Some(own) => first_index_tree + own,
+        None if definition.has_rowid() => rows,
+        None => return Err(PlanErrorKind::Inconsistent.into()),
+    };
+    let side_indexes = || {
+        let indexes = table.indexes.iter().enumerate().filter(|(place, _)| Some(*place) != own);
+        indexes.map(|(place, bound)| (IndexPosition::new(place), bound))
+    };
+    let whole_indexes = side_indexes().filter(|(_, bound)| bound.index.filter.is_none());
+    let whole_indexes = whole_indexes.map(|(position, _)| position).collect();
+    let indexes = if is_quick {
+        Vec::new()
+    } else {
+        side_indexes().map(|(position, bound)| index_check(&table, position, bound)).collect()
+    };
+    // The first one comes last, since SQLite has the others go to the fault and that one past it.
+    let conditions = (0..table.checks.len()).rev().filter(|_| checks_conditions).collect();
+    let columns = (0..definition.columns.len()).filter_map(|place| column_check(&table, ColumnIndex::new(place)));
+    let columns = columns.collect();
+    Ok(TableCheckPlan { tree, first_index_tree, whole_indexes, columns, conditions, indexes, table })
+}
+
+/// What a column is checked for, or `None` for one that takes every value.
+fn column_check(table: &BoundTable, column: ColumnIndex) -> Option<ColumnCheck> {
+    let definition = table.table.columns.get(column.position())?;
+    if table.table.rowid_alias() == Some(column) {
+        return None;
+    }
+    let type_check = match (definition.strict_type, definition.affinity) {
+        (Some(strict_type), _) => strict_type.stored_types().map(|_| TypeCheck::Strict(strict_type)),
+        (None, Affinity::Blob) => None,
+        (None, Affinity::Text) => Some(TypeCheck::Text),
+        (None, Affinity::Numeric | Affinity::Integer | Affinity::Real | Affinity::FlexibleNumeric) => {
+            Some(TypeCheck::Numeric)
+        }
+    };
+    let rejects_null = definition.not_null.is_some();
+    (rejects_null || type_check.is_some()).then_some(ColumnCheck { column, rejects_null, type_check })
+}
+
+fn index_check(table: &BoundTable, index: IndexPosition, bound: &BoundIndex) -> IndexCheck {
+    let key = bound.index.key.iter().enumerate();
+    let collated = key.clone().filter(|(_, term)| !term.collation.as_bytes().eq_ignore_ascii_case(BINARY));
+    let nullable = key.filter(|(_, term)| can_be_null(&table.table, &term.value));
+    IndexCheck {
+        index,
+        collated: collated.map(|(place, _)| place).collect(),
+        nullable: bound.index.uniqueness.map(|_| nullable.map(|(place, _)| place).collect()),
+    }
+}
