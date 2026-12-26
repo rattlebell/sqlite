@@ -60,7 +60,8 @@ assert!(registry.find("upper", 1).is_ok());
   which is that of `sqlite_vm`, and whether it uses a collation and reads or gives a subtype. The default is what
   `sqlite3_create_function` gives a function without a flag.
 - `Implementation` says what a program does for a call:
-  - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`.
+  - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`. A caller that puts a
+    function of its own around another one does so for each form by `ScalarForms::by_place`.
   - `Hosted`: it calls a `HostedFunction` of `sqlite_vm` with the statement around the call, for a function that a
     module brings beside its tables, such as `rtreecheck`. What the function runs there follows "Tables that keep their
     data in the database" in the README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md).

@@ -118,6 +118,7 @@ const packageModules = {
     'core::statement_cache': [],
     'core::transaction_end': [],
     connection: ['engine', 'error', 'flags', 'limits', 'settings'],
+    definitions: ['connection', 'error'],
     engine: ['core', 'error', 'flags', 'limits', 'settings'],
     error: ['core::parameter_slots', 'core::transaction_end', 'uri'],
     flags: [],
@@ -133,6 +134,7 @@ const packageModules = {
     ],
     transaction: ['connection', 'core::parameter_slots', 'core::transaction_end', 'engine', 'error'],
     uri: ['core::pragma_values'],
+    utf8_modules: ['engine'],
   },
   sqlite_fts5: {
     'core::declaration': ['core::quoting'],

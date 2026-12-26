@@ -206,6 +206,90 @@ says beside it where the statement begins that failed, and both count in the who
 `Debug` of `Error` show its kind and its code alone. `Debug` of `Row`, `ParameterList`, and `Named` shows no value, and
 that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which has no value of a parameter.
 
+## Functions, collations, and modules of the program
+
+The functions of the default build of SQLite are there from the start, with those of JSON, and so are `fts5`,
+`fts5vocab`, and `rtree`; "What is not there yet" says what of them does not run. A program adds its own to a
+connection:
+
+```rust
+/// Adds the function `initials(name)`, and the collation `TITLE`, which passes over the article of a title.
+fn add_definitions(connection: &Connection) -> Result<(), Error> {
+    let initials = FunctionDefinition::scalar("initials", ArgumentCount::Exactly(1), |call| {
+        let Some(name) = c_text_argument(call, 0) else { return Ok(Value::Null.into()) };
+        let name = String::from_utf8_lossy(&name);
+        let initials: String = name.split_whitespace().filter_map(|word| word.chars().next()).collect();
+        text_value(Cow::Owned(initials.into_bytes()), &call.context)
+    })?;
+    connection.add_function(initials)?;
+    connection.add_collation("title", |left, right| {
+        let [left, right] = [left, right].map(|title| title.strip_prefix(b"The ").unwrap_or(title));
+        left.cmp(right)
+    })
+}
+```
+
+- **A function** is a `FunctionDefinition`: `scalar` for one of a row, `aggregate` for one over a group or a window, and
+  `hosted` for one that runs SQL within its statement. The README of
+  [`rattlebell__sqlite_functions`](../sqlite_functions/README.md) says how each is written. The same name with another
+  number of arguments is another function, and one of the program goes before a built-in one.
+- **What a schema may call.** An index and a generated column take a function only with `Stability::Constant`. And the
+  schema of a file, its triggers, views, and constraints, calls one only where `Flag::TrustedSchema` is on or the
+  function is `Trust::Innocuous`. `Trust::DirectOnly` keeps one that has an effect out of a schema in any case, so that
+  no file runs it. `FunctionDefinition::with_properties` sets both.
+- **A collation** has to be a total order, and always the same one, since an index stands in the order that it had as
+  its rows were written. Behind a change of the order run `REINDEX title`.
+- **A module** is any `Module`, whose tables `CREATE VIRTUAL TABLE` makes. The README of
+  [`rattlebell__sqlite_vm`](../sqlite_vm/README.md) says what its parts are asked for. It declares the columns of a
+  table itself, or by the text of a CREATE TABLE through `HostStatement::read_declaration`.
+- **Every text is UTF-8**, whatever the encoding of the database is: that of an argument, of an answer, of a row of a
+  virtual table, and of the SQL that a module runs.
+- **`remove_function`, `remove_collation`, and `remove_module`** take one out again. What a schema still names is an
+  error then, as the statement is prepared that needs it.
+- **While a statement runs**, such as a `Rows` that is not at its end, no function and no collation is replaced or taken
+  out, `ErrorKind::Busy`. A new one can come, and a module can change at any time.
+
+These differ from SQLite:
+
+- Behind `remove_function` a built-in function of the name answers again. In SQLite it stays hidden.
+- `BINARY` cannot be replaced, `ErrorKind::Misuse`. For a LIKE over an index of `NOCASE` the planner goes by the order
+  of SQLite, so a replaced `NOCASE` has to give the letters A to Z the same places.
+- `PRAGMA collation_list` leaves out a collation that was taken out.
+- A module that replaces another one gets the tables of that connected anew, but for those that take part in the
+  transaction. In SQLite each table keeps the module that it was connected with, until the schema is read again.
+- A statement over a virtual table with a column whose collation is not there fails each time. SQLite looks for the
+  collation only as it connects the table.
+
+### Who may do what
+
+`set_authorizer` has a closure asked for each access of a statement as it is prepared, in the order in which SQLite
+asks. An `Action` says what it is, and `Access` beside it in which database, and for which view or trigger:
+
+```rust
+/// Has each statement from now on read the books, and do nothing else.
+fn allow_reading_books(connection: &Connection) -> Result<(), Error> {
+    connection.set_authorizer(Some(Box::new(|access| match access.action {
+        Action::Select => Authorization::Allow,
+        Action::Read { table, .. } if table.as_bytes() == b"book" => Authorization::Allow,
+        _ => Authorization::Deny,
+    })))
+}
+```
+
+`Authorization::Deny` refuses the statement, `ErrorKind::Unauthorized`. `Authorization::Ignore` lets it go on without
+the access, with NULL for a column that it reads. `None` asks nobody any more. What was prepared before is asked for
+again at its next run, and so is a statement whose schema changed.
+
+It is not asked about the ends of a `Transaction`, nor about what the connection reads for itself, such as a schema. The
+README of [`rattlebell__sqlite_schema`](../sqlite_schema/README.md) has the accesses that SQLite asks for otherwise.
+Three more differences are of this package:
+
+- What a table of `fts5` or `rtree` runs over its own tables can be asked for with each statement. SQLite prepares it
+  once for a connection, and reads a node of an R-tree without a statement.
+- SQLite asks for `PRAGMA data_version` too, by which FTS5 sees that another connection wrote, and for the reads of
+  `sqlite_stat1` behind an ANALYZE. Here nobody is asked for either.
+- Under an authorizer a statement that is prepared by its text is compiled each time, also where it was kept.
+
 ## Settings
 
 `Connection::open(path)` reads and writes a file, creates it where it is missing, and takes the defaults of everything.
@@ -343,7 +427,8 @@ fewer instructions, or run such work in a process that you can end.
   either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or is past a limit,
   the statement fails and nothing of it stays.
   With a PRAGMA it changes how the connection works, such as `busy_timeout`, `cache_size`, `synchronous`, `locking_mode`,
-  and `journal_mode`, but none of the limits, not the defensive mode, and not the check of the file.
+  and `journal_mode`, but none of the limits, not the defensive mode, and not the check of the file. An authorizer
+  bounds a text further; "Who may do what" above shows how.
 
 ## Threads and async
 
@@ -398,8 +483,9 @@ impl Database {
 runtime as `answer`, and awaits the receiver. **A job is whole**: it begins its transaction and ends it, so no other
 task runs a statement in between, and one whose task is dropped still runs to its end.
 
-- **A call from within another one** of the same connection is `ErrorKind::Misuse`, such as one from a file system of
-  the program that finds the connection in a thread-local.
+- **A call from within another one** of the same connection is `ErrorKind::Misuse`, such as one from a function, an
+  authorizer, or a file system of the program that finds the connection in a thread-local. Some of these run on another
+  thread than the call, where a thread-local of the program is another one.
 - **The stack.** A text and a schema are read, compiled, and dropped on a thread with a stack of its own, so the deepest
   ones that the limits take need none of the caller's. A statement runs on the stack of its caller and needs little of
   it, however deep a value nests: 41 kB is the most that was measured. So leave a call 64 kB; a thread that `std` starts
@@ -436,8 +522,8 @@ behind ATTACH and `VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 
-A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
-row take long in a database that has thousands of tables, since each of them reads the whole schema.
+A program cannot end a statement from another thread yet. Many CREATE statements in a row take long in a database that
+has thousands of tables, since each of them reads the whole schema.
 
 ## What will not come
 
@@ -459,11 +545,14 @@ These calls of the C library have no sense here:
 - `Connection`, `Statement`, `Rows`, `Transaction`, `TransactionOptions`, and `CommitError` are what a program works
   with. Beside the calls above, a connection has `changes`, `total_changes`, `last_insert_rowid`, `is_autocommit`, and
   `is_read_only(database)`. All of them answer a `Result`, since each can be called from within another.
+- `Connection` takes what a program adds by `add_function`, `add_collation`, `add_module`, a `remove_…` for each, and
+  `set_authorizer`. `FunctionDefinition`, `Module`, `Access`, and what they name come from the packages below.
 - `Row`, `Column`, `FromValue`, `Parameters`, and `Named` carry the values.
 - `Settings`, `DatabasePlace`, `JournalMode`, `Flags`, `Flag`, and `Limits` say how a database is opened.
 - `Error`, `ErrorKind`, and `ColumnFault` say what went wrong.
 
-The types of the packages below that these name are here too, such as `Value`, `ConstraintKind`, and `Vfs`.
+The types of the packages below that these name are here too, such as `Value`, `ConstraintKind`, and `Vfs`. The `Row` of
+`rattlebell__sqlite_vm`, which a statement of a module or of a function gives, is `StatementRow` here.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
 values, which can be a real; `Settings` holds a time zone and a file system; and `Connection`, `Statement`, `Rows`,

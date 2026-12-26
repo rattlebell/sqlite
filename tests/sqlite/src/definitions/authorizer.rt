@@ -1,0 +1,235 @@
+//! The authorizer of a program, against `sqlite3_set_authorizer`. The accesses stand as the shell of SQLite shows them
+//! under `.auth on`, which `scripts/interop/cases/connection/authorizer.mjs` holds against it for many more statements.
+
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite::{Access, Action, Authorization, Connection, ErrorKind, MemoryVfs, TransactionOperation};
+use rattlebell__sqlite_schema::Authorizer;
+use sqlite_schema_tests::support::TestAuthorizer;
+
+use super::ledger::Ledger;
+use crate::support::{connect, connect_to, failure, rows};
+
+const SHOP: &str = "CREATE TABLE t(a, b DEFAULT (abs(-1))); CREATE TABLE log(a); \
+    CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END";
+
+pub fn run() {
+    each_access_is_heard_in_the_order_of_sqlite();
+    an_answer_refuses_or_leaves_out();
+    a_statement_is_heard_once_per_preparation();
+    the_first_statement_over_a_file_is_heard_once();
+    a_table_that_is_connected_first_is_heard_once();
+    the_sql_of_a_table_is_heard();
+    the_ends_of_a_transaction_are_not_heard();
+    nobody_is_asked_any_more();
+    a_closure_can_keep_a_count();
+}
+
+/// Has every access allowed but those that get one of these answers, and written down.
+fn hear(connection: &Connection, answers: &[(&'static str, Authorization)]) -> Arc<TestAuthorizer> {
+    let authorizer = TestAuthorizer::new(answers);
+    let asked = Arc::clone(&authorizer);
+    connection.set_authorizer(Some(Box::new(move |access| asked.authorize(access)))).unwrap();
+    authorizer
+}
+
+fn each_access_is_heard_in_the_order_of_sqlite() {
+    let connection = connect_to(SHOP);
+    let heard = hear(&connection, &[]);
+    for (sql, accesses) in [
+        (
+            "SELECT upper(max(a)) FROM t WHERE a = 2",
+            &[
+                "SELECT NULL NULL NULL NULL",
+                "FUNCTION NULL 'upper' NULL NULL",
+                "FUNCTION NULL 'max' NULL NULL",
+                "READ 't' 'a' 'main' NULL",
+                "READ 't' 'a' 'main' NULL",
+            ][..],
+        ),
+        (
+            "INSERT INTO t(a) VALUES(1)",
+            &[
+                "INSERT 't' NULL 'main' NULL",
+                "FUNCTION NULL 'abs' NULL NULL",
+                "INSERT 'log' NULL 'main' 'r'",
+                "READ 't' 'a' 'main' 'r'",
+            ],
+        ),
+        ("BEGIN", &["TRANSACTION 'BEGIN' NULL NULL NULL"]),
+        ("SAVEPOINT s", &["SAVEPOINT 'BEGIN' 's' NULL NULL"]),
+        ("COMMIT", &["TRANSACTION 'COMMIT' NULL NULL NULL"]),
+        ("PRAGMA user_version = 5", &["PRAGMA 'user_version' '5' NULL NULL"]),
+    ] {
+        connection.query(sql, ()).unwrap();
+        assert_eq!(heard.take_heard(), accesses, "{sql}");
+    }
+}
+
+fn an_answer_refuses_or_leaves_out() {
+    let connection = connect_to(SHOP);
+    let refused = |sql: &str| failure(connection.query(sql, ()));
+    let unauthorized = |code: i32, message: &str| (ErrorKind::Unauthorized, code, String::from(message));
+    let answers = [
+        ("READ 't' 'b' 'main' NULL", Authorization::Ignore),
+        ("READ 'log' 'a' 'main' NULL", Authorization::Deny),
+        ("FUNCTION NULL 'upper' NULL NULL", Authorization::Deny),
+        ("INSERT 'log' NULL 'main' NULL", Authorization::Ignore),
+        ("DELETE 't' NULL 'main' NULL", Authorization::Deny),
+        ("PRAGMA 'user_version' '5' NULL NULL", Authorization::Ignore),
+        ("PRAGMA 'user_version' '6' NULL NULL", Authorization::Deny),
+        ("TRANSACTION 'BEGIN' NULL NULL NULL", Authorization::Deny),
+    ];
+    connection.run_script("INSERT INTO t VALUES(1, 2)").unwrap();
+    hear(&connection, &answers);
+    assert_eq!(rows(&connection, "SELECT a, b FROM t"), ["1|NULL"]);
+    assert_eq!(refused("SELECT a FROM log"), unauthorized(23, "access to log.a is prohibited"));
+    assert_eq!(refused("SELECT upper('a')"), unauthorized(1, "not authorized to use function: upper"));
+    assert_eq!(refused("DELETE FROM t"), unauthorized(23, "not authorized"));
+    connection.execute("INSERT INTO log VALUES(2)", ()).unwrap();
+    connection.execute("PRAGMA user_version = 5", ()).unwrap();
+    assert_eq!(refused("PRAGMA user_version = 6"), unauthorized(23, "not authorized"));
+    assert_eq!(refused("BEGIN"), unauthorized(23, "not authorized"));
+    assert_eq!(connection.is_autocommit(), Ok(true));
+
+    connection.set_authorizer(None).unwrap();
+    assert_eq!(rows(&connection, "SELECT count(*) FROM log"), ["1"]);
+    assert_eq!(rows(&connection, "PRAGMA user_version"), ["0"]);
+}
+
+/// A text that runs again is prepared again, as each call of a program that has no statement of its own is one of
+/// `sqlite3_prepare_v2`.
+fn a_statement_is_heard_once_per_preparation() {
+    let connection = connect_to(SHOP);
+    let query = "SELECT a FROM log";
+    let accesses = ["SELECT NULL NULL NULL NULL", "READ 'log' 'a' 'main' NULL"];
+    let before = connection.prepare(query).unwrap();
+    let heard = hear(&connection, &[]);
+    // One of before is prepared anew.
+    before.query(()).unwrap();
+    assert_eq!(heard.take_heard(), accesses);
+    before.query(()).unwrap();
+    assert!(heard.take_heard().is_empty());
+
+    for _ in 0..2 {
+        connection.query(query, ()).unwrap();
+        assert_eq!(heard.take_heard(), accesses);
+    }
+    let statement = connection.prepare(query).unwrap();
+    assert_eq!(heard.take_heard(), accesses);
+    statement.query(()).unwrap();
+    assert!(heard.take_heard().is_empty());
+    connection.execute("CREATE TABLE u(a)", ()).unwrap();
+    heard.take_heard();
+    statement.query(()).unwrap();
+    assert_eq!(heard.take_heard(), accesses);
+}
+
+/// Nobody hears of what the connection reads of the schema, nor of the text while that is not there yet.
+fn the_first_statement_over_a_file_is_heard_once() {
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script(SHOP).unwrap();
+    let connection = connect(&files);
+    let heard = hear(&connection, &[]);
+    connection.query("SELECT a FROM log", ()).unwrap();
+    assert_eq!(heard.take_heard(), ["SELECT NULL NULL NULL NULL", "READ 'log' 'a' 'main' NULL"]);
+
+    // Another connection changes the schema behind it, and the text is prepared again for that.
+    connect(&files).execute("CREATE TABLE u(a)", ()).unwrap();
+    connection.query("SELECT a FROM u", ()).unwrap();
+    assert_eq!(heard.take_heard(), ["SELECT NULL NULL NULL NULL", "READ 'u' 'a' 'main' NULL"]);
+}
+
+/// The text is gone over again once its tables are connected, and nobody is asked twice for it.
+fn a_table_that_is_connected_first_is_heard_once() {
+    let files = MemoryVfs::new(1, 0);
+    let ledger = Ledger::new("ledger");
+    let connection = connect(&files);
+    connection.add_module(ledger.clone()).unwrap();
+    let create = "CREATE VIRTUAL TABLE a USING ledger(CREATE TABLE x(entry)); \
+        CREATE VIRTUAL TABLE b USING ledger(CREATE TABLE x(entry)); \
+        CREATE TABLE t(a); CREATE TRIGGER r AFTER INSERT ON t BEGIN \
+        INSERT INTO a VALUES(new.a); INSERT INTO b VALUES(new.a); END";
+    connection.run_script(create).unwrap();
+
+    let connection = connect(&files);
+    connection.add_module(ledger.clone()).unwrap();
+    ledger.take_notes();
+    let heard = hear(&connection, &[]);
+    connection.prepare("INSERT INTO t VALUES(1)").unwrap();
+    assert_eq!(ledger.take_notes(), ["connect a", "connect b"]);
+    let accesses = [
+        "INSERT 't' NULL 'main' NULL",
+        "INSERT 'a' NULL 'main' 'r'",
+        "READ 't' 'a' 'main' 'r'",
+        "INSERT 'b' NULL 'main' 'r'",
+        "READ 't' 'a' 'main' 'r'",
+    ];
+    assert_eq!(heard.take_heard(), accesses);
+
+    // An answer that refuses counts whichever pass asked for it.
+    let connection = connect(&files);
+    connection.add_module(ledger).unwrap();
+    hear(&connection, &[("INSERT 'b' NULL 'main' 'r'", Authorization::Deny)]);
+    let refused = failure(connection.execute("INSERT INTO t VALUES(1)", ()));
+    assert_eq!(refused, (ErrorKind::Unauthorized, 23, String::from("not authorized")));
+}
+
+fn the_sql_of_a_table_is_heard() {
+    let connection = connect_to("");
+    connection.add_module(Ledger::new("ledger")).unwrap();
+    connection.execute("CREATE VIRTUAL TABLE a USING ledger(CREATE TABLE x(entry))", ()).unwrap();
+    let heard = hear(&connection, &[]);
+    let insert = connection.prepare("INSERT INTO a VALUES('one')").unwrap();
+    assert_eq!(heard.take_heard(), ["INSERT 'a' NULL 'main' NULL"]);
+    insert.execute(()).unwrap();
+    assert_eq!(heard.take_heard(), ["INSERT 'a_rows' NULL 'main' NULL"]);
+
+    // Its table can be out of reach for the statements of the table itself.
+    hear(&connection, &[("INSERT 'a_rows' NULL 'main' NULL", Authorization::Deny)]);
+    assert_eq!(failure(insert.execute(())), (ErrorKind::Unauthorized, 23, String::from("not authorized")));
+    assert_eq!(rows(&connection, "SELECT entry FROM a_rows"), ["one"]);
+}
+
+/// They run no text, and a transaction that began has to end.
+fn the_ends_of_a_transaction_are_not_heard() {
+    let mut connection = connect_to(SHOP);
+    let heard = hear(&connection, &[]);
+    let transaction = connection.begin().unwrap();
+    assert_eq!(heard.take_heard(), ["TRANSACTION 'BEGIN' NULL NULL NULL"]);
+    transaction.commit().unwrap();
+    drop(connection.begin().unwrap());
+    assert_eq!(heard.take_heard(), ["TRANSACTION 'BEGIN' NULL NULL NULL"]);
+}
+
+fn nobody_is_asked_any_more() {
+    let connection = connect_to(SHOP);
+    let heard = hear(&connection, &[("SELECT NULL NULL NULL NULL", Authorization::Deny)]);
+    let query = "SELECT a FROM log";
+    assert_eq!(failure(connection.query(query, ())).0, ErrorKind::Unauthorized);
+    connection.set_authorizer(None).unwrap();
+    heard.take_heard();
+    assert!(rows(&connection, query).is_empty());
+    assert!(heard.take_heard().is_empty());
+}
+
+/// It is an `FnMut`, which nobody else calls meanwhile, and the connection goes to another thread with it.
+fn a_closure_can_keep_a_count() {
+    let connection = connect_to(SHOP);
+    let counted = Arc::new(Mutex::new(0));
+    let (told, mut begins) = (Arc::clone(&counted), 0);
+    let authorizer = move |access: &Access<'_>| {
+        if let Action::Transaction { operation: TransactionOperation::Begin } = access.action {
+            begins += 1;
+            *told.lock().unwrap() = begins;
+        }
+        if begins > 1 { Authorization::Deny } else { Authorization::Allow }
+    };
+    connection.set_authorizer(Some(Box::new(authorizer))).unwrap();
+    let ended = std::thread::spawn(move || {
+        connection.run_script("BEGIN; COMMIT").unwrap();
+        failure(connection.run_script("BEGIN")).0
+    });
+    assert_eq!(ended.join().unwrap(), ErrorKind::Unauthorized);
+    assert_eq!(*counted.lock().unwrap(), 2);
+}
