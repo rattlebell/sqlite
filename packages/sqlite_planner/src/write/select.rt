@@ -12,7 +12,9 @@ mod sorter;
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_vm::{CoroutineId, Instruction, Label, RegisterRange, TableCursor};
+use rattlebell__sqlite_vm::{
+    Affinity, BloomFilterId, CoroutineId, IndexCursor, Instruction, Label, Register, RegisterRange, TableCursor,
+};
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::loops::{LoopPlan, RowDistinction};
@@ -23,20 +25,32 @@ use crate::write::select::limit::RowLimit;
 
 /// Where the rows of a query go. `SelectDest` in `sqliteInt.h`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RowDestination {
+pub(crate) enum RowDestination<'d> {
     /// To the caller of the machine. `SRT_Output`.
     Caller,
     /// To whatever resumes a coroutine, which finds each row in these registers. `SRT_Coroutine`.
     Coroutine { coroutine: CoroutineId, values: RegisterRange },
     /// Into a table of the routine, one behind the other. `SRT_EphemTab`.
     Table(TableCursor),
+    /// Into an index of the routine, each one once, for a look among them. `SRT_Set`.
+    Set {
+        cursor: IndexCursor,
+        /// What the values are converted by.
+        affinities: &'d [Affinity],
+        /// The Bloom filter that gets each row too.
+        filter: Option<BloomFilterId>,
+    },
+    /// Into these registers, for a query of one row. `SRT_Mem`.
+    Values(RegisterRange),
+    /// Nowhere, but the register is 1 behind one. `SRT_Exists`.
+    Exists(Register),
     /// Nowhere: they are computed for what that does. `SRT_Discard`.
     Nowhere,
 }
 
 impl RoutineWriter<'_> {
     /// Writes a query whose rows go to `destination`.
-    pub(crate) fn emit_rows(&mut self, query: &SelectPlan, destination: RowDestination) -> Result<(), PlanError> {
+    pub(crate) fn emit_rows(&mut self, query: &SelectPlan, destination: RowDestination<'_>) -> Result<(), PlanError> {
         self.within_part(|writer| {
             let end = writer.code.label();
             let limit = query.limit.as_ref().map(|limit| writer.write_limit(limit, end)).transpose()?;
@@ -46,6 +60,8 @@ impl RoutineWriter<'_> {
                 SelectBody::Unsolved { .. } => {
                     writer.statement.definitions.faults.note(Arc::new(PlanErrorKind::NoQuerySolution.into()));
                 }
+                // Whoever looks among them opens them, `open_set`.
+                SelectBody::Stored(_) => return Err(PlanErrorKind::Inconsistent.into()),
             }
             writer.code.place(end);
             Ok(())
@@ -56,9 +72,10 @@ impl RoutineWriter<'_> {
         &mut self,
         core: &CorePlan,
         limit: Option<RowLimit>,
-        destination: RowDestination,
+        destination: RowDestination<'_>,
     ) -> Result<(), PlanError> {
-        let sorting = if core.sorted_by.is_empty() { None } else { Some(self.begin_sorting(core, limit)?) };
+        let is_sorted = !core.sorted_by.is_empty();
+        let sorting = is_sorted.then(|| self.begin_sorting(core, limit, destination)).transpose()?;
         let distinct = core.distinct.as_ref().map(|plan| self.distinct_filter(plan)).transpose()?;
         // SQLite makes room for the rows of such a query too and never compares its row, so that OFFSET passes over it
         // before it is computed.
@@ -79,7 +96,7 @@ impl RoutineWriter<'_> {
                 writer.skip_offset(limit, labels.next_row);
                 writer.emit_values(values, destination);
                 writer.count_row(limit, labels.end);
-                Ok(())
+                writer.note_filled_filter(destination)
             }
         };
         match &core.rows {

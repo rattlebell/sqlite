@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundCollation, BoundExpression, BoundLimit, BoundTable, OrderedValue, ResultOrder, RowForm,
+    BoundCollation, BoundExpression, BoundExpressionKind, BoundLimit, BoundTable, OrderedValue, QueryId, ResultOrder,
+    RowForm, RowReference,
 };
 
 use crate::plan::aggregate::{AggregatePlan, CountPlan, GroupsPlan};
@@ -13,8 +14,23 @@ use crate::plan::statement::PlannedExpression;
 /// How a query gives its rows.
 #[derive(Debug, Clone)]
 pub(crate) struct SelectPlan {
+    pub(crate) name: QueryName,
     pub(crate) body: SelectBody,
     pub(crate) limit: Option<BoundLimit<SelectPlan>>,
+    /// Whether the value that an expression has of it loses its subtype. In SQLite that of a virtual column keeps it.
+    /// `sqlite3CodeSubselect` in `expr.c`.
+    pub(crate) clears_subtype: bool,
+}
+
+/// What tells the plan of a query apart from the others of its statement.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QueryName {
+    /// The number that EXPLAIN QUERY PLAN shows, which a copy that SQLite makes of the query keeps. `selId` of `Select`
+    /// in `sqliteInt.h`.
+    pub(crate) shown: QueryId,
+    /// A number that no other plan has. Only the clones of this one share it, and with it what the program computes
+    /// once for all of them, as SQLite does for each place that points to one expression.
+    pub(crate) own: QueryId,
 }
 
 /// Where the rows of a query come from.
@@ -27,13 +43,25 @@ pub(crate) enum SelectBody {
     /// Nowhere, since an INDEXED BY leaves no way to them. The statement is refused, but by the last fault that SQLite
     /// comes to, and that can be one behind this.
     Unsolved { column_count: usize },
+    /// The rows behind an IN stand in a table or in an index already, so that nobody has to gather them.
+    Stored(StoredSet),
+}
+
+/// Rows of a table that serve as the set of an IN as they stand. `sqlite3FindInIndex` in `expr.c`.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredSet {
+    pub(crate) table: Arc<BoundTable>,
+    /// The place in the table of the index whose entries begin with the values, or `None` for the rowids.
+    pub(crate) index: Option<usize>,
+    /// For each value on the left side its column in the entries. `aiMap`.
+    pub(crate) columns: Vec<usize>,
 }
 
 /// How one `SELECT …` gives its rows.
 #[derive(Debug, Clone)]
 pub(crate) struct CorePlan {
     pub(crate) rows: RowsPlan,
-    /// The columns of a row, computed for each one of `rows`.
+    /// The columns of a row, computed for each one of `rows`. There are none for EXISTS, which only asks for a row.
     pub(crate) results: Vec<PlannedExpression>,
     /// How a row that was there before is left out, where DISTINCT asks for it.
     pub(crate) distinct: Option<DistinctPlan>,
@@ -79,22 +107,24 @@ impl SelectPlan {
             SelectBody::Core(core) => core.results.len(),
             SelectBody::Values { rows, .. } => rows.first().map_or(0, Vec::len),
             SelectBody::Unsolved { column_count } => *column_count,
+            SelectBody::Stored(set) => set.columns.len(),
         }
     }
 
-    /// The tables that it reads. An expression in it holds no query yet that could read one.
+    /// The tables that it reads, but for those of the queries within its expressions. Only a query of a SELECT that
+    /// stands alone has some, and nobody asks for its tables.
     pub(crate) fn tables(&self) -> impl Iterator<Item = &BoundTable> {
-        let rows = match &self.body {
-            SelectBody::Core(core) => Some(&core.rows),
-            SelectBody::Values { .. } | SelectBody::Unsolved { .. } => None,
+        let (loops, read) = match &self.body {
+            SelectBody::Core(core) => match &core.rows {
+                RowsPlan::Loops(loops) => (Some(loops), None),
+                RowsPlan::Aggregate(group) => (Some(&group.loops), None),
+                RowsPlan::Groups(groups) => (Some(&groups.group.loops), None),
+                RowsPlan::Count(count) => (None, Some(&*count.table)),
+            },
+            SelectBody::Values { .. } | SelectBody::Unsolved { .. } => (None, None),
+            SelectBody::Stored(set) => (None, Some(&*set.table)),
         };
-        let (loops, counted) = rows.map_or((None, None), |rows| match rows {
-            RowsPlan::Loops(loops) => (Some(loops), None),
-            RowsPlan::Aggregate(group) => (Some(&group.loops), None),
-            RowsPlan::Groups(groups) => (Some(&groups.group.loops), None),
-            RowsPlan::Count(count) => (None, Some(&*count.table)),
-        });
-        loops.into_iter().flat_map(LoopPlan::tables).chain(counted)
+        loops.into_iter().flat_map(LoopPlan::tables).chain(read)
     }
 }
 
@@ -109,6 +139,13 @@ impl CorePlan {
     /// Every row as it comes.
     pub(crate) fn unsorted(rows: RowsPlan, results: Vec<PlannedExpression>) -> CorePlan {
         CorePlan { rows, results, distinct: None, ordered_by: Vec::new(), sorted_by: Vec::new() }
+    }
+
+    /// Whether the first result is the value of a term of GROUP BY in the row that began the group.
+    pub(crate) fn begins_with_group_key(&self) -> bool {
+        let RowsPlan::Groups(groups) = &self.rows else { return false };
+        let first = self.results.first().map(|result| &result.without_marks().kind);
+        matches!(first, Some(BoundExpressionKind::Column(column)) if column.row == RowReference::Source(groups.keys))
     }
 }
 
