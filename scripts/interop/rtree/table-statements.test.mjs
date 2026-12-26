@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import { createRandom } from '../random.mjs';
 import { buildBoxTable } from './box-tables.mjs';
+import { buildPolygonTable } from './polygon-tables.mjs';
 import { buildFilledTable, writeChange, writeQuery } from './table-statements.mjs';
 
 const buildTexts = (seed) =>
@@ -11,7 +12,7 @@ const buildTexts = (seed) =>
 
   return Array.from({ length: 50 }, () =>
   {
-    const table = buildBoxTable(random);
+    const table = random.pickFrom([buildBoxTable, buildPolygonTable])(random);
     const statements = Array.from({ length: 10 }, () => [writeChange(random, table), writeQuery(random, table)]);
 
     return [...buildFilledTable(random, table, 20), ...statements.flat()];

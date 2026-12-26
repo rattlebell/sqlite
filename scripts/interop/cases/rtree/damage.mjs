@@ -2,7 +2,8 @@ import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { compareReadBehind, compareStatement } from '../../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../../random.mjs';
 import { buildBoxTable } from '../../rtree/box-tables.mjs';
-import { withExtendedCode, withoutMessageOfOtherRow } from '../../rtree/failures.mjs';
+import { withArgumentFirst, withExtendedCode, withoutMessageOfOtherRow } from '../../rtree/failures.mjs';
+import { buildPolygonTable } from '../../rtree/polygon-tables.mjs';
 import { buildFilledTable, TABLE_READS, writeChange, writeQuery } from '../../rtree/table-statements.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
 
@@ -26,7 +27,7 @@ const overwrite = (start, hex) =>
 };
 
 // The nodes and the rows are numbered from 1 on without a gap, so that a small number mostly names one.
-const damageKinds = repeatByWeight([
+const treeDamages = repeatByWeight([
   // A byte of a coordinate, or of one behind the cells.
   [6, (random, { cellSize }) =>
   {
@@ -63,9 +64,15 @@ const damageKinds = repeatByWeight([
   [1, () => 'INSERT OR IGNORE INTO r_parent VALUES (1000, 1)'],
 ]);
 
-const buildDatabase = (random) =>
+// Beside these the polygon of a row, which stands with its leaf.
+const polygonDamages = [...treeDamages, ...repeatByWeight([
+  [6, (random) => `UPDATE r_rowid SET a0 = ${random.pickFrom(["x'0100'", 'NULL', "'junk'", "x'010000030000'"])} ` +
+    `WHERE rowid % 7 = ${random.pickBelow(7)}`],
+])];
+
+const buildDatabase = (random, buildTable, damageKinds) =>
 {
-  const table = buildBoxTable(random);
+  const table = buildTable(random);
   const damaged = { cellSize: 8 + 8 * table.dimensionCount };
   const damages = Array.from({ length: 1 + random.pickBelow(3) }, () => random.pickFrom(damageKinds)(random, damaged));
 
@@ -88,7 +95,8 @@ const buildChecks = ({ dimensionCount }) =>
 
 const adaptFailure = (sqliteFailure, packageFailure) =>
 {
-  return withoutMessageOfOtherRow(withExtendedCode(sqliteFailure, packageFailure), packageFailure);
+  return [withExtendedCode, withoutMessageOfOtherRow, withArgumentFirst].reduce((failure, adapt) =>
+    adapt(failure, packageFailure), sqliteFailure);
 };
 
 const isOfCounters = (difference) => /^changes\(\), total_changes\(\)/mu.test(difference);
@@ -129,15 +137,18 @@ const openDatabase = async (session, { random, database: { table } }) =>
   };
 };
 
+const createKind = (name, buildTable, damageKinds) => ({
+  commandSet: 'rtree',
+  name: name,
+  unit: 'tree',
+  databaseCount: 100,
+  statementCount: 12,
+  fewestTaken: 0.4,
+  buildDatabase: (random) => buildDatabase(random, buildTable, damageKinds),
+  openDatabase: openDatabase,
+});
+
 export const rtreeDamageCases = createSessionCases([
-  {
-    commandSet: 'rtree',
-    name: 'statements over damaged trees',
-    unit: 'tree',
-    databaseCount: 100,
-    statementCount: 12,
-    fewestTaken: 0.4,
-    buildDatabase: buildDatabase,
-    openDatabase: openDatabase,
-  },
+  createKind('statements over damaged trees', buildBoxTable, treeDamages),
+  createKind('statements over damaged trees of polygons', buildPolygonTable, polygonDamages),
 ]);
