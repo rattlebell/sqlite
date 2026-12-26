@@ -6,16 +6,17 @@
 
 use rattlebell__sqlite_syntax::{BinaryOperator as WrittenOperator, Expression, ExpressionKind, InSet, Select};
 
-use crate::bind::expression::{behind_collation, is_bare_name, is_comparison, levels_of};
+use crate::bind::expression::{behind_collation, is_bare_name, is_comparison, levels_of, Stars};
 use crate::bind::from::{ExpandedSourceKind, StoredKind};
 use crate::bind::function::WrittenCall;
-use crate::bind::parse_time::is_query_set;
 use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested};
 use crate::bind::star::ExpandedColumn;
 use crate::bind::values::ValueRows;
 use crate::binder::{Binder, Scope};
 use crate::bound::query::RowForm;
+use crate::definition::view::View;
 use crate::error::SchemaError;
+use crate::walk::is_query_set;
 
 impl<'a> Binder<'a> {
     /// The fault that SQLite shows where an operand was refused and others stand behind it. Where it goes on to those,
@@ -133,10 +134,10 @@ impl<'a> Binder<'a> {
             }
             ExpressionKind::Parameter(parameter) => return self.bind_parameter(parameter, expression.span).err(),
             ExpressionKind::Between { operand, low, high, is_negated: false } => {
-                self.has_other_size(operand, &[low, high])
+                self.has_other_size(operand, &[low, high], Stars::LookedUp)
             }
             ExpressionKind::Binary { operator, left, right } if is_comparison(*operator) => {
-                self.has_other_size(left, &[right])
+                self.has_other_size(left, &[right], Stars::LookedUp)
             }
             _ => Ok(false),
         };
@@ -151,29 +152,45 @@ impl<'a> Binder<'a> {
     /// and at nothing else behind a fault. `sqlite3SelectPrep` in `select.c`.
     #[inline(never)]
     fn fault_of_inner_query(&mut self, select: &'a Select) -> Option<Box<SchemaError>> {
-        let is_in_query = self.queries.is_in_query;
-        let found = self.within_inner_query(select, |binder, expanded| {
-            if is_in_query { binder.check_first_part(expanded) } else { Ok(binder.check_parsed(select)?) }
-        });
+        let found = if self.queries.is_in_query {
+            self.within_inner_query(select, |binder, expanded| binder.check_first_part(expanded))
+        } else {
+            self.check_allows_query().and_then(|()| self.check_outermost(select))
+        };
         found.err()
     }
 
     /// The fault of the query of a set.
     #[inline(never)]
     fn fault_of_set(&mut self, operand: &'a Expression, set: &'a InSet) -> Option<Box<SchemaError>> {
-        let is_in_query = self.queries.is_in_query;
-        let found = self.within_set(operand, set, |binder, expanded| match set {
-            _ if is_in_query => binder.check_first_part(expanded),
-            InSet::Select(select) => Ok(binder.check_parsed(select)?),
-            InSet::List(_) | InSet::Table { .. } => Ok(()),
-        });
+        let found = if self.queries.is_in_query {
+            self.within_set(operand, set, |binder, expanded| binder.check_first_part(expanded))
+        } else {
+            self.check_allows_set(operand).and_then(|()| match set {
+                InSet::Select(select) => self.check_outermost(select),
+                InSet::Table { name, arguments } => self.look_up_table_behind(name, arguments),
+                // Rows read no table.
+                InSet::List(_) => Ok(()),
+            })
+        };
         found.err()
     }
 
-    /// Refuses a query for the one part of it that SQLite comes to behind a fault, which ends its walk: LIMIT, in which it
-    /// then finds nothing, else the first query behind FROM, else the first result. Of a compound it takes the last query.
+    /// Refuses a query without another one around it.
+    fn check_outermost(&mut self, select: &'a Select) -> Nested<()> {
+        self.check_parsed(select)?;
+        self.look_up_behind(select)
+    }
+
+    /// Refuses a query for the one part of it that SQLite comes to behind a fault, which ends its walk: LIMIT, else the
+    /// first query behind FROM, else the first result. Of a compound it takes the last query. Whatever part it is, its
+    /// height counts, but no name is looked at in LIMIT.
     fn check_first_part(&mut self, expanded: &ExpandedSelect<'a>) -> Nested<()> {
-        let Some(last) = expanded.cores.last().filter(|_| expanded.limit.is_none()) else {
+        if let Some(limit) = expanded.limit {
+            let height = self.limit_height(limit)?;
+            return self.within_height(height, |_| Ok(()));
+        }
+        let Some(last) = expanded.cores.last() else {
             return Ok(());
         };
         self.scopes.push(Scope::around_query());
@@ -188,8 +205,11 @@ impl<'a> Binder<'a> {
     fn check_first_part_of_query(&mut self, query: &ExpandedQuery<'a>) -> Nested<()> {
         for source in &query.sources {
             match &source.kind {
-                // The names in it were looked at for its columns.
-                ExpandedSourceKind::Stored(StoredKind::View { .. }) => return Ok(()),
+                // The names in it were looked at for its columns, but not with the expressions around it on top.
+                ExpandedSourceKind::Stored(StoredKind::View { database, view }) => {
+                    let (database, view) = (*database, *view);
+                    return self.within_view(database, view, &view.name, |binder| binder.check_first_part_of_view(view));
+                }
                 ExpandedSourceKind::Query { select, cause, .. } => {
                     return self.within_source_query(select, *cause, |binder| binder.check_first_part(select));
                 }
@@ -197,6 +217,12 @@ impl<'a> Binder<'a> {
             }
         }
         self.check_first_result(query)
+    }
+
+    #[inline(never)]
+    fn check_first_part_of_view(&mut self, view: &'a View) -> Nested<()> {
+        let expanded = self.expand_select(&view.select)?;
+        self.check_first_part(&expanded)
     }
 
     /// Refuses a query without another one behind FROM for its first result.

@@ -266,11 +266,16 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     no aggregate stands in the arguments of another one there either. So the message is the one that SQLite shows:
     `SELECT abs(x) + sum(a) FILTER (WHERE y) FROM t` is `no such column: y`. It was `no such column: x`.
   - Behind a fault, a query in an expression is looked at up to its first expression alone, which is mostly its first
-    result, and one in an UPDATE or a DELETE is asked for its tables alone. So
-    `SELECT abs(x) + (SELECT a, y FROM t) FROM t` is `no such column: x`. It was `no such column: y`.
+    result. So `SELECT abs(x) + (SELECT a, y FROM t) FROM t` is `no such column: x`. It was `no such column: y`. In an
+    UPDATE or a DELETE only its tables are looked up, and no star, no join, and no WITH counts.
   - Behind a fault, nothing is looked at any more once `x IN (1)`, with a constant alone in its parentheses, was.
   - A fault in the arguments of a function that the authorizer ignores is none behind another fault either.
-
+  - `row value misused` goes before a fault in a name on either side of a comparison, also where a star tells how many
+    columns a query has, as in `SELECT (SELECT * FROM t) = x`.
+  - Rows behind IN are a query in an UPDATE or a DELETE too, so that a missing table goes before a missing column there.
+    Of two missing tables the one in the last row is reported, and in `(x IN a) IN b` that is `a`.
+  - ALTER TABLE looks at the WHERE, each ON, and the ON CONFLICT of a step in a trigger as at expressions of their own.
+    Only the values of an UPDATE stand in a query.
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
   - In a WHERE, `x IS NULL` of a column that is never NULL is a 0 and reads no row of a query around it.
   - `VALUES (1), ((1, 1) = (1, 2, 3) OR 2)` is taken, since nothing needs the comparison that is wrong. Where the
