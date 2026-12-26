@@ -151,11 +151,6 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which unique index was made before the value of its column (#75)
   - `Uniqueness` has the field `is_before_value`, whether it is the UNIQUE of a generated column in front of its
     `AS (…)`. SQLite does not look for the expression of the column in the entries of such an index.
-- keep a temporary trigger behind the DETACH of the database of its table (#NN)
-  - `TriggerTable` has the field `place`, a `TablePlace`, in place of `is_in_own_database`: `OwnDatabase`,
-    `OtherDatabase`, or `DetachedDatabase`.
-  - `Catalog::replace` has a trigger of the last kind look for its table again. Behind an own CREATE or DROP, and for the
-    first read of an attached database, call `Catalog::replace_after_own_change`, which leaves it as it is.
 
 ### Features
 
@@ -210,6 +205,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - keep a temporary trigger behind the DETACH of the database of its table (#NN)
   - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
     `no such trigger`, and a database attached again under the old name set the trigger off.
+  - `Catalog::replace` has such a trigger look for its table again. Behind an own CREATE or DROP, and for the first read
+    of an attached database, call the new `Catalog::replace_after_own_change`, which leaves it as it is.
 - take a RETURNING in a trigger that IF NOT EXISTS finds there (#NN)
   - `CREATE TRIGGER IF NOT EXISTS` over a trigger that exists does nothing, whatever RETURNING its statements have, as in
     SQLite. For a new trigger it is refused as before, with `cannot use RETURNING in a trigger`.
