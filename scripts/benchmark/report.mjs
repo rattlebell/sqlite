@@ -42,7 +42,7 @@ export const formatMachine = ({ date, processor, coreCount, packageVersion, ratt
 {
   return [
     `Measured on ${date.toISOString().slice(0, 10)} on ${processor}, ${coreCount} cores:`,
-    `version ${packageVersion} of this package, built by Rattle ${rattle.slice(0, 12)} with \`-O3\`,`,
+    `version ${packageVersion} of this package, built by \`${rattle}\` with \`-O3\`,`,
     `against SQLite ${sqliteVersion} in Node ${nodeVersion}.`,
   ].join('\n');
 };

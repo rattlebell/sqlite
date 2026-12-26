@@ -86,11 +86,12 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
 ## Memory that processes share
 
 SQLite maps the file `<database>-shm` into each process and reads and writes it by plain loads and stores with memory
-barriers. A package of Rattle cannot do that. Checked with the toolchain this repository pins:
+barriers. A package of Rattle cannot do that. Checked with the compiler this repository pins:
 
 - An own system call or intrinsic, such as `mmap`, is refused: "only `core`, `alloc`, `os` and `std` can declare this".
   `std` has no call that maps a file.
-- `extern "C"` is refused without a foreign image, and the language has no volatile access.
+- A package that calls through `extern "C"` is built, but the verified build calls it uncheckable, since "it calls
+  functions of another language". The language has no volatile access.
 - The atomics and `fence` of `std::sync::atomic` work.
 
 `SharedMemory` therefore reads and writes the file by position, with a fence around each access. On a local file system of
