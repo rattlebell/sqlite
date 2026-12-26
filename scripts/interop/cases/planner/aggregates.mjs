@@ -102,10 +102,13 @@ const orderedFunctions = [
 ];
 
 // In an order by the argument alone SQLite computes the term and not the argument, so it reads JSON from the entry of an
-// index and loses its subtype. bOBPayload in sqliteInt.h.
+// index and loses its subtype. bOBPayload in sqliteInt.h. A row of q that an outer join has without an entry, such as one
+// in the last pass of a RIGHT JOIN, keeps it.
 const argumentOrderSetup = [
   'CREATE TABLE q(a INTEGER PRIMARY KEY, b, c)',
+  'CREATE TABLE o(k)',
   "INSERT INTO q VALUES (1, 2, 3), (2, 1, 'x'), (3, 5, NULL), (4, 1, 3)",
+  'INSERT INTO o VALUES (1), (1), (7)',
   'CREATE INDEX q_e ON q(json_quote(typeof(c)))',
   'CREATE INDEX q_be ON q(b, json_quote(typeof(c)))',
 ];
@@ -124,6 +127,11 @@ const argumentOrders = ['json_quote(typeof(c))', '+json_quote(typeof(c))', 'json
       `SELECT ${call} FROM q INDEXED BY q_e`,
       `SELECT ${call} FROM q INDEXED BY q_be GROUP BY b`,
       `SELECT ${call} FROM q INDEXED BY q_be GROUP BY b + 1`,
+      ...['LEFT', 'RIGHT', 'FULL'].flatMap((join) => [
+        `SELECT ${call} FROM o ${join} JOIN q INDEXED BY q_be ON b = k`,
+        `SELECT ${call} FROM o ${join} JOIN q INDEXED BY q_be ON b = k GROUP BY b`,
+        `SELECT ${call} FROM o ${join} JOIN q INDEXED BY q_be ON b = o.k ${join} JOIN o AS n ON n.k = b`,
+      ]),
     ]),
     `SELECT json_group_array(${value} ORDER BY ${value}), json_group_array(${value}) FROM q INDEXED BY q_e`,
   ]);

@@ -256,9 +256,13 @@ const failingSetup = [
   'CREATE INDEX bx ON b(x)',
   'CREATE TABLE empty(id INTEGER PRIMARY KEY, x, y)',
   'CREATE INDEX emptyx ON empty(x)',
+  'CREATE TABLE w(k, m, c AS (coalesce(m, 1) + 1), d, PRIMARY KEY(k, m DESC)) WITHOUT ROWID',
   'INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (9, 4)',
   "INSERT INTO b VALUES (1, '[1]'), (2, '['), (2, '[3]')",
-  ...writeStatistics([['a', null, '1000000'], ['b', 'bx', '1000 2'], ['empty', 'emptyx', '1000 2']]),
+  "INSERT INTO w(k, m, d) VALUES (1, 0, '['), (1, -1, '[1]'), (2, -1, '['), (3, 5, '[2]')",
+  ...writeStatistics([
+    ['a', null, '1000000'], ['b', 'bx', '1000 2'], ['empty', 'emptyx', '1000 2'], ['w', 'w', '1000 2 1'],
+  ]),
 ];
 
 // The conditions over the table alone run for each of its rows before the loop finds any, and what is missed in an
@@ -296,13 +300,7 @@ const failing = {
 // the row. So the error comes from the condition that it checks first, and only for a row that gets there.
 const ordered = {
   name: 'the order of the conditions beside a Bloom filter over a PRIMARY KEY',
-  setup: [
-    'CREATE TABLE a(x, y)',
-    'CREATE TABLE w(k, m, c AS (coalesce(m, 1) + 1), d, PRIMARY KEY(k, m DESC)) WITHOUT ROWID',
-    'INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (9, 4)',
-    "INSERT INTO w(k, m, d) VALUES (1, 0, '['), (1, -1, '[1]'), (2, -1, '['), (3, 5, '[2]')",
-    ...writeStatistics([['a', null, '1000000'], ['w', 'w', '1000 2 1']]),
-  ],
+  setup: failingSetup,
   statements: joinWords.flatMap((join) => [
     // The key leaves every row out, or some, or none, behind a computed column whose condition fails.
     `w.c = a.y + ${FAILING} AND w.m + a.y > 9`, `w.c = a.y + ${FAILING} AND w.m + a.y > 7`,
