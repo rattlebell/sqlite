@@ -78,7 +78,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 ### Features
 
-- let readers go on while a writer commits (#82)
+- let readers go on while a writer commits (#83)
   - Several machines use a database in WAL mode at the same time. A statement that would write after another one
     committed since the transaction began fails with the code 517, `SQLITE_BUSY_SNAPSHOT`.
   - `ResultCode::PROTOCOL` is `SQLITE_PROTOCOL`, and a log that another program recovers is 261,
