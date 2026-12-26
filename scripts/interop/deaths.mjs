@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 
-import { createBank, expectSoundBank } from './bank.mjs';
+import {
+  AMOUNT_DIGITS,
+  AMOUNT_LABEL,
+  amountDigitsSql,
+  createBank,
+  expectSoundBank,
+  PAGE_SIZE,
+  START_AMOUNT,
+} from './bank.mjs';
 import { DATABASE_NAME, expectAnswer, loadFilePages } from './bench.mjs';
 
 // A pager that dies right before each call to its file system in turn, over the log of a bank: it opens the log, moves
 // an amount in one commit, copies the log back, moves another one into the log that starts anew, and leaves.
 
-const PAGE_SIZE = 1024;
 // The first byte of a leaf page of a table with rowids.
 const TABLE_LEAF = 0x0d;
-const LABEL = 'AMT:';
-const START_AMOUNT = 1000;
 
 // More than any run makes, so that one that never comes to its end is a failure.
 const MOST_CALLS = 1000;
@@ -23,15 +28,15 @@ const findDigits = async (bench) =>
   const places = pages.flatMap((page, i) =>
   {
     const image = Buffer.from(page, 'hex');
-    const offset = image.indexOf(LABEL);
+    const offset = image.indexOf(AMOUNT_LABEL);
 
-    return image[0] !== TABLE_LEAF || offset === -1 ? [] : [{ page: i + 1, offset: offset + LABEL.length }];
+    return image[0] !== TABLE_LEAF || offset === -1 ? [] : [{ page: i + 1, offset: offset + AMOUNT_LABEL.length }];
   });
 
   return places.slice(0, 2);
 };
 
-const toDigits = (amount) => Buffer.from(String(amount).padStart(8, '0')).toString('hex');
+const toDigits = (amount) => Buffer.from(String(amount).padStart(AMOUNT_DIGITS, '0')).toString('hex');
 
 // Commits that the second of the two rows has moved more than at the start, and the first one as much less.
 const buildCommit = (digits, moved) =>
@@ -56,7 +61,7 @@ export const findPossibleMoves = (commands, answerCount, { before, first, second
 
 const loadMoved = async (sqlite) =>
 {
-  const sql = `SELECT substr(amount, 5) - ${START_AMOUNT} FROM bank WHERE substr(amount, 5) + 0 <> ${START_AMOUNT};`;
+  const sql = `SELECT ${amountDigitsSql} - ${START_AMOUNT} FROM bank WHERE ${amountDigitsSql} + 0 <> ${START_AMOUNT};`;
   const rows = (await sqlite.ask(sql)).split('\n').filter((row) => row !== '').map(Number);
   assert.ok(rows.length === 0 || (rows.length === 2 && rows[0] === -rows[1]), `both rows of a commit: ${rows}`);
 
