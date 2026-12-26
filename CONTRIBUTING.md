@@ -157,6 +157,11 @@ It proves the address of a reference in a function, such as `std::ptr::eq` over 
 closure. The log names it as "this makes or follows a raw pointer". So a closure calls a function for it, as those of
 `sqlite_planner` call `is_same_place`.
 
+In a generic function it refuses a closure that asks an `Option` over a type which holds an associated type of the
+parameter, such as `is_some()` of an `Option<LoopPlan<Q>>` with a field of the type `Q::LoopNotes`. The log names it as
+"a call at a type that isn't known to be live". The function itself may ask, as `LevelPlan::unmatched` of
+`sqlite_planner` does.
+
 A method that takes `self: Box<Self>`, calls such a method of a `Box<dyn …>` in one of its fields, and works on with the
 answer gets no verdict. The log names it as "the proof generated for" the method "doesn't check". So let that call be
 the last thing in its function or closure, as in the `finish` of `packages/sqlite/src/utf8_calls.rt`.
