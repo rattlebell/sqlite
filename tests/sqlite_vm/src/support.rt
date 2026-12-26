@@ -3,25 +3,31 @@
 //! table. The commands of `interop/programs.rt` build their programs with it. `stored_table.rt` has the statements over
 //! a table that is no virtual one.
 
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError};
 use rattlebell__sqlite_format::{
-    AutoVacuum, KeyColumn, PageNumber, SchemaFormat, SortDirection, TextEncoding, TreeKind, Value,
+    AutoVacuum, Collation, KeyColumn, PageNumber, SchemaFormat, SortDirection, TextEncoding, TreeKind, Value,
 };
 use rattlebell__sqlite_pager::PagerError;
-use rattlebell__sqlite_vfs::MemoryVfs;
+use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs};
 use rattlebell__sqlite_vm::{
     CallError, ColumnUse, Condition, ConflictClause, ConflictResolution, ConstraintKind, ConstraintOperator,
     ConstraintSubject, Cursor, DatabaseId, DatabaseUse, Direction, Failure, HeaderField, HostStatement, IndexColumn,
     IndexConstraint, IndexCursor, IndexQuestion, IndexSource, Instruction, KeyDeclaration, KeyTerm, Label, Machine,
     MachineSettings, OrderTerm, PlannedArgument, Program, ProgramBuilder, Register, RegisterRange, Root,
-    RoutineBuilder, RoutineId, Row, RowsWanted, ScalarCall, StatementId, Step, TableCursor, TableSource,
-    TransactionAction, TreeCursor, UsedColumns, VirtualChange, VirtualCursor, VirtualTable, VirtualTableId, VmError,
-    WriteIntent,
+    RoutineBuilder, RoutineId, Row, RowsWanted, ScalarCall, SorterCursor, StatementCounters, StatementId, Step,
+    TableCursor, TableSource, TransactionAction, TreeCursor, UsedColumns, VirtualChange, VirtualCursor, VirtualTable,
+    VirtualTableId, VmError, WriteIntent,
 };
 use sqlite_test_support::databases::{new_database, open_btree};
+use sqlite_test_support::files::plant_file;
 use sqlite_test_support::pages::{geometry, page};
+use sqlite_test_support::watched_vfs::WatchedVfs;
+
+use super::ascending;
 
 pub const DATABASE: &str = "/database";
 
@@ -68,6 +74,33 @@ pub fn connect(vfs: &MemoryVfs) -> Machine {
 
 pub fn connect_with(vfs: &MemoryVfs, auto_vacuum: AutoVacuum, settings: MachineSettings) -> Machine {
     Machine::new(Arc::new(vfs.clone()), open_trees(vfs, DATABASE, auto_vacuum), settings)
+}
+
+/// A connection over `vfs` whose cache is so small that a large change writes into the file before its commit.
+pub fn connect_watched(vfs: &WatchedVfs) -> Machine {
+    let vfs: SharedVfs = Arc::new(vfs.clone());
+    let trees = open_btree(vfs.clone(), DATABASE, new_database(geometry(512, 0), AutoVacuum::Off));
+    let mut machine = Machine::new(vfs, trees, MachineSettings::default());
+    machine.change_pager_settings(MAIN, |settings| settings.cache_limit = 3).unwrap();
+    machine
+}
+
+/// A connection as of `connect_watched` to a database with the bytes `old`, behind the files it stands in.
+pub fn open_planted(old: &[u8]) -> (MemoryVfs, WatchedVfs, Machine) {
+    let files = MemoryVfs::new(1, 0);
+    plant_file(&files, DATABASE, old);
+    let vfs = WatchedVfs::new(files.clone());
+    let machine = connect_watched(&vfs);
+    (files, vfs, machine)
+}
+
+/// A connection to an empty database in the files of the first answer, whose temporary files are in the second one.
+pub fn open_with_watched_temporaries(settings: MachineSettings) -> (MemoryVfs, WatchedVfs, Machine) {
+    let files = MemoryVfs::new(1, 0);
+    let temporaries = WatchedVfs::new(MemoryVfs::new(2, 0));
+    let main = open_trees(&files, DATABASE, AutoVacuum::Off);
+    let machine = Machine::new(Arc::new(temporaries.clone()), main, settings);
+    (files, temporaries, machine)
 }
 
 /// The trees of the file at `path`, which where it is empty becomes a database of 512-byte pages.
@@ -229,6 +262,28 @@ pub fn failure_of(machine: &mut Machine, program: Arc<Program>) -> (VmError, Str
     let message = machine.message(statement).unwrap().to_string();
     machine.finalize(statement).unwrap();
     (error, message)
+}
+
+/// The counters of a statement of `program` behind one run to its end.
+pub fn counters_of(machine: &mut Machine, program: Arc<Program>) -> StatementCounters {
+    let statement = machine.prepare(program);
+    remaining_rows(machine, statement).unwrap();
+    let counters = machine.statement_counters(statement).unwrap();
+    machine.finalize(statement).unwrap();
+    counters
+}
+
+/// Counts from here on how often the progress hook is asked, which is set for each `interval` instructions and never
+/// interrupts.
+pub fn count_questions(machine: &mut Machine, interval: NonZeroU32) -> Arc<AtomicU64> {
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = asked.clone();
+    let is_interrupted = move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    machine.set_progress_hook(Some((interval, Box::new(is_interrupted))));
+    asked
 }
 
 pub fn transact(machine: &mut Machine, action: TransactionAction) -> Result<(), VmError> {
@@ -562,6 +617,33 @@ pub fn push_walk(
     body(routine);
     routine.push(Instruction::Step { cursor, direction, to: each, is_full_scan: true });
     routine.place(end);
+}
+
+/// Sorts what is in a sorter and writes a loop over it. `body` stands on each record.
+pub fn push_sorted(routine: &mut RoutineBuilder, sorter: SorterCursor, body: impl FnOnce(&mut RoutineBuilder)) {
+    let (each, end) = (routine.label(), routine.label());
+    routine.push(Instruction::Sort { sorter, if_empty: end });
+    routine.place(each);
+    body(routine);
+    routine.push(Instruction::NextSorted { sorter, to: each });
+    routine.place(end);
+}
+
+/// Sorts the integers from 1 to `count`, put in from the last to the first and each with the values `beside` it, and
+/// gives the integers out.
+pub fn sorting(count: i64, beside: &[Value]) -> Arc<Program> {
+    build_program(&[], |routine| {
+        let sorter = routine.sorter(vec![ascending(Collation::Binary)], 1 + beside.len());
+        for number in (1..=count).rev() {
+            let record = push_record(routine, &[&[integer(number)], beside].concat());
+            routine.push(Instruction::SorterInsert { sorter, record });
+        }
+        let into = routine.register();
+        push_sorted(routine, sorter, |routine| {
+            routine.push(Instruction::Column { cursor: sorter.into(), column: 0, missing: NULL, into });
+            push_emit(routine, into);
+        });
+    })
 }
 
 /// Writes a loop over the rows a virtual table gives by the plan of `number` and `text` for `arguments`. `body` stands

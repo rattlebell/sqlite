@@ -97,9 +97,9 @@ Trees:
   the file is no longer one.
 
 The four calls with `goes_on: &mut dyn FnMut() -> bool` can take as long as the database is large, so they ask it with
-every hundredth page. Where it answers `false` they end with `BtreeError::Interrupted`. `clear_tree` and `drop_tree`
-have freed a part of the tree by then, so they leave a rollback due. `PagerError::Interrupted` is another matter, a wait
-for a lock that ended, after which the call can be tried again.
+every hundredth page, by the constant `PAGES_PER_QUESTION`. Where it answers `false` they end with
+`BtreeError::Interrupted`. `clear_tree` and `drop_tree` have freed a part of the tree by then, so they leave a rollback
+due. `PagerError::Interrupted` is another matter, a wait for a lock that ended, after which the call can be tried again.
 
 Cursors:
 
