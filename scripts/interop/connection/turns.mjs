@@ -159,8 +159,8 @@ const killWithLogs = async (bench, programs) =>
   }
 };
 
-// The same over a file in WAL mode, which has one program at a time here, since the package keeps it for itself. Each
-// turn ends with a kill, so that the next one begins with the log of the other side.
+// The same over a file in WAL mode with one program at a time. Each turn ends with a kill, so that the next one begins
+// with the log of the other side and has to recover it.
 export const takeTurnsOverLogs = async (bench, settings) =>
 {
   let packageSession = await openVacuumingSession(bench, 'connection');

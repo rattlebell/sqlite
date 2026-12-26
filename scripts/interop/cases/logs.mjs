@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { expectAnswer, expectPagesInTransaction, expectText, loadFile, loadFileSize, NO_FILE } from '../bench.mjs';
+import { expectAnswer, expectPagesInTransaction, expectText, loadFile, loadFileSize } from '../bench.mjs';
 import {
+  checkpointWholeLog,
   commitHeaderField,
   commitText,
   COPY_NAME,
@@ -44,7 +45,7 @@ const leftLogs = [
     {
       await commitText(writer, 'bbbb');
       await commitText(writer, 'cccc');
-      await writer.checkpoint();
+      await checkpointWholeLog(writer);
     },
   },
   {
@@ -56,7 +57,7 @@ const leftLogs = [
       await commitText(writer, 'bbbb');
       await commitText(writer, 'cccc');
       const before = await readFile(bench.databasePath);
-      await writer.checkpoint();
+      await checkpointWholeLog(writer);
       await writer.program.kill();
 
       // The kill comes too late to hit the checkpoint, so every other page goes back to what it was.
@@ -77,7 +78,7 @@ const leftLogs = [
     leave: async ({ writer, bench }) =>
     {
       await commitText(writer, 'bbbb');
-      await writer.checkpoint();
+      await checkpointWholeLog(writer);
       const logBefore = await readFile(bench.walPath);
       await writer.setVersionAlone(7);
       const log = await readFile(bench.walPath);
@@ -115,26 +116,23 @@ const leftLogs = [
       assert.ok((await loadFileSize(bench.walPath)) > sizeBefore, 'frames of the transaction are in the log');
     },
   },
-];
-
-// Only sqlite3 lets others read while it writes, and so cannot always copy the whole log.
-const heldUpLog = {
-  name: 'a checkpoint that a reader held up',
-  text: 'cccc',
-  version: 0,
-  leave: async ({ writer, bench }) =>
   {
-    await commitText(writer, 'bbbb');
-    const reader = bench.startSqlite();
-    await expectAnswer(reader, 'BEGIN; SELECT count(*) FROM note;', '180');
-    await commitText(writer, 'cccc');
-    const answer = await writer.program.ask('PRAGMA wal_checkpoint;');
-    const [isBusy, frameCount, backfilled] = answer.split('|').map(Number);
-    assert.equal(isBusy, 0, 'a passive checkpoint is never busy');
-    assert.ok(backfilled > 0 && backfilled < frameCount, 'a part of the log is in the file');
-    await reader.kill();
+    name: 'a checkpoint that a reader held up',
+    text: 'cccc',
+    version: 0,
+    leave: async ({ writer, bench }) =>
+    {
+      await commitText(writer, 'bbbb');
+      const reader = bench.startSqlite();
+      await expectAnswer(reader, 'BEGIN; SELECT count(*) FROM note;', '180');
+      await commitText(writer, 'cccc');
+      const [isBusy, frameCount, backfilled] = (await writer.checkpoint()).split('|').map(Number);
+      assert.equal(isBusy, 0, 'a passive checkpoint is never busy');
+      assert.ok(backfilled > 0 && backfilled < frameCount, 'a part of the log is in the file');
+      await reader.kill();
+    },
   },
-};
+];
 
 const expectContent = async (sqlite, { text, version, applicationId }) =>
 {
@@ -142,15 +140,28 @@ const expectContent = async (sqlite, { text, version, applicationId }) =>
   await expectAnswer(sqlite, 'PRAGMA user_version; PRAGMA application_id;', `${version}\n${applicationId}`);
 };
 
-// What sqlite3 makes of a copy of the database and its log.
-const loadPagesBySqlite = async (bench, pageSize, content) =>
+// What sqlite3 makes of a copy of the database and its log: the pages of the file that has all of the log, and the index
+// that it builds from the log.
+const recoverBySqlite = async (bench, pageSize, content) =>
 {
   const { copy, sqlite } = await startSqliteOnCopy(bench);
   await expectContent(sqlite, content);
+  const index = await loadFile(copy.shmPath);
   const pages = await expectWholeFile(copy, sqlite, pageSize);
   await sqlite.kill();
 
-  return pages;
+  return { pages: pages, index: index };
+};
+
+// Holds the pager, as the first one on the database behind a kill, to what recoverBySqlite gives. In SQLite the index
+// also has the sound frames behind the last commit, which count for nobody, and in the package it has not, so this
+// takes a log without such frames.
+const expectSameRecovery = async (bench, { pages, index }) =>
+{
+  const reader = await bench.startPager();
+  await expectPagesInTransaction(reader, pages);
+  expectText(await loadFile(bench.shmPath), index, 'the index that the pager builds from the log');
+  await reader.kill();
 };
 
 const APPLICATION_ID = 5;
@@ -175,7 +186,7 @@ const checkSqliteReads = async (bench, log, pageSize) =>
   await log.leave({ writer: writer, bench: bench, pageSize: pageSize });
   await writer.program.kill();
   assert.ok(existsSync(bench.walPath), 'the kill leaves the log');
-  assert.ok(!existsSync(bench.shmPath), 'the pager makes no index of the log');
+  assert.ok(existsSync(bench.shmPath), 'the kill leaves the index of the log');
 
   const sqlite = bench.startSqlite();
   await expectContent(sqlite, { text: log.text, version: log.version, applicationId: 0 });
@@ -190,15 +201,9 @@ const checkPagerReads = async (bench, log, pageSize) =>
   await writer.program.kill();
 
   const content = { text: log.text, version: log.version, applicationId: 0 };
-  const pages = await loadPagesBySqlite(bench, pageSize, content);
-  // sqlite3 has to read the log again over this index, which knows nothing of what the pager adds.
-  const staleIndex = await loadFile(bench.shmPath);
-  assert.notEqual(staleIndex, NO_FILE);
-  const reader = await bench.startPager();
-  await expectPagesInTransaction(reader, pages);
-  await reader.kill();
-  expectText(await loadFile(bench.shmPath), staleIndex, 'the index of the log behind the pager');
-  await checkPagerGoesOn(bench, pageSize, content, pages);
+  const recovered = await recoverBySqlite(bench, pageSize, content);
+  await expectSameRecovery(bench, recovered);
+  await checkPagerGoesOn(bench, pageSize, content, recovered.pages);
 };
 
 const flipByte = (log, offset) =>
@@ -248,7 +253,7 @@ const checkTornLog = async (bench, createWriter, tornLog) =>
 
   // sqlite3 comes first on the copy, and the pager on the database itself.
   const content = { text: tornLog.text, version: 0, applicationId: 0 };
-  const pages = await loadPagesBySqlite(bench, TORN_PAGE_SIZE, content);
+  const { pages } = await recoverBySqlite(bench, TORN_PAGE_SIZE, content);
   await expectPagesInTransaction(await bench.startPager({ databaseName: COPY_NAME }), pages);
   await checkPagerGoesOn(bench, TORN_PAGE_SIZE, content, pages);
 };
@@ -284,7 +289,7 @@ export const logCases = [
       name: `logs: sqlite3 reads what a kill of the pager left, ${log.name}, ${pageSize} bytes`,
       run: (bench) => checkSqliteReads(bench, log, pageSize),
     })),
-    ...[...leftLogs, heldUpLog].map((log) => ({
+    ...leftLogs.map((log) => ({
       name: `logs: the pager goes on after a kill of sqlite3, ${log.name}, ${pageSize} bytes`,
       run: (bench) => checkPagerReads(bench, log, pageSize),
     })),

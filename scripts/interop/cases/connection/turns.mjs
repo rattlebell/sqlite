@@ -18,13 +18,20 @@ const setup = [
 
 const layouts = buildLayouts({ pageSizes: pageSizes, encodings: encodings });
 
+const takeTurnsOverSharedLog = (bench, settings) =>
+  takeTurnsWhileOpen(bench, { ...settings, layout: { ...settings.layout, isWalMode: true } });
+
+// Every size of a page, encoding, and auto-vacuum mode at least once, since 7 divides the number of none of them.
+const fewLayouts = layouts.filter((_, i) => i % 7 === 0);
+
 const modes = [
-  { name: 'turns over one open file', firstSeed: 2000, takeTurns: takeTurnsWhileOpen },
-  { name: 'turns over the log of the other side', firstSeed: 2100, takeTurns: takeTurnsOverLogs },
+  { name: 'turns over one open file', firstSeed: 2000, layouts: layouts, takeTurns: takeTurnsWhileOpen },
+  { name: 'turns over the log of the other side', firstSeed: 2100, layouts: layouts, takeTurns: takeTurnsOverLogs },
+  { name: 'turns over one shared log', firstSeed: 2200, layouts: fewLayouts, takeTurns: takeTurnsOverSharedLog },
 ];
 
-export const connectionTurnCases = modes.flatMap(({ name, firstSeed, takeTurns }) =>
-  layouts.flatMap((layout, i) =>
+export const connectionTurnCases = modes.flatMap(({ name, firstSeed, layouts: modeLayouts, takeTurns }) =>
+  modeLayouts.flatMap((layout, i) =>
     createSeedCases(`connection: ${name}, ${formatLayout(layout)}`, [firstSeed + seedShift + i], (bench, { random }) =>
       takeTurns(bench, {
         layout: { ...layout, setup: setup },

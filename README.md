@@ -92,8 +92,8 @@ pnpm run check
 are a program: the first failed assertion ends it.
 
 A second check holds the packages against the real `sqlite3`: each program reads what the other wrote, page by page and
-row by row, recovers from its crash, respects its locks, finds the same faults in a damaged file, and takes and refuses
-the same statements with the same messages.
+row by row, recovers from its crash, respects its locks, works over one write-ahead log at the same time, finds the same
+faults in a damaged file, and takes and refuses the same statements with the same messages.
 
 ```sh
 scripts/check-against-sqlite.sh

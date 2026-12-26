@@ -230,8 +230,6 @@ const topics = [
       'COMMIT',
       'PRAGMA wal_checkpoint(truncate)',
       'SELECT count(*) FROM t',
-      // A connection of the package has a file in WAL mode for itself, and the case reads the file behind this.
-      'PRAGMA journal_mode = delete',
     ],
   },
   {
