@@ -113,14 +113,17 @@ const writeCount = (random, scope) =>
   ])();
 };
 
-const writeLimit = (random, { scope }) =>
+const writeLimit = (random, { scope, isDistinctRow }) =>
 {
   return maybe(random, 2, () =>
   {
     const count = writeCount(random, scope);
     const offset = writeCount(random, scope);
+    // Where OFFSET leaves no row of a distinct row of values, sqlite3 can keep some of another one, as the README of
+    // sqlite_planner says.
+    const limits = isDistinctRow ? [count] : [count, `${count} OFFSET ${offset}`, `${offset}, ${count}`];
 
-    return ` LIMIT ${random.pickFrom([count, `${count} OFFSET ${offset}`, `${offset}, ${count}`])}`;
+    return ` LIMIT ${random.pickFrom(limits)}`;
   });
 };
 
@@ -194,7 +197,8 @@ export const writeQuery = (random, scope, from, resultCount = null) =>
   const query = random.pickFrom(queryKinds)(random, scope, resultCount);
   const distinct = maybe(random, 4, () => 'DISTINCT ');
   const results = query.results.map(writeResult).join(', ');
-  const written = clauses.map((write) => write(random, query)).join('');
+  const isDistinctRow = distinct !== '' && resultCount > 1;
+  const written = clauses.map((write) => write(random, { ...query, isDistinctRow: isDistinctRow })).join('');
 
   return `SELECT ${distinct}${results}${from}${written}`;
 };

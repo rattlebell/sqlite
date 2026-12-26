@@ -319,6 +319,10 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   the rows. A search by some values of a row in front of an IN counts as a query more. Its plan then says
   `REUSE LIST SUBQUERY` where that of this package has the lines of the query again. The rows of VALUES are gathered
   again where two loops, or a loop and a condition behind it, ask for the same ones. The answer is the same.
+- **A row of values without a row.** Where OFFSET skips every row of a query for a row of values, all its values are
+  NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the
+  others of the last row, if DISTINCT dropped that one. So over a table with two rows
+  `(1, 3) != (SELECT DISTINCT 2, 2 FROM t ORDER BY b LIMIT 1 OFFSET 9)` is 1 there and NULL here.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
