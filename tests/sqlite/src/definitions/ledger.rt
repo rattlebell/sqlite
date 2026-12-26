@@ -1,78 +1,60 @@
 //! A module as a program writes one, which knows no other encoding than UTF-8. `USING ledger(CREATE TABLE x(entry))`
-//! declares a table by the text between the brackets, and keeps the first column of its rows in the table `<name>_rows`
-//! by SQL. The other columns are NULL.
+//! declares a table by the text between the brackets, and keeps the first column of its rows as the text of its shadow
+//! table. The other columns are NULL.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rattlebell__sqlite::{
     CallError, ColumnUse, Comparison, ConflictResolution, ConnectedTable, ConstraintOperator, ConstraintSubject,
     ConstructorCall, Creation, FilterCall, HostStatement, IndexPlan, IndexQuestion, Module, PlannedArgument,
-    StatementId, Step, SubtypedValue, Table, TableChange, TableCreator, TableScan, TableWriter, TextEncoding,
-    TextSettings, Value,
+    SubtypedValue, Table, TableChange, TableCreator, TableScan, TableWriter, TextEncoding, Value,
 };
-
-/// The settings of a text over the tables of rows, which names no virtual table.
-const OVER_ROWS: TextSettings = TextSettings { is_from_schema: false, allows_virtual_tables: false };
+use sqlite_vm_tests::journal::Journal;
+use sqlite_vm_tests::shadow_rows::{run_sql, ShadowRows, ShadowScan};
 
 /// The module. A copy stands for the same one.
 #[derive(Clone)]
 pub struct Ledger {
     name: &'static str,
-    notes: Notes,
+    /// What the module and its tables were called for, with each text they got.
+    journal: Journal,
 }
-
-/// What the module and its tables were called for, with each text they got.
-#[derive(Clone, Default)]
-struct Notes(Arc<Mutex<Vec<String>>>);
 
 impl Ledger {
     /// A module under a name of its own.
     pub fn new(name: &'static str) -> Ledger {
-        Ledger { name, notes: Notes::default() }
+        Ledger { name, journal: Journal::default() }
     }
 
     /// The calls since the last look.
     pub fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut self.notes.0.lock().unwrap())
+        self.journal.take_calls()
     }
 
     /// The table that its arguments declare.
     fn declare(
         &self,
+        rows: ShadowRows,
         call: &ConstructorCall<'_>,
         host: &mut dyn HostStatement,
     ) -> Result<ConnectedTable, CallError> {
         let declaration = host.read_declaration(&call.arguments.join(","))?;
-        let rows = rows_of(call.database, call.table);
-        let table = LedgerTable { rows, database: call.database.to_string(), notes: self.notes.clone() };
-        Ok(ConnectedTable::new(Arc::new(table), declaration)?)
+        Ok(ConnectedTable::new(Arc::new(LedgerTable { rows, journal: self.journal.clone() }), declaration)?)
     }
 }
 
-impl Notes {
-    fn note(&self, line: String) {
-        self.0.lock().unwrap().push(line);
-    }
-
-    /// Notes a call with a value, which has to be in the encoding that the module knows.
-    fn note_value(&self, call: &str, value: &Value) {
-        self.note(match value {
-            Value::Text(text) => format!("{} {}", call, str::from_utf8(text).unwrap()),
-            Value::Null => format!("{} NULL", call),
-            other => format!("{} {:?}", call, other),
-        });
-    }
+/// Notes a call with a value, which has to be in the encoding that the module knows.
+fn note_value(journal: &Journal, call: &str, value: &Value) {
+    journal.note(match value {
+        Value::Text(text) => format!("{} {}", call, str::from_utf8(text).unwrap()),
+        Value::Null => format!("{} NULL", call),
+        other => format!("{} {:?}", call, other),
+    });
 }
 
-/// The table of rows as a text names it.
-fn rows_of(database: &str, table: &str) -> String {
-    format!("\"{database}\".\"{table}_rows\"")
-}
-
-fn run(host: &mut dyn HostStatement, sql: &str, parameters: Vec<Value>) -> Result<Vec<Vec<Value>>, CallError> {
+/// Every host of the module tells it of a database in UTF-8, whatever that has.
+fn assert_utf8(host: &dyn HostStatement) {
     assert_eq!(host.context().encoding, TextEncoding::Utf8);
-    let statement = host.prepare_sql(sql, OVER_ROWS, parameters)?;
-    host.run_to_end(statement)
 }
 
 impl Module for Ledger {
@@ -85,8 +67,8 @@ impl Module for Ledger {
         call: &ConstructorCall<'_>,
         host: &mut dyn HostStatement,
     ) -> Result<ConnectedTable, CallError> {
-        self.notes.note(format!("connect {}", call.table));
-        self.declare(call, host)
+        self.journal.note(format!("connect {}", call.table));
+        self.declare(ShadowRows::of(call.database, call.table), call, host)
     }
 
     fn creation(&self) -> Creation<'_> {
@@ -100,16 +82,16 @@ impl Module for Ledger {
 
 impl TableCreator for Ledger {
     fn create(&self, call: &ConstructorCall<'_>, host: &mut dyn HostStatement) -> Result<ConnectedTable, CallError> {
-        self.notes.note(format!("create {}", call.table));
-        run(host, &format!("CREATE TABLE {}(entry)", rows_of(call.database, call.table)), Vec::new())?;
-        self.declare(call, host)
+        assert_utf8(host);
+        self.journal.note(format!("create {}", call.table));
+        let rows = ShadowRows::create(call.database, call.table, host)?;
+        self.declare(rows, call, host)
     }
 }
 
 struct LedgerTable {
-    rows: String,
-    database: String,
-    notes: Notes,
+    rows: ShadowRows,
+    journal: Journal,
 }
 
 impl Table for LedgerTable {
@@ -124,14 +106,14 @@ impl Table for LedgerTable {
         });
         let Some((constraint, takes_list, right_side)) = equal else { return Ok(Some(IndexPlan::default())) };
         if let Some(value) = right_side {
-            self.notes.note_value("plan", value);
+            note_value(&self.journal, "plan", value);
         }
         let arguments = vec![PlannedArgument { constraint, is_checked: false, takes_list }];
         Ok(Some(IndexPlan { arguments, number: 1, ..IndexPlan::default() }))
     }
 
     fn open(&self, _host: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
-        Ok(Box::new(LedgerScan { rows: self.rows.clone(), notes: self.notes.clone(), statement: None }))
+        Ok(Box::new(LedgerScan { journal: self.journal.clone(), rows: ShadowScan::over(&self.rows) }))
     }
 
     fn writer(&self) -> Option<&(dyn TableWriter + Send + Sync)> {
@@ -139,18 +121,20 @@ impl Table for LedgerTable {
     }
 
     fn rename(&self, name: &str, host: &mut dyn HostStatement) -> Result<(), CallError> {
-        self.notes.note(format!("rename {name}"));
-        run(host, &format!("ALTER TABLE {} RENAME TO \"{}_rows\"", self.rows, name), Vec::new())?;
-        run(host, &format!("SELECT entry FROM {}", rows_of(&self.database, name)), Vec::new()).map(drop)
+        assert_utf8(host);
+        self.journal.note(format!("rename {name}"));
+        self.rows.rename(name, host)
     }
 
     fn destroy(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
-        run(host, &format!("DROP TABLE {}", self.rows), Vec::new()).map(drop)
+        assert_utf8(host);
+        self.rows.destroy(host)
     }
 
     fn check_integrity(&self, _is_quick: bool, host: &mut dyn HostStatement) -> Result<Option<String>, CallError> {
-        let faults = run(host, &format!("SELECT entry FROM {} WHERE entry = 'schön'", self.rows), Vec::new())?;
-        Ok(faults.first().map(|row| {
+        assert_utf8(host);
+        let query = format!("SELECT text FROM {} WHERE text = 'schön'", self.rows.name());
+        Ok(run_sql(host, &query, Vec::new())?.first().map(|row| {
             let [Value::Text(entry)] = &row[..] else { panic!("a text is no text") };
             format!("nobody writes {}", str::from_utf8(entry).unwrap())
         }))
@@ -164,75 +148,50 @@ impl TableWriter for LedgerTable {
         _resolution: ConflictResolution,
         host: &mut dyn HostStatement,
     ) -> Result<Option<i64>, CallError> {
+        assert_utf8(host);
         match change {
-            TableChange::Insert { rowid, columns } => {
-                self.notes.note_value("insert", &columns[0].value);
-                let sql = format!("INSERT INTO {}(rowid, entry) VALUES (?1, ?2)", self.rows);
-                run(host, &sql, vec![(*rowid).clone(), columns[0].value.clone()])?;
-                Ok(Some(host.context().counters.last_insert_rowid))
-            }
-            TableChange::Update { key, new_key, columns, .. } => {
-                self.notes.note_value("update", &columns[0].value);
-                let sql = format!("UPDATE {} SET rowid = ?1, entry = ?2 WHERE rowid = ?3", self.rows);
-                run(host, &sql, vec![(*new_key).clone(), columns[0].value.clone(), (*key).clone()])?;
-                Ok(None)
-            }
-            TableChange::Delete { key } => {
-                run(host, &format!("DELETE FROM {} WHERE rowid = ?1", self.rows), vec![(*key).clone()])?;
-                Ok(None)
-            }
+            TableChange::Insert { columns, .. } => note_value(&self.journal, "insert", &columns[0].value),
+            TableChange::Update { columns, .. } => note_value(&self.journal, "update", &columns[0].value),
+            TableChange::Delete { .. } => {}
         }
+        self.rows.change(change, host)
     }
 }
 
-/// A walk over the rows of a statement that stays open from one row to the next.
 struct LedgerScan {
-    rows: String,
-    notes: Notes,
-    statement: Option<StatementId>,
-}
-
-impl LedgerScan {
-    fn value(&self, column: usize, host: &dyn HostStatement) -> Value {
-        host.row(self.statement.unwrap()).unwrap().get(column).unwrap().to_value()
-    }
+    journal: Journal,
+    rows: ShadowScan,
 }
 
 impl TableScan for LedgerScan {
     fn filter(&mut self, call: &mut FilterCall<'_>, host: &mut dyn HostStatement) -> Result<bool, CallError> {
-        if let Some(statement) = self.statement.take() {
-            host.finalize(statement)?;
+        assert_utf8(host);
+        if call.number != 1 {
+            return self.rows.filter(call, host);
         }
-        let mut wanted = Vec::new();
-        if call.number == 1 {
-            match call.list(0)? {
-                Some(values) => wanted = values.collect::<Result<Vec<Value>, CallError>>()?,
-                None => wanted.push(call.arguments[0].value.clone()),
-            }
-        }
-        wanted.iter().for_each(|value| self.notes.note_value("filter", value));
+        let wanted = match call.list(0)? {
+            Some(values) => values.collect::<Result<Vec<Value>, CallError>>()?,
+            None => vec![call.arguments[0].value.clone()],
+        };
+        wanted.iter().for_each(|value| note_value(&self.journal, "filter", value));
         let places: Vec<String> = (1..=wanted.len()).map(|place| format!("?{place}")).collect();
-        let condition = if call.number == 1 { format!("entry IN ({})", places.join(", ")) } else { "1".to_string() };
-        let sql = format!("SELECT rowid, entry FROM {} WHERE {} ORDER BY rowid", self.rows, condition);
-        self.statement = Some(host.prepare_sql(&sql, OVER_ROWS, wanted)?);
-        self.next(host)
+        self.rows.begin(&format!("text IN ({})", places.join(", ")), wanted, host)
     }
 
     fn next(&mut self, host: &mut dyn HostStatement) -> Result<bool, CallError> {
-        Ok(host.step(self.statement.unwrap())? == Step::Row)
+        self.rows.next(host)
     }
 
     fn column(
         &mut self,
         column: usize,
-        _column_use: ColumnUse,
+        column_use: ColumnUse,
         host: &mut dyn HostStatement,
     ) -> Result<SubtypedValue, CallError> {
-        Ok(if column == 0 { self.value(1, host) } else { Value::Null }.into())
+        if column == 0 { self.rows.column(column, column_use, host) } else { Ok(Value::Null.into()) }
     }
 
     fn rowid(&mut self, host: &mut dyn HostStatement) -> Result<i64, CallError> {
-        let Value::Integer(rowid) = self.value(0, host) else { panic!("a rowid is an integer") };
-        Ok(rowid)
+        self.rows.rowid(host)
     }
 }

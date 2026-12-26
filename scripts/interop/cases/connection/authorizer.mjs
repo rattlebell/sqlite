@@ -7,7 +7,14 @@ import { createTopicCases } from '../../topics.mjs';
 
 // What the authorizer of a connection hears of while statements run one behind the other, in the order of sqlite3: of
 // each access once, whatever the engine reads for itself before, and of the statements that a virtual table runs. The
-// cases of statements.mjs hold the accesses of one statement alone, but for many more of them.
+// cases of statements.mjs hold the accesses of one statement alone, but for many more of them. What a topic names as
+// unasked sqlite3 alone hears, as the README of the package says.
+
+// How SQLite loads the statistics that an ANALYZE wrote.
+const loadedStatisticsPattern = /^READ 'sqlite_stat1' '(?:idx|stat)' /u;
+
+// How SQLite fills the new database, behind the ATTACH of it.
+const copiedByVacuumPattern = /^(?!ATTACH )/u;
 
 const topics = [
   {
@@ -113,6 +120,39 @@ const topics = [
       'SELECT * FROM missing',
     ],
   },
+  {
+    name: 'PRAGMA optimize',
+    setup: [
+      'CREATE TABLE t(a, b)',
+      'CREATE INDEX i ON t(a)',
+      'CREATE TABLE u(a UNIQUE)',
+      'INSERT INTO t VALUES (1, 2), (3, 4)',
+      'INSERT INTO u VALUES (1)',
+      'ANALYZE u',
+    ],
+    statements: [
+      'PRAGMA optimize(3)',
+      'PRAGMA optimize',
+      'PRAGMA optimize',
+      ...Array.from({ length: 5 }, () => 'INSERT INTO t SELECT a, b + 1 FROM t'),
+      'PRAGMA optimize(0x10003)',
+      'PRAGMA main.optimize(0x10002)',
+    ],
+    unasked: loadedStatisticsPattern,
+  },
+  {
+    name: 'VACUUM',
+    setup: ['CREATE TABLE t(a)', 'INSERT INTO t VALUES (1)'],
+    statements: [
+      'VACUUM',
+      'VACUUM main',
+      'VACUUM temp',
+      "VACUUM INTO ''",
+      "VACUUM INTO ':mem' || 'ory:'",
+      'VACUUM INTO 5',
+    ],
+    unasked: copiedByVacuumPattern,
+  },
 ];
 
 // The second one is how FTS5 of SQLite sees that another connection wrote, which the one of the package asks its host.
@@ -122,9 +162,9 @@ const ownTablePattern = /^[A-Z]+ '\w+_(?:node|rowid|parent|data|idx|content|docs
 // The accesses in the order in which each is heard first, apart from those of the tables that a module keeps for itself.
 // As the README of sqlite_schema has it, SQLite asks for a query inside a statement at another place, and as often as it
 // goes over it.
-const sortAccesses = (accesses) =>
+const sortAccesses = (accesses, unasked) =>
 {
-  const heard = [...new Set(accesses)].filter((access) => !passedOver.has(access));
+  const heard = [...new Set(accesses)].filter((access) => !passedOver.has(access) && !unasked?.test(access));
 
   return {
     ofStatement: heard.filter((access) => !ownTablePattern.test(access)),
@@ -134,13 +174,16 @@ const sortAccesses = (accesses) =>
 
 // The package can ask more for the tables that a module keeps for itself: SQLite prepares the statements over them once
 // for a connection, and reads the node of an R*Tree without one.
-const compareAccesses = async ({ sqlite, packageProgram }, statement) =>
+const compareAccesses = async ({ sqlite, packageProgram }, { statement, unasked }) =>
 {
   const { command, parseAnswer } = addAccesses(buildRunQuestion(encodeStatement(statement)));
   const sqliteAnswer = parseAnswer(`${await sqlite.ask(command)}\n`);
   const packageAnswer = await askForValue(packageProgram, `heard ${statementToHex(encodeStatement(statement))}`);
   const [accesses, , , stage] = packageAnswer.split(' ');
-  const [heard, asked] = [sqliteAnswer.accesses, parseAccesses(accesses)].map(sortAccesses);
+  const [heard, asked] = [
+    sortAccesses(sqliteAnswer.accesses, unasked),
+    sortAccesses(parseAccesses(accesses)),
+  ];
   const [sqliteLines, packageLines] = [
     [...heard.ofStatement, ...heard.ofModule, sqliteAnswer.isTaken ? 'taken' : 'refused'],
     [
@@ -153,11 +196,15 @@ const compareAccesses = async ({ sqlite, packageProgram }, statement) =>
   return sqliteLines === packageLines ? [] : [`sqlite3 hears\n${sqliteLines}\nthe package hears\n${packageLines}`];
 };
 
-const compareTopic = async (bench, { statements, setup }, { encoding }) =>
+const compareTopic = async (bench, { statements, setup, unasked }, { encoding }) =>
 {
   const session = await openSession(bench, 'connection');
   await startDatabase(session, { encoding: encoding, setup: setup });
-  expectNoDifferences(await findDifferencesBehind(statements, (statement) => compareAccesses(session, statement)));
+  expectNoDifferences(
+    await findDifferencesBehind(statements, (statement) =>
+      compareAccesses(session, { statement: statement, unasked: unasked }),
+    ),
+  );
 };
 
 export const connectionAuthorizerCases = createTopicCases({

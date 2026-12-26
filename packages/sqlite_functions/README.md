@@ -44,6 +44,8 @@ assert!(registry.find("upper", 1).is_ok());
   `find_any(name)` is the one SQLite comes to first whatever numbers of arguments it takes, by which it words the
   message for a call that no function of the name fits. `register(Origin, FunctionDefinition)` adds one and gives back
   the one it takes the place of, `remove` takes one of the application out, and `functions` lists all of them.
+  `take_built_in` takes the built-in functions of another registry, such as one for other settings, and leaves those of
+  the application with their places.
   `overload(name, ArgumentCount)` is for a name that only a virtual table gives a meaning, as
   `sqlite3_overload_function` is: it adds a function of the application whose calls fail with
   `unable to use function <name> in the requested context`. It leaves the registry alone where a function is there

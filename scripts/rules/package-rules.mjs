@@ -109,6 +109,7 @@ const buildOtherModulePattern = (modulePaths) =>
 // name. The name core stands for every module below it.
 const packageModules = {
   sqlite: {
+    'core::additions': [],
     'core::analysis_limit': [],
     'core::column': [],
     'core::journal_mode': [],
@@ -119,7 +120,7 @@ const packageModules = {
     'core::transaction_end': [],
     connection: ['engine', 'error', 'flags', 'limits', 'settings'],
     definitions: ['connection', 'error'],
-    engine: ['core', 'error', 'events', 'flags', 'limits', 'settings'],
+    engine: ['core', 'error', 'events', 'flags', 'limits', 'settings', 'utf8_calls'],
     error: ['core::parameter_slots', 'core::transaction_end', 'uri'],
     events: [],
     flags: [],
@@ -137,7 +138,7 @@ const packageModules = {
     ],
     transaction: ['connection', 'core::parameter_slots', 'core::transaction_end', 'engine', 'error'],
     uri: ['core::pragma_values'],
-    utf8_modules: ['engine'],
+    utf8_calls: [],
   },
   sqlite_fts5: {
     'core::declaration': ['core::quoting'],
