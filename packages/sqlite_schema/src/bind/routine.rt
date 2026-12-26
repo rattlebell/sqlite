@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+//! The rows of VALUES that SQLite computes in one routine. It writes the program for them while it still parses, so what is
+//! wrong with them goes before every other fault and counts even where nobody needs their values. Only a constant operand
+//! is computed behind all else. `sqlite3MultiValues` in `insert.c`.
+
+use rattlebell__sqlite_syntax::{BinaryOperator, Expression, ExpressionKind, InSet, Literal, UnaryOperator};
+
+use crate::bind::expression::is_comparison;
+use crate::bind::height::values_of_row;
+use crate::bind::parse_time::ParseTime;
+use crate::bind::query::Nested;
+use crate::bind::values::ValueRows;
+use crate::binder::{Binder, Place, Scope};
+use crate::bound::expression::BoundExpression;
+use crate::error::query::QueryFault;
+use crate::error::{SchemaError, SchemaErrorKind};
+
+/// A part of a computed row that SQLite has yet to come to.
+#[derive(Clone, Copy)]
+enum Waiting<'a> {
+    /// It is written into the place of its result.
+    Value(&'a Expression),
+    /// It is an operand of what is written.
+    Operand(&'a Expression),
+}
+
+impl<'a> Binder<'a> {
+    /// The rows of a routine from the first one on. They are constants before any name is looked at, so that nothing
+    /// around them is in reach, and of the rows behind the first one SQLite never looks at the names.
+    pub(crate) fn bind_routine(&mut self, routine: &ValueRows<'a>) -> Nested<Vec<Vec<BoundExpression>>> {
+        let mut bound = Vec::with_capacity(routine.rows.len());
+        for index in 0..routine.rows.len() {
+            bound.push(self.bind_routine_row(routine, index)?);
+        }
+        self.queries.bound_routines.insert(routine.place());
+        Ok(bound)
+    }
+
+    /// One row of a routine. SQLite counts its values once it has written the program for the rows before it.
+    pub(crate) fn bind_routine_row(&mut self, routine: &ValueRows<'a>, index: usize) -> Nested<Vec<BoundExpression>> {
+        let row = routine.rows[index];
+        if row.len() != routine.column_count() {
+            return Err(Box::new(QueryFault::UnequalValues.into()));
+        }
+        let place = if index == 0 { Place::Statement } else { Place::ComputedRow };
+        let (values, late_fault) = self.within_scope_alone(Scope::new(place), |binder| binder.bind_row_values(row));
+        let values = values?;
+        if let Some(late_fault) = late_fault {
+            if let Some(fault) = self.fault_at_once(row, place)? {
+                return Err(Box::new(fault));
+            }
+            self.queries.set_aside_fault.get_or_insert(Box::new(late_fault));
+        }
+        Ok(values)
+    }
+
+    /// The first fault in what SQLite does not set aside of a row with a fault in it.
+    fn fault_at_once(&mut self, row: &'a [Expression], place: Place) -> Nested<Option<SchemaError>> {
+        let parts = self.at_parse_time(|parser| parts_at_once(row, parser))?;
+        Ok(self.without_asking(|binder| {
+            parts.into_iter().find_map(|part| {
+                let (_, fault) = binder.within_scope_alone(Scope::new(place), |binder| binder.bind_value(part));
+                fault
+            })
+        }))
+    }
+}
+
+/// The parts of a row that SQLite writes the program for as it comes to them. It sets an operand aside until the end of the
+/// statement, unless that calls a function. `sqlite3ExprCodeTemp` and `sqlite3ExprCodeRunJustOnce` in `expr.c`.
+fn parts_at_once<'a>(
+    row: &'a [Expression],
+    parser: &mut ParseTime<'a>,
+) -> Result<Vec<&'a Expression>, SchemaErrorKind> {
+    let mut parts = Vec::new();
+    // The next one stands last.
+    let mut waiting: Vec<Waiting<'a>> = row.iter().rev().map(Waiting::Value).collect();
+    while let Some(next) = waiting.pop() {
+        let value = match next {
+            Waiting::Value(value) => value,
+            Waiting::Operand(operand) => {
+                if parser.holds_call(operand)? {
+                    parts.push(operand);
+                }
+                continue;
+            }
+        };
+        match &value.kind {
+            ExpressionKind::Unary { operator: UnaryOperator::Plus, operand }
+            | ExpressionKind::Cast { operand, .. }
+            | ExpressionKind::Collate { operand, .. } => waiting.push(Waiting::Value(operand)),
+            // The minus before a number is a part of that.
+            ExpressionKind::Unary { operator: UnaryOperator::Minus, operand }
+                if matches!(operand.kind, ExpressionKind::Literal(Literal::Number(_))) =>
+            {
+                parts.push(value);
+            }
+            ExpressionKind::Unary { operand, .. } | ExpressionKind::NullTest { operand, .. } => {
+                waiting.push(Waiting::Operand(operand));
+            }
+            ExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, left, right } => {
+                waiting.extend([Waiting::Value(right), Waiting::Value(left)]);
+            }
+            ExpressionKind::Binary { operator, left, right } if is_comparison(*operator) => {
+                match compared_operands(&[left, right]) {
+                    Some(operands) => waiting.extend(operands),
+                    None => parts.push(value),
+                }
+            }
+            ExpressionKind::Binary { operator, left, right }
+                if !matches!(operator, BinaryOperator::Extract | BinaryOperator::ExtractValue) =>
+            {
+                waiting.extend([Waiting::Operand(right), Waiting::Operand(left)]);
+            }
+            ExpressionKind::Between { operand, low, high, .. } => match compared_operands(&[operand, low, high]) {
+                Some(operands) => waiting.extend(operands),
+                None => parts.push(value),
+            },
+            ExpressionKind::In { operand, set: InSet::List(values), .. } => {
+                waiting.extend(values.iter().rev().map(Waiting::Operand));
+                // Beside one constant it is an equality. Before a list nothing of it is set aside.
+                if values.len() == 1 {
+                    waiting.push(Waiting::Operand(operand));
+                } else {
+                    parts.push(operand);
+                }
+            }
+            ExpressionKind::Case { operand, branches, otherwise } => {
+                let whens = branches.iter().map(|branch| &branch.when);
+                let conditions = match operand {
+                    Some(operand) => {
+                        compared_operands(&std::iter::once(&**operand).chain(whens).collect::<Vec<&'a Expression>>())
+                    }
+                    None => Some(whens.rev().map(Waiting::Operand).collect()),
+                };
+                let Some(conditions) = conditions else {
+                    parts.push(value);
+                    continue;
+                };
+                waiting.extend(otherwise.iter().map(|otherwise| Waiting::Value(otherwise)));
+                waiting.extend(branches.iter().rev().map(|branch| Waiting::Value(&branch.then)));
+                waiting.extend(conditions);
+            }
+            _ => parts.push(value),
+        }
+    }
+    Ok(parts)
+}
+
+/// The operands of a comparison from the last one to the first, a row value by its values, or `None` where the first one is
+/// a row value and another one has not as many values, which SQLite finds before it goes into them.
+fn compared_operands<'a>(compared: &[&'a Expression]) -> Option<Vec<Waiting<'a>>> {
+    let count = compared.first().map_or(1, |first| values_of_row(first).len());
+    if count == 1 {
+        return Some(compared.iter().rev().map(|operand| Waiting::Operand(operand)).collect());
+    }
+    if compared.iter().any(|operand| values_of_row(operand).len() != count) {
+        return None;
+    }
+    let values = compared.iter().rev().flat_map(|operand| values_of_row(operand).iter().rev());
+    Some(values.map(Waiting::Operand).collect())
+}
