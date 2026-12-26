@@ -157,6 +157,10 @@ It proves the address of a reference in a function, such as `std::ptr::eq` over 
 closure. The log names it as "this makes or follows a raw pointer". So a closure calls a function for it, as those of
 `sqlite_planner` call `is_same_place`.
 
+A method that takes `self: Box<Self>`, calls such a method of a `Box<dyn …>` in one of its fields, and works on with the
+answer gets no verdict. The log names it as "the proof generated for" the method "doesn't check". So let that call be
+the last thing in its function or closure, as in the `finish` of `packages/sqlite/src/utf8_calls.rt`.
+
 ## The title of a pull request
 
 The changelog of each package is written from the titles of the pull requests merged to `main` whose scope names the
