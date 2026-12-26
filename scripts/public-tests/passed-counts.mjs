@@ -24,17 +24,20 @@ export const formatPassedCounts = (passedCounts) =>
 };
 
 // What the outcomes of a run say against the list: the files that pass fewer records than their number, each
-// { name, passed, expected }, and the names of those that pass more. A file that did not run says nothing.
+// { name, passed, expected }, the names of those that pass more, and missing, a list of the same form for those that
+// pass records and have no number. A file that did not run says nothing.
 export const comparePassedCounts = (passedCounts, outcomes) =>
 {
   const compared = outcomes.map(({ name, passed }) =>
   {
     return { name: name, passed: passed, expected: passedCounts.get(name) ?? 0 };
   });
+  const higher = compared.filter(({ passed, expected }) => passed > expected);
 
   return {
     fallen: compared.filter(({ passed, expected }) => passed < expected),
-    risen: compared.filter(({ passed, expected }) => passed > expected).map(({ name }) => name),
+    risen: higher.filter(({ expected }) => expected > 0).map(({ name }) => name),
+    missing: new Map(higher.filter(({ expected }) => expected === 0).map(({ name, passed }) => [name, passed])),
   };
 };
 
