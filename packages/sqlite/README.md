@@ -289,8 +289,7 @@ These differ from SQLite:
 - A destination with a rollback journal keeps it, also a new file. In SQLite it goes into WAL mode with a source in it.
 - A destination in memory takes another size of the pages, and one that was read before another encoding.
 - `max_page_count` of the destination holds for the copy too.
-- An empty database gives no bytes. SQLite writes its first page for that. A copy of an empty one is in UTF-8, where
-  SQLite leaves the encoding open.
+- An empty database gives no bytes. SQLite writes its first page for that.
 - SQLite opens an image in WAL mode, and then no statement can read it.
 - The bytes of an open transaction have the words of the rows that a table of `fts5` took in there. SQLite leaves them
   out, and the index of the image is damaged.
@@ -558,7 +557,8 @@ Each changes the same setting as the field of `Settings` for it. These have an a
 - `page_size` and `auto_vacuum` hold for the database that is named, also for its next VACUUM, where SQLite has one such
   setting for all.
 - `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
-- `encoding` cannot change that of a file that has a page.
+- `encoding` never changes that of a file that had a table once. SQLite takes another one there where every table was
+  dropped and it has read that, and then no longer reads what it writes.
 
 There is no table-valued function of a PRAGMA, such as `pragma_table_info`.
 

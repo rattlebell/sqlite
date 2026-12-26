@@ -270,6 +270,20 @@ const topics = [
     statements: [`PRAGMA encoding = '${encoding}'`, 'PRAGMA encoding', "SELECT hex('é')"],
   })),
   {
+    // Once sqlite3 has read the schema without a row, it takes another encoding and can no longer read what it writes.
+    name: 'the encoding of a file whose only table was dropped',
+    setup: ['CREATE TABLE t(a)', 'DROP TABLE t'],
+    statements: [
+      "PRAGMA encoding = 'UTF-16be'",
+      'PRAGMA encoding',
+      'VACUUM',
+      'PRAGMA encoding',
+      ...table,
+      "INSERT INTO t VALUES (4, 'größe')",
+      'SELECT b, hex(CAST(b AS BLOB)) FROM t WHERE a = 4',
+    ],
+  },
+  {
     name: 'pages that go back',
     autoVacuum: 'incremental',
     setup: [...table, numbers, 'INSERT INTO t SELECT i + 10, hex(zeroblob(200)) || i FROM n'],
@@ -381,14 +395,34 @@ const topics = [
 
 const newLayouts = buildLayouts({ pageSizes: [512, 65536], encodings: encodings });
 
-// With a mode that has a pointer map, auto_vacuum writes the first page, which settles the size of the pages.
-const compareNewLayout = async (bench, { pageSize, autoVacuum, encoding }) =>
+// A session over empty files, which have no encoding, unlike those of startDatabase.
+const openEmptySession = async (bench) =>
 {
   const session = await openSession(bench, 'connection');
-  const names = ['page_size', 'encoding', 'auto_vacuum'];
-  const readings = names.map((name) => `PRAGMA ${name}`);
   await Promise.all([SQLITE_DATABASE, PACKAGE_DATABASE].map((name) => writeFile(toSessionPath(bench, name), '')));
   await openSessionFiles(session);
+
+  return session;
+};
+
+// Has another connection run statements over the file of each side.
+const runBeside = async ({ inspector }, statements) =>
+{
+  const script = statements.map((sql) => `${sql};`).join('\n');
+
+  for (const name of [SQLITE_DATABASE, PACKAGE_DATABASE])
+  {
+    await expectAnswer(inspector, `.open ${name}\n${script}\n.open :memory:`, '');
+  }
+};
+
+// With a mode that has a pointer map, auto_vacuum writes the first page, which settles the size of the pages. The
+// encoding is open until the first table.
+const compareNewLayout = async (bench, { pageSize, autoVacuum, encoding }) =>
+{
+  const session = await openEmptySession(bench);
+  const names = ['page_size', 'encoding', 'auto_vacuum'];
+  const readings = names.map((name) => `PRAGMA ${name}`);
 
   expectNoDifferences(await findSessionDifferences(session, [
     ...readings,
@@ -402,6 +436,7 @@ const compareNewLayout = async (bench, { pageSize, autoVacuum, encoding }) =>
     `PRAGMA auto_vacuum = ${autoVacuum}`,
     'PRAGMA page_count',
     'PRAGMA page_size = 8192',
+    "PRAGMA encoding = 'UTF-16be'",
     ...readings,
     ...table,
     ...readings,
@@ -414,6 +449,54 @@ const compareNewLayout = async (bench, { pageSize, autoVacuum, encoding }) =>
   ]));
 };
 
+// What writes the first page of a file and makes no table in it.
+const firstWrites = [
+  { name: 'user_version', statements: ['PRAGMA user_version = 5'] },
+  { name: 'a transaction without a change', statements: ['BEGIN IMMEDIATE; COMMIT'] },
+  { name: 'user_version within a transaction', statements: ['BEGIN', 'PRAGMA user_version = 5'], isOpen: true },
+  { name: 'a table that was undone by another connection', statements: ['PRAGMA user_version = 5'], isUndone: true },
+];
+
+const encodedTable = [
+  ...table,
+  "INSERT INTO t VALUES (4, 'größe')",
+  'SELECT b, hex(CAST(b AS BLOB)) FROM t WHERE a = 4',
+  'PRAGMA encoding',
+];
+
+// PRAGMA encoding counts behind the first page, and no longer behind the first table.
+const compareOpenEncoding = async (bench, { statements, isOpen = false, isUndone = false }) =>
+{
+  const session = await openEmptySession(bench);
+  expectNoDifferences(await findSessionDifferences(session, [...statements, 'SELECT * FROM sqlite_schema']));
+
+  if (isUndone)
+  {
+    await runBeside(session, ['BEGIN', 'CREATE TABLE t(a)', 'ROLLBACK']);
+  }
+
+  expectNoDifferences(await findSessionDifferences(session, [
+    "PRAGMA encoding = 'UTF-16le'",
+    'PRAGMA encoding',
+    "PRAGMA encoding = 'UTF-16be'",
+    'PRAGMA encoding',
+    ...encodedTable,
+    ...(isOpen ? ['COMMIT'] : []),
+    "PRAGMA encoding = 'UTF-8'",
+    'PRAGMA encoding',
+  ]));
+};
+
+// Another connection settles the encoding of a file that this one has read and written while it was open.
+const compareForeignEncoding = async (bench) =>
+{
+  const session = await openEmptySession(bench);
+  const before = ['PRAGMA user_version = 5', 'SELECT * FROM sqlite_schema', 'PRAGMA encoding'];
+  expectNoDifferences(await findSessionDifferences(session, before));
+  await runBeside(session, ["PRAGMA encoding = 'UTF-16be'", 'CREATE TABLE u(a)']);
+  expectNoDifferences(await findSessionDifferences(session, ['SELECT * FROM u', ...encodedTable]));
+};
+
 // What data_version tells of the changes of the connection itself, and of those of another one.
 const compareDataVersion = async (bench) =>
 {
@@ -422,12 +505,7 @@ const compareDataVersion = async (bench) =>
   const ownChange = ['PRAGMA data_version', 'INSERT INTO t VALUES (4, 4)', 'PRAGMA data_version'];
   const readings = ['PRAGMA data_version', 'SELECT * FROM t', 'PRAGMA main.data_version', 'PRAGMA temp.data_version'];
   expectNoDifferences(await findSessionDifferences(session, ownChange));
-
-  for (const name of [SQLITE_DATABASE, PACKAGE_DATABASE])
-  {
-    await expectAnswer(session.inspector, `.open ${name}\nINSERT INTO t VALUES (5, 5);\n.open :memory:`, '');
-  }
-
+  await runBeside(session, ['INSERT INTO t VALUES (5, 5)']);
   expectNoDifferences(await findSessionDifferences(session, readings));
 };
 
@@ -437,5 +515,10 @@ export const connectionPragmaCases = [
     name: `pragmas: the layout of an empty file, ${formatLayout(layout)}`,
     run: (bench) => compareNewLayout(bench, layout),
   })),
+  ...firstWrites.map(({ name, ...firstWrite }) => ({
+    name: `pragmas: the encoding behind ${name}`,
+    run: (bench) => compareOpenEncoding(bench, firstWrite),
+  })),
+  { name: 'pragmas: the encoding that another connection settles', run: compareForeignEncoding },
   { name: 'pragmas: data_version', run: compareDataVersion },
 ];
