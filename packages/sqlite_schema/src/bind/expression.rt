@@ -26,8 +26,8 @@ use crate::bind::function::WrittenCall;
 use crate::bind::height::values_of_row;
 use crate::bind::join::mark_named;
 use crate::bind::literal::{number_token, number_value};
-use crate::bind::parse_time::{is_query_set, Conjunct, ParseTime};
-use crate::bind::query::{ExpandedSelect, Nested};
+use crate::bind::parse_time::{Conjunct, ParseTime};
+use crate::bind::query::{ExpandedSelect, InnerQueries, Nested};
 use crate::binder::{Binder, LateFault, Place, Scope};
 use crate::bound::computed::{decisive_side, Side};
 use crate::bound::expression::{
@@ -39,10 +39,18 @@ use crate::definition::names::{known_text, nul_free_text, without_quotes};
 use crate::depth::{CASE_LEVELS, OPERATION_LEVELS, SIMPLE_LEVELS};
 use crate::error::name::{NameFault, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
-use crate::walk::{bare_name, without_collations};
+use crate::walk::{bare_name, is_query_set, walk_set, without_collations};
 
 /// What comes of an operand, small enough for the stack of a deep tree.
 pub(crate) type Bound = Result<Box<BoundExpression>, Box<SchemaError>>;
+
+/// Whether the columns that a star stands for are looked up to count the values of a query. What is bound tells their
+/// number, so only behind a fault somebody needs that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stars {
+    Unknown,
+    LookedUp,
+}
 
 /// The room that the binding of an expression takes on the stack, without that of its query and of its operands.
 pub(crate) fn levels_of(expression: &Expression) -> u32 {
@@ -452,11 +460,14 @@ impl<'a> Binder<'a> {
             let bound_left = self.bind_value(left)?;
             return Ok(build_truth_test((is_negated, is_true), (bound_left, left), (&bound_right, right)));
         }
-        if self.has_other_size(left, &[right])? {
+        if self.has_other_size(left, &[right], Stars::Unknown)? {
             return Err(self.refuse_row(expression));
         }
         let had_fault = self.has_late_fault();
-        let bound_left = self.bind(left)?;
+        let bound_left = match self.bind(left) {
+            Ok(bound) => bound,
+            Err(fault) => return Err(self.fault_of_sides(fault, expression, left, right)),
+        };
         self.check_sizes(expression, &[&bound_left, &bound_right], had_fault)?;
         Ok(self.build_comparison(operator, (bound_left, left), (bound_right, right)))
     }
@@ -468,17 +479,33 @@ impl<'a> Binder<'a> {
         left: &'a Expression,
         right: &'a Expression,
     ) -> Bound {
-        if self.has_other_size(left, &[right])? {
+        if self.has_other_size(left, &[right], Stars::Unknown)? {
             return Err(self.refuse_row(expression));
         }
         let had_fault = self.has_late_fault();
         let bound_left = match self.bind(left) {
             Ok(bound) => bound,
-            Err(fault) => return Err(self.last_fault(fault, &[right])),
+            Err(fault) => {
+                let last = self.last_fault(fault, &[right]);
+                return Err(self.fault_of_sides(last, expression, left, right));
+            }
         };
-        let bound_right = self.bind(right)?;
+        let bound_right = match self.bind(right) {
+            Ok(bound) => bound,
+            Err(fault) => return Err(self.fault_of_sides(fault, expression, left, right)),
+        };
         self.check_sizes(expression, &[&bound_left, &bound_right], had_fault)?;
         Ok(self.build_comparison(operator, (bound_left, left), (bound_right, right)))
+    }
+
+    fn fault_of_sides(
+        &mut self,
+        fault: Box<SchemaError>,
+        expression: &'a Expression,
+        left: &'a Expression,
+        right: &'a Expression,
+    ) -> Box<SchemaError> {
+        self.fault_of_compared(fault, expression, |binder| binder.has_other_size(left, &[right], Stars::LookedUp))
     }
 
     fn build_comparison(
@@ -495,19 +522,46 @@ impl<'a> Binder<'a> {
     /// counts them before it looks at a name. `resolveExprStep` in `resolve.c`.
     pub(crate) fn has_other_size(
         &mut self,
-        expression: &Expression,
-        others: &[&Expression],
+        expression: &'a Expression,
+        others: &[&'a Expression],
+        stars: Stars,
     ) -> Result<bool, Box<SchemaError>> {
         if self.is_in_computed_row() {
             return Ok(false);
         }
-        let count = self.written_count(expression)?;
+        let count = self.count_of(expression, stars)?;
         for other in others {
-            if count.zip(self.written_count(other)?).is_some_and(|(count, other)| count != other) {
+            if count.zip(self.count_of(other, stars)?).is_some_and(|(count, other)| count != other) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The fault of what is compared, in which `is_misused` counts the stars too. Another number of values goes before
+    /// whatever is wrong with the names.
+    #[inline(never)]
+    fn fault_of_compared(
+        &mut self,
+        fault: Box<SchemaError>,
+        expression: &'a Expression,
+        is_misused: impl FnOnce(&mut Binder<'a>) -> Result<bool, Box<SchemaError>>,
+    ) -> Box<SchemaError> {
+        if fault.kind.is_own_limit() || !matches!(is_misused(self), Ok(true)) {
+            return fault;
+        }
+        self.refuse_row(expression)
+    }
+
+    /// How many values an expression gives, or `None` where a star tells it that is not looked up.
+    fn count_of(&mut self, expression: &'a Expression, stars: Stars) -> Result<Option<usize>, Box<SchemaError>> {
+        let count = self.written_count(expression)?;
+        match &expression.kind {
+            ExpressionKind::Subquery(select) if count.is_none() && stars == Stars::LookedUp => {
+                self.expanded_count(select).map(Some)
+            }
+            _ => Ok(count),
+        }
     }
 
     /// How many values an expression gives, as its text tells it. `None` for a star, which only the schema counts. Where
@@ -529,6 +583,17 @@ impl<'a> Binder<'a> {
                 let is_counted = !knows_stars || query.columns.iter().all(|column| is_expression(&column.kind));
                 is_counted.then_some(query.columns.len())
             }
+        })
+    }
+
+    /// How many columns the last query of a compound has with its stars written out.
+    #[inline(never)]
+    fn expanded_count(&mut self, select: &'a Select) -> Nested<usize> {
+        self.without_asking(|binder| {
+            binder.within_expanded(
+                |binder| binder.expand_select(select),
+                |_, expanded| Ok(expanded.cores.last().map_or(0, |last| last.kind.column_count())),
+            )
         })
     }
 
@@ -608,12 +673,16 @@ impl<'a> Binder<'a> {
 
     fn bind_between(&mut self, written: [&'a Expression; 3], is_negated: bool) -> Bound {
         let [operand, low, high] = written;
-        if self.has_other_size(operand, &[low, high])? {
+        if self.has_other_size(operand, &[low, high], Stars::Unknown)? {
             return Err(self.refuse_row(operand));
         }
         let had_fault = self.has_late_fault();
-        let bound = self.bind_all(&written, false)?;
-        self.build_between(bound, written, is_negated, had_fault)
+        match self.bind_all(&written, false) {
+            Ok(bound) => self.build_between(bound, written, is_negated, had_fault),
+            Err(fault) => Err(self.fault_of_compared(fault, operand, |binder| {
+                binder.has_other_size(operand, &[low, high], Stars::LookedUp)
+            })),
+        }
     }
 
     fn build_between(
@@ -667,18 +736,18 @@ impl<'a> Binder<'a> {
     /// written, since the plus before it hides its size.
     pub(crate) fn is_row_in_constant(
         &mut self,
-        operand: &Expression,
+        operand: &'a Expression,
         values: &'a [Expression],
     ) -> Result<bool, Box<SchemaError>> {
         if self.compared_constant(operand, values)?.is_none() {
             return Ok(false);
         }
-        self.is_row(operand)
+        self.is_row(operand, Stars::LookedUp)
     }
 
-    /// Whether the text of an expression tells that it gives another number of values than one.
-    fn is_row(&mut self, expression: &Expression) -> Result<bool, Box<SchemaError>> {
-        Ok(self.written_count(expression)?.is_some_and(|count| count != 1))
+    /// Whether SQLite finds another number of values in an expression than one.
+    fn is_row(&mut self, expression: &'a Expression, stars: Stars) -> Result<bool, Box<SchemaError>> {
+        Ok(self.count_of(expression, stars)?.is_some_and(|count| count != 1))
     }
 
     /// `x IN (SELECT …)`, and what SQLite makes such a query of. It looks at the query first.
@@ -700,21 +769,29 @@ impl<'a> Binder<'a> {
         set: &'a InSet,
         go_on: impl FnOnce(&mut Binder<'a>, &ExpandedSelect<'a>) -> Nested<T>,
     ) -> Nested<T> {
-        if let Some(fault) = self.find_prohibited(ProhibitedPart::Subquery) {
-            return Err(self.fault_in(fault, operand));
-        }
+        self.check_allows_set(operand)?;
+        let walk = |found: &mut InnerQueries<'a>| walk_set(operand, set, found);
         let found = match set {
             // The rows of `(a, b) IN ((1, 2), (3, 4))`.
             InSet::List(rows) => {
-                self.within_expanded(|binder| binder.rows_as_query(rows.iter().map(values_of_row).collect()), go_on)
+                let expand = |binder: &mut Binder<'a>| binder.rows_as_query(rows.iter().map(values_of_row).collect());
+                self.within_made_query(expand, walk, go_on)
             }
             InSet::Table { name, arguments } => {
-                self.within_expanded(|binder| binder.expand_table_as_query(name, arguments), go_on)
+                self.within_made_query(|binder| binder.expand_table_as_query(name, arguments), walk, go_on)
             }
             InSet::Select(select) => self.within_subquery(select, go_on),
         };
         self.looks_past_fault = false;
         found
+    }
+
+    /// Refuses the query of a set behind `operand IN` where none may stand.
+    pub(crate) fn check_allows_set(&mut self, operand: &'a Expression) -> Nested<()> {
+        match self.find_prohibited(ProhibitedPart::Subquery) {
+            Some(fault) => Err(self.fault_in(fault, operand)),
+            None => Ok(()),
+        }
     }
 
     fn build_in_query(
@@ -746,16 +823,18 @@ impl<'a> Binder<'a> {
 
     /// `x IN (c)` with a constant, which SQLite makes `x = +c`.
     fn bind_in_constant(&mut self, operand: &'a Expression, value: &'a Expression, is_negated: bool) -> Bound {
-        if self.is_row(operand)? {
+        if self.is_row(operand, Stars::Unknown)? {
             return Err(self.refuse_row(operand));
         }
         let had_fault = self.has_late_fault();
-        let left = self.bind(operand);
-        if left.is_err() {
-            // The plus ends the walk of SQLite.
-            self.looks_past_fault = false;
-        }
-        let left = left?;
+        let left = match self.bind(operand) {
+            Ok(bound) => bound,
+            Err(fault) => {
+                // The plus ends the walk of SQLite.
+                self.looks_past_fault = false;
+                return Err(self.fault_of_compared(fault, operand, |binder| binder.is_row(operand, Stars::LookedUp)));
+            }
+        };
         let right = self.bind_constant(value)?;
         self.check_sizes(operand, &[&left, &right], had_fault)?;
         let bound = self.build_comparison(Comparison::Equal, (left, operand), (right, value));
@@ -820,12 +899,18 @@ impl<'a> Binder<'a> {
         select: &'a Select,
         go_on: impl FnOnce(&mut Binder<'a>, &ExpandedSelect<'a>) -> Nested<T>,
     ) -> Nested<T> {
-        if let Some(fault) = self.find_prohibited(ProhibitedPart::Subquery) {
-            return Err(Box::new(fault.into()));
-        }
+        self.check_allows_query()?;
         let found = self.within_subquery(select, go_on);
         self.looks_past_fault = false;
         found
+    }
+
+    /// Refuses such a query where none may stand.
+    pub(crate) fn check_allows_query(&mut self) -> Nested<()> {
+        match self.find_prohibited(ProhibitedPart::Subquery) {
+            Some(fault) => Err(Box::new(fault.into())),
+            None => Ok(()),
+        }
     }
 
     /// A COLLATE in any of the values counts for the row, but what it compares by then is the collation of the first one.
