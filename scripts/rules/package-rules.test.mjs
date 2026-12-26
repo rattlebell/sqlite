@@ -5,7 +5,6 @@ import {
   blankCommentsAndLiterals,
   findCycleBreaches,
   findRuleBreaches,
-  isWrittenByBell,
   parsePackageTable,
 } from './package-rules.mjs';
 
@@ -331,16 +330,6 @@ describe('findRuleBreaches of the examples in a README', () =>
       ]);
     });
   }
-});
-
-describe('isWrittenByBell', () =>
-{
-  it('takes the copies of the sources, not the sources', () =>
-  {
-    assert.equal(isWrittenByBell('packages/sqlite_vfs/.rattlebell/check/workspace/src/linux.rt'), true);
-    assert.equal(isWrittenByBell('packages/sqlite_vfs/src/linux.rt'), false);
-    assert.equal(isWrittenByBell('packages/sqlite_vfs/rattlebell.json'), false);
-  });
 });
 
 describe('findCycleBreaches', () =>
