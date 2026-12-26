@@ -8,7 +8,8 @@ use rattlebell__sqlite_format::{PageNumber, PAGE_NUMBER_LENGTH};
 use crate::core::checksum::ByteOrder;
 use crate::core::fault::WalFault;
 use crate::core::index::layout::{
-    get_native_u16, put_native_u16, FIRST_PAGE_NUMBERS_OFFSET, REGION_LENGTH, SLOTS_LENGTH, SLOTS_OFFSET_IN_REGION,
+    get_native_u16, put_native_u16, IndexWrite, FIRST_PAGE_NUMBERS_OFFSET, REGION_LENGTH, SLOTS_LENGTH,
+    SLOTS_OFFSET_IN_REGION,
 };
 
 /// The frames of a region, 4096, and of the first one, 4062, where the headers take the place of 34 of them
@@ -109,15 +110,6 @@ pub fn build_segment(region: Region, pages: &[PageNumber]) -> Segment {
     growing.segment
 }
 
-/// One write to the index, of bytes that nobody relies on in any order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexWrite {
-    /// Where it goes in the index.
-    pub offset: u64,
-    /// What stands there then.
-    pub bytes: Vec<u8>,
-}
-
 /// What a region says, as whoever writes it keeps it in memory, so that a frame more costs one page number and one slot.
 pub struct GrowingSegment {
     region: Region,
@@ -174,17 +166,14 @@ impl GrowingSegment {
         let Some(found) = found else {
             let filled = self.push(pages);
             let mut writes = self.page_number_writes(first_new);
-            for passes in fill_passes(&self.segment.slots, filled) {
-                writes.extend(self.slot_writes(passes));
-            }
+            writes.extend(fill_passes(self.region.slots_offset(), &self.segment.slots, filled));
             return writes;
         };
         let committed = self.segment.slots.clone();
         self.push(pages);
         let mut writes = self.page_number_writes(first_new);
-        for passes in [slot_passes(&found.slots, &committed), slot_passes(&committed, &self.segment.slots)] {
-            writes.extend(passes.into_iter().flat_map(|passes| self.slot_writes(passes)));
-        }
+        writes.extend(slot_passes(self.region.slots_offset(), &found.slots, &committed));
+        writes.extend(slot_passes(self.region.slots_offset(), &committed, &self.segment.slots));
         writes.extend(self.leftover_writes(found));
         writes
     }
@@ -193,8 +182,7 @@ impl GrowingSegment {
     /// reader still relies on a frame of `found`, that is one of these too, and stays as it is.
     pub fn restore(&self, found: &Segment) -> Vec<IndexWrite> {
         let mut writes = self.page_number_writes(0);
-        let passes = slot_passes(&found.slots, &self.segment.slots);
-        writes.extend(passes.into_iter().flat_map(|passes| self.slot_writes(passes)));
+        writes.extend(slot_passes(self.region.slots_offset(), &found.slots, &self.segment.slots));
         writes.extend(self.leftover_writes(found));
         writes
     }
@@ -214,11 +202,6 @@ impl GrowingSegment {
         let start = self.frame_count * PAGE_NUMBER_LENGTH;
         let Some(last) = found.page_numbers[start..].iter().rposition(|byte| *byte != 0) else { return Vec::new() };
         vec![IndexWrite { offset: self.region.page_numbers_offset() + start as u64, bytes: vec![0; last + 1] }]
-    }
-
-    fn slot_writes(&self, slots: SlotPasses) -> [IndexWrite; 3] {
-        let offset = self.region.slots_offset() + slots.start;
-        slots.passes.map(|bytes| IndexWrite { offset, bytes })
     }
 }
 
@@ -267,16 +250,8 @@ pub fn parse_page_numbers(bytes: &[u8]) -> Result<Vec<PageNumber>, WalFault> {
         .collect()
 }
 
-/// Three writes over the same span of hash slots, in their order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlotPasses {
-    /// Where the span begins, counted from the first slot of the region.
-    pub start: u64,
-    /// The bytes of each write.
-    pub passes: [Vec<u8>; 3],
-}
-
-/// The writes that turn the slots `before` of a region into `after`, or `None` where they are the same.
+/// The writes, in their order, that turn the slots `before` of a region, which begin at `slots_offset` in the index,
+/// into `after`: three passes over the same span, or none where they are the same.
 ///
 /// A program with the C library looks pages up in them meanwhile, and may see any of the bytes of a write before any
 /// other. A slot half written could name an older frame, or be 0 and end the search. So the first pass puts 0xff into
@@ -286,7 +261,7 @@ pub struct SlotPasses {
 /// What a writer that crashed left goes the same way. Until the third pass is through, a slot is full where it was
 /// or will be. Where many were left, turn `before` first into the slots of the committed frames and those then into
 /// `after`: else a region could have no empty slot for a while, which the C library takes for damage.
-pub fn slot_passes(before: &[u8], after: &[u8]) -> Option<SlotPasses> {
+pub fn slot_passes(slots_offset: u64, before: &[u8], after: &[u8]) -> Vec<IndexWrite> {
     let changed: Vec<usize> = before
         .chunks_exact(2)
         .zip(after.chunks_exact(2))
@@ -295,36 +270,35 @@ pub fn slot_passes(before: &[u8], after: &[u8]) -> Option<SlotPasses> {
         .map(|(slot, _)| slot * 2)
         .collect();
     if changed.is_empty() {
-        return None;
+        return Vec::new();
     }
-    Some(SlotPasses::over(&changed, after, |slot| get_native_u16(before, slot)))
+    passes_over(slots_offset, &changed, after, |slot| get_native_u16(before, slot)).into()
 }
 
 /// The most bytes between two slots that one write takes along, where two would cost more.
 const LONGEST_GAP: usize = 256;
 
-/// The writes that bring the slots `filled`, which were empty, to what `after` has there. The slots between two of them
-/// stay as they are, and far ones have writes of their own.
-fn fill_passes(after: &[u8], mut filled: Vec<usize>) -> Vec<SlotPasses> {
+/// The writes, in their order, that bring the slots `filled`, which were empty, to what `after` has there. The slots
+/// between two of them stay as they are, and far ones have writes of their own.
+fn fill_passes(slots_offset: u64, after: &[u8], mut filled: Vec<usize>) -> Vec<IndexWrite> {
     filled.sort_unstable();
     let offsets: Vec<usize> = filled.into_iter().map(|slot| slot * 2).collect();
     offsets
         .chunk_by(|slot, next| next - slot <= LONGEST_GAP)
-        .map(|near| SlotPasses::over(near, after, |_| 0))
+        .flat_map(|near| passes_over(slots_offset, near, after, |_| 0))
         .collect()
 }
 
-impl SlotPasses {
-    /// Those over the slots at the offsets `changed`, which ascend and are at least one, from what `before` says of each
-    /// to what `after` has.
-    fn over(changed: &[usize], after: &[u8], before: impl Fn(usize) -> u16) -> SlotPasses {
-        let (start, end) = (changed[0], changed[changed.len() - 1] + 2);
-        let mut marked = after[start..end].to_vec();
-        let mut with_low_bytes = marked.clone();
-        for slot in changed {
-            put_native_u16(&mut marked, slot - start, PASSED_OVER | before(*slot));
-            put_native_u16(&mut with_low_bytes, slot - start, PASSED_OVER | get_native_u16(after, *slot));
-        }
-        SlotPasses { start: start as u64, passes: [marked, with_low_bytes, after[start..end].to_vec()] }
+/// The three passes, in their order, over the slots at the offsets `changed`, which count from `slots_offset`, ascend,
+/// and are at least one, from what `before` says of each to what `after` has.
+fn passes_over(slots_offset: u64, changed: &[usize], after: &[u8], before: impl Fn(usize) -> u16) -> [IndexWrite; 3] {
+    let (start, end) = (changed[0], changed[changed.len() - 1] + 2);
+    let mut marked = after[start..end].to_vec();
+    let mut with_low_bytes = marked.clone();
+    for slot in changed {
+        put_native_u16(&mut marked, slot - start, PASSED_OVER | before(*slot));
+        put_native_u16(&mut with_low_bytes, slot - start, PASSED_OVER | get_native_u16(after, *slot));
     }
+    let offset = slots_offset + start as u64;
+    [marked, with_low_bytes, after[start..end].to_vec()].map(|bytes| IndexWrite { offset, bytes })
 }
