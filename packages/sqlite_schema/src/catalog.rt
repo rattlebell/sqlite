@@ -2,7 +2,7 @@
 
 //! The schemas of a connection, and the order a bare name is looked for in them.
 
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::lang::rust::native::{BTreeSet, Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::Text;
@@ -22,13 +22,16 @@ pub struct Catalog {
     temporary: Arc<DatabaseSchema>,
     /// In the order they were attached.
     attached: Vec<Arc<DatabaseSchema>>,
+    /// The texts of the temporary triggers whose table went with a DETACH. Two triggers have the same one only where
+    /// somebody wrote the schema table by hand, and then they are on the same table of another database too.
+    detached_triggers: BTreeSet<Text>,
 }
 
 impl Catalog {
     /// The schemas of a connection with nothing attached: that of `DatabaseId::MAIN` and that of `DatabaseId::TEMPORARY`.
     pub fn new(main: Arc<DatabaseSchema>, temporary: Arc<DatabaseSchema>) -> Catalog {
         debug_assert_eq!((main.database(), temporary.database()), (DatabaseId::MAIN, DatabaseId::TEMPORARY));
-        Catalog { main, temporary, attached: Vec::new() }
+        Catalog { main, temporary, attached: Vec::new(), detached_triggers: BTreeSet::new() }
     }
 
     /// Adds the schema of an attached database behind the others. An earlier one of the same database goes. The main and
@@ -39,18 +42,46 @@ impl Catalog {
         self.attached.push(schema);
     }
 
-    /// Takes an attached database out. The main and the temporary one stay.
+    /// Takes an attached database out. The main and the temporary one stay. A temporary trigger on a table of it stays
+    /// too. It keeps its name and never runs, up to a DROP TRIGGER or `replace`. `detachTempTriggers` in `attach.c`.
     pub fn detach(&mut self, database: DatabaseId) {
-        self.attached.retain(|attached| attached.database() != database);
+        let Some(place) = self.attached.iter().position(|attached| attached.database() == database) else { return };
+        let is_on_table_of_it = |trigger: &Trigger| {
+            self.relation_of(DatabaseId::TEMPORARY, trigger).is_some_and(|(owner, _)| owner == database)
+        };
+        let triggers = self.temporary.triggers().iter().filter(|trigger| is_on_table_of_it(trigger));
+        let detached: Vec<Text> = triggers.map(|trigger| trigger.sql.clone()).collect();
+        self.detached_triggers.extend(detached);
+        self.attached.remove(place);
     }
 
-    /// Puts another schema in the place of the one of its database, once that is no longer current. Nothing happens for a
-    /// database that is not there.
+    /// Puts another schema in the place of the one of its database, once that is no longer current. Nothing happens to
+    /// the schemas for a database that is not there.
+    ///
+    /// SQLite reads the temporary schema anew with any other one, so a temporary trigger whose table went with a DETACH
+    /// looks for it again. `replace_after_own_change` is for a change behind which SQLite does not.
     pub fn replace(&mut self, schema: Arc<DatabaseSchema>) {
+        self.replace_after_own_change(schema);
+        self.detached_triggers.clear();
+    }
+
+    /// The same behind an own CREATE or DROP, of which SQLite reads the new rows at most, and for the first read of a
+    /// database that was attached. A temporary trigger whose table went with a DETACH stays without it.
+    pub fn replace_after_own_change(&mut self, schema: Arc<DatabaseSchema>) {
         let known = [&mut self.main, &mut self.temporary].into_iter().chain(&mut self.attached);
         for place in known.filter(|known| known.database() == schema.database()) {
             *place = schema.clone();
         }
+        if !self.detached_triggers.is_empty() {
+            // A trigger that a DROP took leaves its text to one that is made again.
+            let left = self.temporary.triggers().iter().filter(|trigger| self.is_table_detached(trigger));
+            self.detached_triggers = left.map(|trigger| trigger.sql.clone()).collect();
+        }
+    }
+
+    /// Whether the table of a trigger went with a DETACH. Only a temporary trigger has a table of another database.
+    fn is_table_detached(&self, trigger: &Trigger) -> bool {
+        !trigger.table.is_in_own_database && self.detached_triggers.contains(&trigger.sql)
     }
 
     /// The schema of the main database, which every connection has.
@@ -122,7 +153,8 @@ impl Catalog {
     }
 
     /// The trigger of a name, looked for as `find_relation` does. One of the temporary database whose table another
-    /// connection dropped is not there, as SQLite forgets it when it reads the schema.
+    /// connection dropped is not there, as SQLite forgets it when it reads the schema. One whose table went with a DETACH
+    /// is there.
     pub fn find_trigger(&self, database: Option<&Text>, name: &Text) -> Option<(DatabaseId, &Arc<Trigger>)> {
         self.find_in(database, |schema| self.find_trigger_in(schema, name))
     }
@@ -130,7 +162,7 @@ impl Catalog {
     /// The trigger of a name in one of the schemas.
     pub(crate) fn find_trigger_in<'c>(&'c self, schema: &'c DatabaseSchema, name: &Text) -> Option<&'c Arc<Trigger>> {
         let mut named = schema.triggers.find_all(&NameKey::new(name));
-        named.find(|trigger| self.relation_of(schema.database(), trigger).is_some())
+        named.find(|trigger| self.is_table_detached(trigger) || self.relation_of(schema.database(), trigger).is_some())
     }
 
     /// The triggers of a table or a view, each with the database it stands in, in the order SQLite sets them off: first
@@ -159,6 +191,9 @@ impl Catalog {
     /// The table or the view of a trigger that stands in `database`. Only one of the temporary database can have lost it,
     /// or find something under its name that cannot have it. `sqlite3BeginTrigger` in `trigger.c` as it reads a schema.
     pub(crate) fn relation_of(&self, database: DatabaseId, trigger: &Trigger) -> Option<(DatabaseId, &Relation)> {
+        if self.is_table_detached(trigger) {
+            return None;
+        }
         let TriggerTable { database: written, name, is_in_own_database } = &trigger.table;
         let written = written.as_ref().map(|written| self.find_database(written));
         let is_reached = |other: DatabaseId| {

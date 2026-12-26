@@ -67,6 +67,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `counts`, the registers that take how many entries each tree has.
 - let a connection set what a PRAGMA sets (#74)
   - `MachineSettings` has the new field `is_query_only`. `false` keeps what it did.
+- leave the encoding open until the first table (#81)
+  - A database gets its encoding with the new `HeaderField::TextEncoding`, and no longer with its first page. So a program
+    that makes the first table writes that beside `HeaderField::SchemaFormat`. It reads as 0 while the encoding is open.
+  - Until then the new `Machine::set_open_encodings` changes the encoding of every database that has none in its header.
+  - A program over an empty database fails with `VmError::EncodingDiffers` where its encoding is not the one that the
+    database would get. It ran in any.
+  - A program over an attached database of another encoding fails with `VmError::EncodingDiffers` also where the schema
+    cookie is another one too, which was `VmError::SchemaChanged`, though no new program helps there.
 
 ### Features
 

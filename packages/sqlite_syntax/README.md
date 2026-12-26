@@ -116,7 +116,7 @@ second reason too, which needs a schema or a whole definition, so `parse` takes 
 | `unsupported use of NULLS …`                                                                   |                                                                    |
 | `temporary trigger may not have qualified name`                                                |                                                                    |
 | `the … clause is not allowed on UPDATE or DELETE statements within triggers`                   |                                                                    |
-| `cannot use RETURNING in a trigger`                                                            |                                                                    |
+| `cannot use RETURNING in a trigger`                                                            | a trigger with IF NOT EXISTS that is not there yet                 |
 | `string or blob too big`                                                                       |                                                                    |
 | `Expression tree is too large (maximum depth …)`                                               | an expression that grows past the limit once its names are known   |
 | `Recursion limit`                                                                              |                                                                    |

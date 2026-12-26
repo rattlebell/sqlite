@@ -21,6 +21,9 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `PagerSettings::cache_limit` is a `CacheLimit`. `CacheLimit::Pages` is the number that it was before.
 - set what a PRAGMA sets of a cache and a journal (#74)
   - `PagerSettings` has the new fields `spill_limit` and `journal_size_limit`. Their defaults keep what it did.
+- leave the encoding open until the first table (#81)
+  - `Pager::create_database` writes no encoding any more. `Pager::update_header` has the header name one, or none, by
+    the new `CallerFields::encoding`. The copy of an empty database by `PageCopy` names none either.
 
 ### Features
 

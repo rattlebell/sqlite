@@ -164,9 +164,10 @@ A database as a whole, for what no program can say:
   within the transaction, for a `VACUUM` without INTO.
 - `pager_settings` and `change_pager_settings` read and change the `PagerSettings` of a database at any time, and
   `set_waiting` says how each database waits for a lock, also one that is attached later. `set_secure_delete` and
-  `change_new_database` are those of the `Btree`, at any time too. `known_geometry` tells the size of the pages without
-  a look at the file, `release_memory` gives the memory of every cache back, and `cache_counters` tells what all of them
-  did and hold, as the `CacheCounters` of `sqlite_pager`.
+  `change_new_database` are those of the `Btree`, at any time too. `set_open_encodings(encoding)` sets the encoding of
+  every database whose encoding is open. `known_geometry` tells the size of the pages without a look at the file,
+  `release_memory` gives the memory of every cache back, and `cache_counters` tells what all of them did and hold, as
+  the `CacheCounters` of `sqlite_pager`.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
@@ -215,14 +216,18 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 
 ## What a program can rest on
 
-- A program is built for one text encoding, that of every database it names.
+- A program is built for one text encoding, that of every database it names. Until a program writes
+  `HeaderField::TextEncoding` to a database, its encoding is open and stands in no header: there it is the one of
+  `Btree::new_database`, which `Machine::set_open_encodings` changes. A database that is open too gets the encoding of
+  the main one with the first program over that.
 - A handle belongs to the `RoutineBuilder` that gave it out, and `build` refuses it in what another one of the program
   wrote, also for the same routine. The highest rowid of `AUTOINCREMENT` alone is a register of the main routine that a
   trigger reaches too: `ChooseRowid` and `RaiseTo` take it.
 - `build` does not always see a handle of another program. It holds numbers alone, so where its builder has the same
   number there and its place exists here, it names what stands at that place. So use a handle in its own program only.
 - The machine picks the record format: `MakeRecord` names none. A new database has the schema format 0, so the program
-  of its first table writes `HeaderField::SchemaFormat` before it makes a record.
+  of its first table writes `HeaderField::SchemaFormat` before it makes a record, and `HeaderField::TextEncoding` with
+  it.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
 - `DeleteKey` finds the entry of a row also where a computed column has another value in it than the row gives now, by
@@ -292,7 +297,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   leaves a schema behind that its connection cannot read. In a machine without a compiler the instruction does nothing,
   and `take_changed_schemas` names the database.
 - `attach` takes a database of any text encoding. A program over one whose encoding is not its own is
-  `VmError::EncodingDiffers`, as SQLite refuses to attach it.
+  `VmError::EncodingDiffers`, as SQLite refuses to attach it, whatever its schema cookie is. The main database gives a
+  connection its encoding, so there another cookie counts first.
 - No later `attach` gives an id again. A copy takes the id that its program names, which can be that of a database that
   `detach` gave back. So while a copy is attached, step no statement but those of the `VACUUM`.
 - The transaction holds the source of a copy: a program that writes the source begins it, such as one of
@@ -401,8 +407,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   `replace_with_copy`, and once more where the transaction of the latter is undone. The copy brings the header of its
   source along, but the schema cookie goes on from the one the database had, by which other programs notice.
 - **The temporary database** is opened by the first of these calls that names it. It takes the encoding of the main
-  database, or that of the first program while it is empty, and keeps the settings and the form that a call gave it
-  until `drop_temporary`.
+  database, or that of each program over it until one writes its `HeaderField::TextEncoding`, and keeps the settings and
+  the form that a call gave it until `drop_temporary`.
 
 ## What is temporary
 

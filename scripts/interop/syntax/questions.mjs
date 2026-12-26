@@ -1,3 +1,5 @@
+import { cutTokens, isQuoted } from './tokens.mjs';
+
 // How sqlite3 is asked about a statement, as shell.c of SQLite reads it: in a heredoc of its own, since the shell takes
 // what is left at the end of that as it is, also an incomplete one.
 
@@ -44,10 +46,25 @@ export const normalizeLineEnds = (statement) =>
   return statement.replaceAll(/\r+(?=\n|$)/gu, '');
 };
 
-// Where a line ends behind a semicolon, the shell may run what stands before as a statement of its own.
+const joinTokenLines = (token) =>
+{
+  if (isQuoted(token))
+  {
+    return token;
+  }
+
+  // On one line it would go on through all that stands behind it.
+  return token.startsWith('--') ? ' ' : token.replaceAll('\n', ' ');
+};
+
+// The same statements with no line end behind the first semicolon but within quotes. Where a line ends behind a
+// semicolon, the shell may run what stands before as a statement of its own, and go on behind one that fails.
 export const joinLinesBehindSemicolon = (statement) =>
 {
-  return statement.replace(/;[^]*$/u, (rest) => rest.replaceAll('\n', ' '));
+  const tokens = cutTokens(statement);
+  const start = tokens.indexOf(';');
+
+  return start === -1 ? statement : [...tokens.slice(0, start), ...tokens.slice(start).map(joinTokenLines)].join('');
 };
 
 // What reading an answer by lines makes of a text: every line end is a line feed. How many replacement characters stand

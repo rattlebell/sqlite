@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use rattlebell__sqlite::{
     Connection, ErrorKind, Flag, JournalMode, LockingMode, MemoryVfs, SecureDelete, Settings, Synchronous,
-    TemporaryStorage, Vfs,
+    TemporaryStorage, TextEncoding, Vfs,
 };
 use sqlite_test_support::files::{plant_file, read_file};
 
-use crate::support::{connect, connect_to, failure, names, rows, settings_over, shown, PATH};
+use crate::support::{
+    connect, connect_in_encoding, connect_to, connect_to_file, failure, names, open_with, rows, settings_over, shown, PATH,
+};
 
 /// `SELECT group_concat(name, ' ') FROM pragma_pragma_list` of the shell of SQLite 3.55.0.
 const NAMES: &str = "analysis_limit application_id auto_vacuum automatic_index busy_timeout cache_size cache_spill \
@@ -27,6 +29,9 @@ const NAMES: &str = "analysis_limit application_id auto_vacuum automatic_index b
 pub fn run() {
     every_name_of_sqlite_has_its_columns_and_runs();
     a_new_file_has_the_layout_that_was_asked_for();
+    the_first_table_settles_the_encoding();
+    a_dropped_table_leaves_the_encoding();
+    a_statement_follows_the_encoding_of_an_open_file();
     a_transaction_forbids_some_changes();
     a_pragma_that_ran_fails_as_a_statement_does();
     a_table_that_does_not_connect_refuses_a_pragma_as_a_query();
@@ -38,6 +43,8 @@ pub fn run() {
     a_journal_mode_holds_from_the_next_change_on();
     a_checkpoint_works_within_a_transaction_that_reads_nothing();
     auto_vacuum_waits_for_the_file_that_it_writes();
+    auto_vacuum_writes_no_file_whose_mode_is_fixed();
+    auto_vacuum_outlives_its_connection();
     an_exclusive_connection_keeps_the_others_out();
     a_foreign_write_shows_in_the_data_version();
     incremental_vacuum_gives_pages_back();
@@ -105,9 +112,9 @@ fn a_new_file_has_the_layout_that_was_asked_for() {
     assert_eq!(names(connection.prepare("PRAGMA main.Page_Size").unwrap().columns()), ["page_size"]);
     assert_eq!(rows(&connection, "PRAGMA page_size"), ["4096"]);
     connection
-        .run_script("PRAGMA page_size = 1000; PRAGMA page_size = 1024; PRAGMA auto_vacuum = incremental")
+        .run_script("PRAGMA page_size = 1000; PRAGMA page_size = 1024; PRAGMA encoding = 'UTF-16be'")
         .unwrap();
-    connection.run_script("PRAGMA encoding = 'UTF-16be'; CREATE TABLE t(a)").unwrap();
+    connection.run_script("PRAGMA auto_vacuum = incremental; CREATE TABLE t(a)").unwrap();
     // Behind the first table a file keeps all of them.
     connection
         .run_script("PRAGMA page_size = 512; PRAGMA auto_vacuum = 0; PRAGMA encoding = 'UTF-8'")
@@ -122,6 +129,95 @@ fn a_new_file_has_the_layout_that_was_asked_for() {
 
     let refused = failure(Connection::open_in_memory().unwrap().query("PRAGMA encoding = 'latin'", ()));
     assert_eq!(refused, (ErrorKind::Failed, 1, String::from("unsupported encoding: latin")));
+}
+
+/// The number of the encoding in the header of a file, which is 0 while no table was made in it.
+fn encoding_number(files: &MemoryVfs) -> u8 {
+    let database = read_file(files, PATH);
+    assert_eq!(database[56..59], [0, 0, 0]);
+    database[59]
+}
+
+/// As SQLite: whatever wrote the first page, `PRAGMA encoding` of any connection counts until a table is there.
+fn the_first_table_settles_the_encoding() {
+    for script in [
+        "PRAGMA auto_vacuum = full",
+        "BEGIN IMMEDIATE; COMMIT",
+        "PRAGMA user_version = 5",
+        "PRAGMA application_id = 5",
+        "PRAGMA journal_mode = WAL; PRAGMA journal_mode = DELETE",
+        "CREATE TEMP TABLE x(a); PRAGMA user_version = 5",
+        "BEGIN; CREATE TABLE t(a); ROLLBACK; PRAGMA user_version = 5",
+    ] {
+        let files = MemoryVfs::new(1, 0);
+        let one = connect(&files);
+        one.run_script(script).unwrap();
+        assert!(rows(&one, "SELECT * FROM main.sqlite_schema").is_empty());
+        assert_eq!(encoding_number(&files), 0, "{script}");
+
+        let other = connect(&files);
+        assert!(rows(&other, "SELECT * FROM sqlite_schema").is_empty());
+        other.run_script("PRAGMA encoding = 'UTF-16be'; PRAGMA user_version = 6").unwrap();
+        assert_eq!(rows(&other, "PRAGMA encoding"), ["UTF-16be"], "{script}");
+        assert_eq!(encoding_number(&files), 0, "{script}");
+        other.run_script("CREATE TABLE t(a); INSERT INTO t VALUES('ü')").unwrap();
+        assert_eq!(encoding_number(&files), 3, "{script}");
+        let read = "SELECT a, hex(CAST(a AS BLOB)) FROM t";
+        assert_eq!(rows(&other, read), ["ü|00FC"]);
+        assert_eq!(rows(&connect(&files), read), ["ü|00FC"]);
+        assert_eq!(rows(&connect(&files), "PRAGMA encoding"), ["UTF-16be"]);
+    }
+
+    // Within a transaction, and for the temporary database, which has a page too.
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection
+        .run_script(
+            "PRAGMA temp.user_version = 5; BEGIN; PRAGMA user_version = 5; PRAGMA encoding = 'UTF-16le'; \
+             CREATE TABLE t(a); INSERT INTO t VALUES('ü'); COMMIT; CREATE TEMP TABLE x AS SELECT * FROM t",
+        )
+        .unwrap();
+    assert_eq!(encoding_number(&files), 2);
+    assert_eq!(rows(&connection, "SELECT x.a, hex(CAST(x.a AS BLOB)) FROM x JOIN t USING (a)"), ["ü|FC00"]);
+}
+
+/// As SQLite: also behind a `VACUUM`, whose copy has no format of a schema.
+fn a_dropped_table_leaves_the_encoding() {
+    for script in ["CREATE TABLE t(a); DROP TABLE t", "CREATE TABLE t(a); DROP TABLE t; VACUUM"] {
+        let files = MemoryVfs::new(1, 0);
+        connect_in_encoding(&files, TextEncoding::Utf16Le).run_script(script).unwrap();
+        assert_eq!(encoding_number(&files), 2, "{script}");
+        let connection = connect(&files);
+        connection.run_script("PRAGMA encoding = 'UTF-16be'; CREATE TABLE u(a); INSERT INTO u VALUES('ü')").unwrap();
+        assert_eq!(encoding_number(&files), 2, "{script}");
+        assert_eq!(rows(&connection, "SELECT hex(CAST(a AS BLOB)) FROM u"), ["FC00"], "{script}");
+    }
+
+    // One that never had a table goes through a `VACUUM` as open as it was.
+    let files = MemoryVfs::new(1, 0);
+    connect_in_encoding(&files, TextEncoding::Utf16Le).run_script("PRAGMA user_version = 5; VACUUM").unwrap();
+    assert_eq!(encoding_number(&files), 0);
+    assert_eq!(rows(&connect(&files), "PRAGMA user_version"), ["5"]);
+}
+
+/// A statement that ran over a file whose encoding is open is compiled anew for the one that the file gets, whether this
+/// connection asks for that or another one settles it.
+fn a_statement_follows_the_encoding_of_an_open_file() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.execute("PRAGMA user_version = 5", ()).unwrap();
+    let statement = connection.prepare("SELECT hex(CAST('ü' AS BLOB)), count(*) FROM sqlite_schema").unwrap();
+    let run = || shown(statement.query(()).unwrap());
+    assert_eq!(run(), ["C3BC|0"]);
+    connection.execute("PRAGMA encoding = 'UTF-16be'", ()).unwrap();
+    assert_eq!(run(), ["00FC|0"]);
+    connection.execute("PRAGMA encoding = 'UTF-8'", ()).unwrap();
+    assert_eq!(run(), ["C3BC|0"]);
+
+    connect_in_encoding(&files, TextEncoding::Utf16Le).execute("CREATE TABLE t(a)", ()).unwrap();
+    assert_eq!(run(), ["FC00|1"]);
+    connection.execute("INSERT INTO t VALUES('ü')", ()).unwrap();
+    assert_eq!(rows(&connect(&files), "SELECT a FROM t"), ["ü"]);
 }
 
 /// As SQLite, but for the time: that refuses some of them while it prepares the statement.
@@ -283,17 +379,83 @@ fn a_checkpoint_works_within_a_transaction_that_reads_nothing() {
     assert_eq!(refused, (ErrorKind::Locked, 6, String::from("database table is locked")));
 }
 
-/// `setMeta6` in `pragma.c`, whose transaction writes before it looks whether the file has auto-vacuum.
+/// As SQLite: `setMeta6` in `pragma.c` writes a file that is empty or has a pointer map. For any other, whose mode is
+/// fixed, `sqlite3BtreeSetAutoVacuum` leaves it out, so that no lock is in the way.
 fn auto_vacuum_waits_for_the_file_that_it_writes() {
-    for mode in ["none", "full"] {
+    let cases = [
+        ("", true, "2"),
+        ("PRAGMA auto_vacuum = none; CREATE TABLE t(a);", false, "0"),
+        ("PRAGMA auto_vacuum = full; CREATE TABLE t(a);", true, "2"),
+    ];
+    for (script, is_written, told) in cases {
         let files = MemoryVfs::new(1, 0);
+        connect(&files).run_script(script).unwrap();
         let (one, other) = (connect(&files), connect(&files));
-        one.run_script(&format!("PRAGMA auto_vacuum = {mode}; CREATE TABLE t(a); BEGIN IMMEDIATE")).unwrap();
-        assert_eq!(failure(other.query("PRAGMA auto_vacuum = incremental", ())).0, ErrorKind::Busy, "{mode}");
-        one.execute("COMMIT", ()).unwrap();
+        one.execute("BEGIN IMMEDIATE", ()).unwrap();
+        let answer = other.execute("PRAGMA auto_vacuum = incremental", ());
+        if is_written {
+            assert_eq!(failure(answer).0, ErrorKind::Busy, "{script}");
+        } else {
+            answer.unwrap();
+        }
+        one.execute("ROLLBACK", ()).unwrap();
         other.execute("PRAGMA auto_vacuum = incremental", ()).unwrap();
-        assert_eq!(rows(&one, "PRAGMA auto_vacuum"), [if mode == "full" { "2" } else { "0" }]);
+        assert_eq!(rows(&connect(&files), "PRAGMA auto_vacuum"), [told], "{script}");
     }
+}
+
+/// As SQLite: neither a file that is only read nor a transaction that writes another one is in the way of a mode that
+/// changes nothing.
+fn auto_vacuum_writes_no_file_whose_mode_is_fixed() {
+    let refused = (ErrorKind::ReadOnly, 8, String::from("attempt to write a readonly database"));
+    for (script, is_written) in [
+        ("", true),
+        ("CREATE TABLE t(a)", false),
+        ("PRAGMA auto_vacuum = full; CREATE TABLE t(a)", true),
+    ] {
+        let files = MemoryVfs::new(1, 0);
+        plant_file(&files, "/side.db", b"");
+        connect_to_file(&files, "/side.db").run_script(script).unwrap();
+        let connection = open_with(&files, PATH, |settings| settings.attaches_uris = true);
+        connection.execute("ATTACH 'file:/side.db?mode=ro' AS side", ()).unwrap();
+        let answer = connection.execute("PRAGMA side.auto_vacuum = incremental", ());
+        if is_written {
+            assert_eq!(failure(answer), refused, "{script}");
+        } else {
+            answer.unwrap();
+        }
+    }
+
+    let files = MemoryVfs::new(1, 0);
+    connect_to_file(&files, "side.db").execute("CREATE TABLE t(a)", ()).unwrap();
+    let connection = connect(&files);
+    connection
+        .run_script("ATTACH 'side.db' AS side; BEGIN; CREATE TABLE u(a); PRAGMA side.auto_vacuum = full; COMMIT")
+        .unwrap();
+    assert_eq!(rows(&connection, "PRAGMA side.auto_vacuum"), ["0"]);
+}
+
+/// As SQLite: a mode with a pointer map writes the first page of an empty database, so the file has it from then on.
+fn auto_vacuum_outlives_its_connection() {
+    for (mode, told, page_count) in [("none", "0", "0"), ("full", "1", "1"), ("incremental", "2", "1")] {
+        let files = MemoryVfs::new(1, 0);
+        connect(&files).execute(&format!("PRAGMA auto_vacuum = {mode}"), ()).unwrap();
+        let other = connect(&files);
+        assert_eq!(rows(&other, "PRAGMA auto_vacuum"), [told]);
+        assert_eq!(rows(&other, "PRAGMA page_count"), [page_count]);
+        other.execute("CREATE TABLE t(a)", ()).unwrap();
+        assert_eq!(rows(&connect(&files), "PRAGMA auto_vacuum"), [told]);
+    }
+    // The first table of the temporary database has the encoding of the main one, which nobody had read as the first
+    // page was made.
+    let files = MemoryVfs::new(1, 0);
+    connect_in_encoding(&files, TextEncoding::Utf16Le)
+        .run_script("CREATE TABLE t(a); INSERT INTO t VALUES('a')")
+        .unwrap();
+    let connection = connect(&files);
+    connection.run_script("PRAGMA temp.auto_vacuum = full; CREATE TEMP TABLE x AS SELECT * FROM t").unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM x"), ["a"]);
+    assert_eq!(rows(&connection, "PRAGMA temp.auto_vacuum"), ["1"]);
 }
 
 /// The bound of `PRAGMA max_page_count`, and what a write beyond it says.

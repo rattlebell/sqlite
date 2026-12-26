@@ -223,7 +223,11 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
   they fail with it too.
 - **What the connection may, the file may**: the one of a connection that only reads is attached to be read. It comes
   through `Settings::vfs`, a new one gets the encoding of the main one, and one with another encoding is refused, as in
-  SQLite. Without `Flag::AttachCreate` no file is created, and without `Flag::AttachWrite` none is written.
+  SQLite. One that gets another encoding later, from another connection, is in the way of the statements that name it
+  and of each PRAGMA that looks through the schemas, such as `table_info`, until it is detached. It is in the way of
+  every statement where `Settings::checks_database` has yet to look through it. SQLite refuses every statement over a
+  schema beside such a file. Without `Flag::AttachCreate` no file is created, and without `Flag::AttachWrite` none is
+  written.
 - **A name is a path**, also one that begins with `file:`, until `Settings::attaches_uris` is on.
 - Where the program sets `cache_bytes`, `synchronous`, and what else holds for each database, it holds for one that is
   attached later too. The journal mode is that of the file.
@@ -289,8 +293,7 @@ These differ from SQLite:
 - A destination with a rollback journal keeps it, also a new file. In SQLite it goes into WAL mode with a source in it.
 - A destination in memory takes another size of the pages, and one that was read before another encoding.
 - `max_page_count` of the destination holds for the copy too.
-- An empty database gives no bytes. SQLite writes its first page for that. A copy of an empty one is in UTF-8, where
-  SQLite leaves the encoding open.
+- An empty database gives no bytes. SQLite writes its first page for that.
 - SQLite opens an image in WAL mode, and then no statement can read it.
 - The bytes of an open transaction have the words of the rows that a table of `fts5` took in there. SQLite leaves them
   out, and the index of the image is damaged.
@@ -557,10 +560,10 @@ Each changes the same setting as the field of `Settings` for it. These have an a
   triggers, where SQLite counts otherwise.
 - `page_size` and `auto_vacuum` hold for the database that is named, also for its next VACUUM, where SQLite has one such
   setting for all.
-- `auto_vacuum` leaves a file without a page as it is until something is written, so a later `page_size` or `encoding`
-  still counts. SQLite writes the first page at once, which settles both.
 - `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
-- `encoding` cannot change that of a file that has a page.
+- `encoding` never changes that of a file that had a table once. SQLite takes another one there where every table was
+  dropped and it has read that, and then no longer reads what it writes. Beside an attached file of that kind it changes
+  nothing either, where SQLite takes the other one for the main database and cannot read the attached one any more.
 
 There is no table-valued function of a PRAGMA, such as `pragma_table_info`.
 
@@ -735,6 +738,75 @@ are held against `.backup`, `.restore`, and `.open --deserialize`. Either one is
 within a transaction and within a VACUUM, and both then read the same rows; and each refuses the other by the locks of
 SQLite. What this version refuses as `Unsupported` is left out.
 
+### The public tests of SQLite
+
+`scripts/run-public-tests.sh` runs the tests that SQLite publishes through a `Connection`: the records of
+[sqllogictest](https://sqlite.org/sqllogictest/), and the blocks of the `test/*.test` files of the source of SQLite that
+need nothing but SQL. Each run of CI takes 49 of the 622 files of sqllogictest, with one of each kind that is generated,
+and all 1,211 files of SQLite; `--long` takes the rest too. The `sqlite3` of the same release passes every record that is
+not left out. The counts here are those of a run at version 0.1.0:
+
+|             | sqllogictest | the files of SQLite |
+| ----------- | ------------ | ------------------- |
+| passed      | 313,919      | 13,677              |
+| unsupported | 9,442        | 5,285               |
+| left out    | 0            | 29,796              |
+
+- **Failed:** a few records, most of which need the table-valued function of a PRAGMA, such as `pragma_table_info`,
+  which this package does not have yet. The lists in `scripts/public-tests/known-failures/` name each one with the
+  package it belongs to, and a run fails on any other.
+- **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer or
+  has none there.
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,944 stand behind one of those that may
+  have changed the database, 2,641 behind a change that is unsupported, and 19 behind one that failed. The other 2,175
+  compare a plan, use a second connection or file, or need what only the test program of SQLite has. A loop counts as
+  the tests that are written in it.
+
+## How fast it is
+
+Slower than the C library, by how much depends on the work. A ratio of 4 means that this package takes four times as
+long:
+
+Measured on 2026-12-26 on Intel(R) Xeon(R) Processor @ 2.10GHz, 4 cores:
+version 0.1.0 of this package, built by Rattle 3237c1496bb7 with `-O3`,
+against SQLite 3.54.1 in Node 24.24.0.
+
+| What                                                      | This package | SQLite | Ratio |    Spread |
+| --------------------------------------------------------- | -----------: | -----: | ----: | --------: |
+| Open the file, run one query, close: 200 times            |        67 ms | 7.8 ms |   8.6 |  2 %, 4 % |
+| INSERT 100,000 rows in one transaction                    |       406 ms |  90 ms |   4.5 |  2 %, 9 % |
+| INSERT 1,000 rows, each in its own transaction            |       388 ms | 372 ms |   1.0 | 9 %, 13 % |
+| Find a row by its rowid, 100,000 times                    |       695 ms | 390 ms |   1.8 |  1 %, 2 % |
+| Find a row by an index, 100,000 times                     |       846 ms | 378 ms |   2.2 |  1 %, 2 % |
+| Filter 100,000 rows without an index                      |        49 ms | 5.1 ms |   9.8 |  1 %, 6 % |
+| Sort 100,000 rows and read them all                       |       191 ms |  54 ms |   3.5 |  2 %, 3 % |
+| Join 100,000 rows with another table by its index         |       325 ms |  64 ms |   5.0 |  1 %, 2 % |
+| Filter 100,000 rows by a query within an expression       |       332 ms |  87 ms |   3.8 |  1 %, 3 % |
+| UPDATE a row by an index, 10,000 times in one transaction |        76 ms |  19 ms |   3.9 | 2 %, 14 % |
+| DELETE a row by an index, 10,000 times in one transaction |        95 ms |  27 ms |   3.5 |  1 %, 1 % |
+| LIKE over 100,000 texts                                   |        57 ms | 8.3 ms |   6.9 |  5 %, 1 % |
+| `json_extract` over 100,000 texts                         |       109 ms |  29 ms |   3.7 |  5 %, 6 % |
+| Run the same text 20,000 times, without `prepare`         |       148 ms | 159 ms |   0.9 |  1 %, 9 % |
+| Run 2,000 different texts                                 |       145 ms |  19 ms |   7.4 |  5 %, 4 % |
+
+- **The times are medians** of 5 to 15 runs in turns, each on a file of its own with the default settings of either
+  side. The spread is the width of the middle half of them, as a part of the median, first for this package and then for
+  SQLite.
+- **The C library is the one within Node**, called by `node:sqlite`, so its version is not the one that the port
+  follows, and its times hold the calls of Node: about 0.5 microseconds for each run of a statement, and more for its
+  values and rows. Where a statement does little, the ratio to a program in C is higher.
+- **A text that is new and a schema that is read cost a thread**, which has the deep stack for them, so opening a file
+  and running texts that differ are far behind, and further on a machine whose processors are all busy. Write values as
+  parameters, and keep a connection open.
+- **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
+- **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
+  of a build with the option `-O3` of `rattle build`.
+- A compound such as UNION, a window, and a recursive query are common too, but are not there yet, so nothing of them is
+  measured.
+
+`scripts/benchmark.sh` measures all this again on x86-64 Linux, in about three minutes with the build, and
+`scripts/benchmark.sh join` one case by its name in `scripts/benchmark/cases.mjs`.
+
 ## What is not there yet
 
 What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
@@ -742,8 +814,8 @@ What the planner refuses is `ErrorKind::Unsupported`, whose message names it. Th
 and every UPDATE and DELETE of one. So the full text search of [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and
 the R-tree and Geopoly of [`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) are there on each connection, with
 their functions, with CREATE, ALTER, and DROP of their tables, and with INSERT, but no row is found yet, also by
-`rtreecheck`, which fails. `json_each` gives none either. A query within an expression is on the list too, so the file
-behind ATTACH and `VACUUM INTO` cannot come from one.
+`rtreecheck`, which fails. `json_each` gives none either. A query within an expression is there in a SELECT alone, so the
+file behind ATTACH and `VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 

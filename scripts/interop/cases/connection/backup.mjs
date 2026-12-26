@@ -179,8 +179,6 @@ const topics = [
       'SELECT * FROM sqlite_schema',
       '.backup main side_empty.db',
       '.backup temp copy_temp.db',
-      // The header of a database without a table names no encoding in sqlite3, and UTF-8 in the package.
-      'CREATE TABLE t(a)',
     ],
   },
   {

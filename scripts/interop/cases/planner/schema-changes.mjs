@@ -6,9 +6,7 @@ import { withAutoVacuumModes } from '../../layouts.mjs';
 import { loadSchemaFormats } from '../../planner/databases.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { compareBehindStatement, schemaChangeSessionKind } from '../../planner/schema-change-sessions.mjs';
-import {
-  compareStatement, openSession, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
-} from '../../planner/sessions.mjs';
+import { openSession, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase } from '../../planner/sessions.mjs';
 import { findDifferencesBehind } from '../../planner/shown-statements.mjs';
 import { buildLongText, FAILING, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
@@ -153,6 +151,8 @@ const topics = [
       'CREATE TRIGGER s INSTEAD OF UPDATE OF x ON w BEGIN SELECT 1; END',
       'CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END',
       'CREATE TRIGGER IF NOT EXISTS r AFTER INSERT ON t BEGIN SELECT 1; END',
+      'CREATE TRIGGER IF NOT EXISTS r AFTER INSERT ON t BEGIN INSERT INTO t VALUES (5, 6) RETURNING a; END',
+      'CREATE TRIGGER IF NOT EXISTS q AFTER INSERT ON t BEGIN INSERT INTO t VALUES (5, 6) RETURNING a; END',
       'CREATE TRIGGER q AFTER INSERT ON v BEGIN SELECT 1; END',
       'DROP TRIGGER missing',
       'CREATE INDEX i ON t(b)',
@@ -761,14 +761,13 @@ const compareTopic = async (bench, { statements, setup = [] }, options) =>
   expectNoDifferences(await findDifferencesBehind(statements, compare));
 };
 
-// The first table gives a file its format, also one whose header a transaction without a table wrote. The encoding is
-// compared only behind that table, since the package writes it with the header.
+// The first table gives a file its format and its encoding, also one whose header a transaction without a table wrote.
 const compareFirstTable = async (bench) =>
 {
   const session = await openSession(bench, 'planner');
   await expectAnswer(session.sqlite, `.open --new ${SQLITE_DATABASE}`, '');
   await expectAnswer(session.packageProgram, `open ${PACKAGE_DATABASE}`, 'ok');
-  const written = await compareStatement(session, 'BEGIN IMMEDIATE; COMMIT');
+  const written = await compareBehindStatement(session, 'BEGIN IMMEDIATE; COMMIT');
   expectNoDifferences(written.differences);
   assert.deepEqual(await loadSchemaFormats(session), ['schema format 0', 'schema format 0']);
 

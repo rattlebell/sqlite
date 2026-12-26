@@ -78,13 +78,16 @@ The schema:
   values of each as they are stored. In a damaged file many rows can share a page, so `push` refuses rows that are
   together larger than the database. Whoever hands it each row as it comes, and ends with the first one it refuses,
   bounds the memory by that.
-- `SchemaHeader::empty(encoding)` is the header of a database without a page. No header holds the encoding that it gets
-  with its first change, so the caller says it.
+- `SchemaHeader::empty(encoding)` is the header of a database without a page. No header names the encoding that it gets
+  with its first table, so the caller says it.
 - `OpenDatabase` says which database that is: its `DatabaseId`, its name, and its `DatabaseAccess`. Of one that can only
   be read, the triggers and the CHECK constraints are left out, as SQLite does.
 - `Catalog` holds the schemas of a connection, each under its own id: `new(main, temporary)`, `attach`, `detach`, and
   `replace`. `find_relation`, `find_index`, and `find_trigger` look a name up as SQLite does: in the temporary database
   first, then in the main one, then in those that are attached.
+- A temporary trigger whose table went with a `detach` keeps its name and never runs, until `replace` has it look for the
+  table again. Behind an own CREATE or DROP, and for the first read of an attached database, SQLite does not read the
+  temporary schema anew, so `replace_after_own_change` takes the schema there.
 - `Table` says what its CREATE means: each `Column` with its affinity, collation, and `ColumnValue`, the `RowKey`, the
   indexes, the CHECK constraints, and the foreign keys. An expression of it stands there as a tree of `sqlite_syntax`;
   `BoundTable` holds the bound one.
@@ -105,7 +108,8 @@ Statements:
   `sqlite3_prepare_v2` does. It changes nothing.
 - `PreparedStatement` holds a `BoundStatement`, the parameters, the databases it uses with the cookie of each, what its
   parts share: the common tables and the programs of triggers and foreign keys, and for its planner the `Numbering` and
-  the `SchemaSettings` it was bound under.
+  the `SchemaSettings` it was bound under. A database counts as read too where only a trigger of it runs, which SQLite
+  leaves out.
 - `BoundSelect`, `BoundInsert`, `BoundUpdate`, and `BoundDelete` are trees in which every name is bound. `SchemaPlan`
   says what CREATE, DROP, and ALTER TABLE have to do, database by database.
 - `SchemaError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte
@@ -306,7 +310,8 @@ A `DatabaseChange` lists what has to happen in one database, in the order of its
    where no key names the table, not even one that cannot be bound;
 3. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`, with the foreign keys that name these tables as
    for any other DELETE or UPDATE, so that `PreparedStatement::row_programs` can hold their actions;
-4. the format and the encoding of a new database, and the trees to make;
+4. the format of a new database, its encoding, which a first temporary trigger settles without a format, and the trees
+   to make;
 5. the rows of the schema table that come, change, and go;
 6. the checks that every present row has to pass, each with the `RefusedRows`, which say how the statement fails, with a
    message or with the bare `constraint failed`, and whether SQLite judges one row after the other or looks for one with
@@ -476,7 +481,8 @@ limit. Beside them:
 - **A shadow table whose suffix holds an underscore** is one from the start. SQLite takes it for any other table until
   something connects its virtual table, unless the row of that one stands behind its own.
 - **A temporary trigger on a bare name of a table in another database** follows that name whenever a schema is read.
-  SQLite keeps the table it had until it reads the temporary schema again.
+  SQLite keeps the table it had until it reads the temporary schema again. One whose table was gone at such a read, which
+  SQLite forgets, is there again as soon as a database with the table is attached, and in SQLite with the next read.
 - **Five or more temporary triggers on tables of other databases** run in the order they were made. SQLite takes the
   order of its hash table.
 - **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.
