@@ -137,7 +137,8 @@ What a planner does with a bound statement:
   COLLATE stands around the term. `BoundExpression::is_collated` answers that for any expression, and `collated` puts
   one there.
 - `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it.
-  `BoundSelect::of_source` builds a query over one source with nothing but results and a filter, as a planner adds one.
+  `BoundSelect::of_source` builds a query over one source with nothing but results and a filter, as a planner adds one,
+  and `of_core` one of rows of VALUES or of any other query that stands alone.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
@@ -148,6 +149,11 @@ What a planner does with a bound statement:
 - `BoundQuery::original` is the number that EXPLAIN QUERY PLAN shows for a query. It is that of another one where SQLite
   makes a copy: of what stands behind an alias, of the lists of a window with a name, and of a common table for each
   time that it is read, but not within a view. `Numbering::renew` keeps it.
+- `BoundSource::original` is the number of the source that `Numbering::renew` made a copy of, or its own. A copy of a
+  bound query shares with the first one what SQLite knows of the rows of a source.
+- `BoundSelect::result_type` is what the query brings to a comparison in the expression that it stands in, and
+  `BoundExpression::collation_for_compound` the collation by which a compound compares its rows, which lacks a COLLATE
+  that stands behind the first value of a row.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
   decides an AND or an OR, `conjuncts` what the ANDs of a condition join, each of which SQLite writes a program for,
   `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin,
@@ -411,7 +417,9 @@ limit. Beside them:
   what a CHECK, an index, or a generated column of the target gets wrong, which is left to the planner here. In constant
   rows of VALUES the first wrong row goes before any other fault here, and in SQLite too where a value or a call in it is
   wrong. A constant operand SQLite writes last there as well: `INSERT INTO absent VALUES (1), (1 + (1, 2))` is
-  `row value misused` here and `no such table: absent` there.
+  `row value misused` here and `no such table: absent` there. In a statement of tens of thousands of sources with another
+  fault, either side can say `too many CTEs` where the other one names that fault, since SQLite counts the sources, with
+  those of the views, before it looks at any name.
 - **The order of ANALYZE and REINDEX.** Both go through a database table by table in the order that the hash table of
   SQLite has once it has read the schema. The rowids in `sqlite_stat1`, the questions to the authorizer, and the first
   of several unique indexes that fail follow it. A connection of SQLite that dropped a table since can have another order
