@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__sqlite_format::{number_or_zero, put_u32, PageGeometry, PageNumber, PageSize};
+
+use crate::core::checksum::{ByteOrder, Checksum};
+use crate::core::fault::WalFault;
+use crate::core::index::layout::{four_bytes, get_native_u32, put_native_u32, HEADER_LENGTH};
+use crate::core::log::format::{FrameFormat, LogPlace};
+
+/// The version of the index, the only one there is (`WALINDEX_MAX_VERSION` of `wal.c`).
+const INDEX_VERSION: u32 = 3_007_000;
+
+/// Where the fields of `WalIndexHdr` of `wal.c` begin in a copy. The four bytes behind the version are not used.
+const VERSION_AT: usize = 0;
+const CHANGE_COUNT_AT: usize = 8;
+const IS_INITIALIZED_AT: usize = 12;
+const IS_BIG_ENDIAN_AT: usize = 13;
+const PAGE_SIZE_AT: usize = 14;
+const FRAME_COUNT_AT: usize = 16;
+const LAST_PAGE_AT: usize = 20;
+const FRAME_CHECKSUM_AT: usize = 24;
+const SALTS_AT: usize = 32;
+const CHECKSUM_AT: usize = 40;
+
+/// What the index says of the whole log: the last commit in it. A connection reads up to there and nothing behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IndexHeader {
+    /// How many commits there were since the last recovery, so that two headers of the same log differ.
+    pub change_count: u32,
+    /// How the checksums of the frames read their words.
+    pub byte_order: ByteOrder,
+    /// The size of the pages in the frames, or `None` where nobody has committed since the recovery of an empty log.
+    pub page_size: Option<PageSize>,
+    /// Behind the last frame that commits. In a log that started anew, whose frame is 0, the checksum is a leftover of
+    /// the log before: the first frame goes on from the header of the log.
+    pub committed: LogPlace,
+    /// The last page of the database by the last commit, also of one in the log before, or `None` without one.
+    pub last_page: Option<PageNumber>,
+    /// The salts of the log, or of the next one where it has no frame yet. Both are 0 where no log has begun.
+    pub salts: [u32; 2],
+}
+
+impl IndexHeader {
+    /// The header beside an empty log, as the recovery of one gives it (`walIndexRecover` of `wal.c`).
+    pub fn empty() -> IndexHeader {
+        IndexHeader {
+            change_count: 0,
+            byte_order: ByteOrder::Little,
+            page_size: None,
+            committed: LogPlace { frame: 0, checksum: Checksum::empty() },
+            last_page: None,
+            salts: [0, 0],
+        }
+    }
+
+    /// The header in `copies`, the first 96 bytes of the index. `None` is one that does not hold (`walIndexTryHdr` of
+    /// `wal.c`): the copies differ because somebody writes them, nobody has written one yet, or the checksum is wrong.
+    pub fn parse_copies(copies: &[u8; 96]) -> Result<Option<IndexHeader>, WalFault> {
+        let (bytes, second) = copies.split_at(HEADER_LENGTH);
+        if bytes != second || bytes[IS_INITIALIZED_AT] == 0 {
+            return Ok(None);
+        }
+        if header_checksum(bytes) != get_checksum(bytes, CHECKSUM_AT) {
+            return Ok(None);
+        }
+        // Asked before the values, as in `walIndexReadHdr`: those of another version may mean something else.
+        if get_native_u32(bytes, VERSION_AT) != INDEX_VERSION {
+            return Err(WalFault::UnknownVersion);
+        }
+        let byte_order = match bytes[IS_BIG_ENDIAN_AT] {
+            0 => ByteOrder::Little,
+            1 => ByteOrder::Big,
+            _ => return Err(WalFault::DamagedIndex),
+        };
+        let page_size = parse_page_size(u16::from_le_bytes([bytes[PAGE_SIZE_AT], bytes[PAGE_SIZE_AT + 1]]))?;
+        let last_page = PageNumber::new(get_native_u32(bytes, LAST_PAGE_AT));
+        let frame = get_native_u32(bytes, FRAME_COUNT_AT);
+        // A commit states both, and nothing takes them back, so the one never stands without the other.
+        match (page_size, last_page) {
+            (Some(_), Some(_)) => {}
+            (None, None) if frame == 0 => {}
+            _ => return Err(WalFault::DamagedIndex),
+        }
+        Ok(Some(IndexHeader {
+            change_count: get_native_u32(bytes, CHANGE_COUNT_AT),
+            byte_order,
+            page_size,
+            committed: LogPlace { frame, checksum: get_checksum(bytes, FRAME_CHECKSUM_AT) },
+            last_page,
+            salts: [
+                u32::from_be_bytes(four_bytes(bytes, SALTS_AT)),
+                u32::from_be_bytes(four_bytes(bytes, SALTS_AT + 4)),
+            ],
+        }))
+    }
+
+    /// The bytes of each of the two copies (`walIndexWriteHdr` of `wal.c`).
+    pub fn encode(&self) -> [u8; 48] {
+        let mut bytes = [0; HEADER_LENGTH];
+        put_native_u32(&mut bytes, VERSION_AT, INDEX_VERSION);
+        put_native_u32(&mut bytes, CHANGE_COUNT_AT, self.change_count);
+        bytes[IS_INITIALIZED_AT] = 1;
+        bytes[IS_BIG_ENDIAN_AT] = u8::from(self.byte_order == ByteOrder::Big);
+        bytes[PAGE_SIZE_AT..PAGE_SIZE_AT + 2].copy_from_slice(&encode_page_size(self.page_size).to_le_bytes());
+        put_native_u32(&mut bytes, FRAME_COUNT_AT, self.committed.frame);
+        put_native_u32(&mut bytes, LAST_PAGE_AT, number_or_zero(self.last_page));
+        put_checksum(&mut bytes, FRAME_CHECKSUM_AT, self.committed.checksum);
+        // The one field that stands as the log has it, the greatest byte first.
+        put_u32(&mut bytes, SALTS_AT, self.salts[0]);
+        put_u32(&mut bytes, SALTS_AT + 4, self.salts[1]);
+        let checksum = header_checksum(&bytes);
+        put_checksum(&mut bytes, CHECKSUM_AT, checksum);
+        bytes
+    }
+
+    /// The format of the committed frames, or `None` where nobody has committed yet. A log without a frame has only the
+    /// salts of it: its first frame comes with `FrameFormat::of_new_log`, maybe with pages of another size.
+    pub fn format(&self) -> Option<FrameFormat> {
+        let geometry = PageGeometry::new(self.page_size?, 0).ok()?;
+        Some(FrameFormat { byte_order: self.byte_order, geometry, salts: self.salts })
+    }
+
+    /// The header behind a commit of frames in `format` up to `place`, with a database that ends with `last_page`
+    /// (`walFrames` of `wal.c`).
+    pub fn committed(&self, format: &FrameFormat, place: LogPlace, last_page: PageNumber) -> IndexHeader {
+        IndexHeader {
+            change_count: self.change_count.wrapping_add(1),
+            byte_order: format.byte_order,
+            page_size: PageSize::new(format.geometry.page_size() as u32).ok(),
+            committed: place,
+            last_page: Some(last_page),
+            salts: format.salts,
+        }
+    }
+
+    /// The header of a log that starts anew behind this one, without a frame. One salt counts up and the other is
+    /// `random`, so that no frame of an older log passes for one of this. The rest stays, also what only a commit
+    /// changes (`walRestartHdr` of `wal.c`).
+    ///
+    /// Where no log has begun, as the salts 0 and 0 say, both are random, as `walFrames` draws them for the first log.
+    pub fn restarted(&self, random: [u8; 8]) -> IndexHeader {
+        let first_salt = match self.salts {
+            [0, 0] => u32::from_be_bytes(four_bytes(&random, 0)),
+            [first, _] => first.wrapping_add(1),
+        };
+        IndexHeader {
+            committed: LogPlace { frame: 0, checksum: self.committed.checksum },
+            salts: [first_salt, u32::from_be_bytes(four_bytes(&random, 4))],
+            ..*self
+        }
+    }
+}
+
+/// The checksum over a copy up to its own, whose words are always those of the machine.
+fn header_checksum(bytes: &[u8]) -> Checksum {
+    Checksum::empty().add(&bytes[..CHECKSUM_AT], ByteOrder::Little)
+}
+
+fn get_checksum(bytes: &[u8], offset: usize) -> Checksum {
+    Checksum::from_words(get_native_u32(bytes, offset), get_native_u32(bytes, offset + 4))
+}
+
+fn put_checksum(bytes: &mut [u8], offset: usize, checksum: Checksum) {
+    let [first, second] = checksum.words();
+    put_native_u32(bytes, offset, first);
+    put_native_u32(bytes, offset + 4, second);
+}
+
+/// The page size by its two bytes, where 0 is none yet and 1 is 65536, which does not fit.
+fn parse_page_size(stated: u16) -> Result<Option<PageSize>, WalFault> {
+    let bytes = match stated {
+        0 => return Ok(None),
+        1 => 65536,
+        bytes => u32::from(bytes),
+    };
+    PageSize::new(bytes).map(Some).map_err(|_| WalFault::DamagedIndex)
+}
+
+fn encode_page_size(page_size: Option<PageSize>) -> u16 {
+    match page_size.map(PageSize::get) {
+        None => 0,
+        Some(65536) => 1,
+        Some(bytes) => bytes as u16,
+    }
+}

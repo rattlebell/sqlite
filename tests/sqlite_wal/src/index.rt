@@ -1,0 +1,466 @@
+//! The bytes of the index in `<database>-shm`, against those that `sqlite3` wrote, and what damage in them gives.
+
+use rattlebell__sqlite_format::PageNumber;
+use rattlebell__sqlite_vfs::REGION_LENGTH;
+use rattlebell__sqlite_wal::core::checksum::{ByteOrder, Checksum};
+use rattlebell__sqlite_wal::core::index::counts::{encode_count, parse_count, raise_backfill_count};
+use rattlebell__sqlite_wal::core::index::header::IndexHeader;
+use rattlebell__sqlite_wal::core::index::layout;
+use rattlebell__sqlite_wal::core::index::marks::{MarkChoice, MarkSlot, ReadMarks, UNUSED_MARK};
+use rattlebell__sqlite_wal::core::index::segment::{build_segment, parse_page_numbers, slot_passes, Region, Segment};
+use rattlebell__sqlite_wal::core::log::format::{FrameFormat, LogHeader, LogPlace};
+use rattlebell__sqlite_wal::WalFault;
+use sqlite_test_support::lawful::holds_laws;
+use sqlite_test_support::pages::{
+    bytes_of, for_each_damage, geometry, page, page_size, put_pieces, Piece, HOSTILE_BYTES,
+};
+
+/// The start of the index as `sqlite3` 3.55.0 on x86-64 left it, read from the file while its connection was open: a
+/// copy of the header, both of which were alike, and the 40 bytes behind the two.
+type Start = (&'static str, &'static str);
+
+/// `PRAGMA page_size=512`, `PRAGMA journal_mode=WAL`, and `CREATE TABLE notes(text)`.
+const CREATED: Start = (
+    "18e22d0000000000010000000100000202000000020000004a6dc915dfd1367fe664198eb2b12991ae18fb4e9895e882",
+    "000000000000000000000000ffffffffffffffffffffffff00000000000000000000000000000000",
+);
+
+/// Then a row, `CREATE INDEX n ON notes(text)`, and another row: three commits.
+const INSERTED: Start = (
+    "18e22d0000000000040000000100000207000000030000004a4d503c058a152ce664198eb2b129911791e74850a63a50",
+    "000000000000000005000000ffffffffffffffffffffffff00000000000000000000000000000000",
+);
+
+/// A copy of that database and its log, opened by another `sqlite3`, which recovered the index.
+const RECOVERED: Start = (
+    "18e22d0000000000000000000100000207000000030000004a4d503c058a152ce664198eb2b12991e390e748fca53a50",
+    "000000000000000007000000ffffffffffffffffffffffff00000000000000000700000000000000",
+);
+
+/// The first database once more, behind `PRAGMA wal_checkpoint` and then `PRAGMA wal_checkpoint(TRUNCATE)`.
+const CHECKPOINTED: &str = "070000000000000007000000ffffffffffffffffffffffff00000000000000000700000000000000";
+const RESTARTED: Start = (
+    "18e22d0000000000040000000100000200000000030000004a4d503c058a152ce664198fc5fd2f91f490e7492bf24051",
+    "000000000000000000000000ffffffffffffffffffffffff00000000000000000000000000000000",
+);
+
+/// Then one row more, the first commit of the log that started anew.
+const COMMITTED_ANEW: &str =
+    "18e22d0000000000050000000100000202000000030000003898a77807e66503e664198fc5fd2f91e982e6991e8be7b4";
+
+/// Another database in WAL mode that nobody has written to since.
+const EMPTY: Start = (
+    "18e22d00000000000000000001000000000000000000000000000000000000000000000000000000380718063593db09",
+    "0000000000000000ffffffffffffffffffffffffffffffff00000000000000000000000000000000",
+);
+
+/// One made as `CREATED`, with pages of 65536 bytes.
+const WIDE: &str =
+    "18e22d000000000001000000010001000200000002000000ed2941d33f8ab3a1260d8b43fddd28ed94f2e091cc10c7f7";
+
+/// The big-endian log of `format.rt`, from which `sqlite3` recovered an index.
+const BIG_ENDIAN: &str =
+    "18e22d000000000000000000010100020300000002000000768f26f47b4d91a5e0f11514aa8ec90f946d0cb8396a516f";
+
+/// What the first region of `INSERTED` and of `RECOVERED` has behind the start, by its offsets in the file: the pages
+/// of the seven frames, and their slots.
+const SEGMENT: [Piece; 4] = [
+    (1, 136, "01000000020000000200000001000000030000000200000003"),
+    (1, 17150, "010004"),
+    (1, 17916, "0200030006"),
+    (1, 18682, "050007"),
+];
+const SEGMENT_PAGES: [u32; 7] = [1, 2, 2, 1, 3, 2, 3];
+
+/// The FNV-1a sums of the first region from the byte 136 on and of the second one, in the index of a log of 4606
+/// frames. A program without this package computed them from the file.
+///
+/// `sqlite3` made a table `notes(id INTEGER PRIMARY KEY, text)` with pages of 512 bytes and without automatic
+/// checkpoints, 100 rows of 400 bytes in one statement, each on a page of its own, and then for each `i` below 4500 an
+/// `UPDATE` of the row `1 + i * 37 % 100`. `long_pages` gives the pages that the file has for the frames.
+const LONG_SUMS: [u64; 2] = [0xaae2_6b1a_37d5_8a7a, 0x695f_af78_d86b_0513];
+const LONG_FRAME_COUNT: usize = 4606;
+
+pub fn run() {
+    check_layout();
+    check_headers();
+    check_next_headers();
+    check_first_salts();
+    check_damaged_headers();
+    check_marks();
+    check_mark_choices();
+    check_counts();
+    check_regions();
+    check_short_segment();
+    check_long_segments();
+    check_damaged_page_numbers();
+    check_laws();
+}
+
+/// The 96 bytes of two copies of `header`.
+fn copies(header: &[u8]) -> [u8; 96] {
+    let mut copies = [0; 96];
+    copies[..48].copy_from_slice(header);
+    copies[48..].copy_from_slice(header);
+    copies
+}
+
+fn parse(header: &[u8]) -> Result<Option<IndexHeader>, WalFault> {
+    IndexHeader::parse_copies(&copies(header))
+}
+
+fn header_of(hex: &str) -> IndexHeader {
+    parse(&bytes_of(hex)).unwrap().unwrap()
+}
+
+/// `header` with the checksum that belongs to its bytes, whatever they say.
+fn sealed(mut header: Vec<u8>) -> Vec<u8> {
+    let [first, second] = Checksum::empty().add(&header[..40], ByteOrder::Little).words();
+    header[40..44].copy_from_slice(&first.to_le_bytes());
+    header[44..].copy_from_slice(&second.to_le_bytes());
+    header
+}
+
+fn pages_of(numbers: &[u32]) -> Vec<PageNumber> {
+    numbers.iter().map(|number| page(*number)).collect()
+}
+
+/// The numbers of `WalIndexHdr`, `WalCkptInfo`, and `walHashGet` of `wal.c`.
+fn check_layout() {
+    assert_eq!((layout::FIRST_HEADER_OFFSET, layout::SECOND_HEADER_OFFSET, layout::HEADER_LENGTH), (0, 48, 48));
+    assert_eq!((layout::BACKFILL_COUNT_OFFSET, layout::ATTEMPTED_COUNT_OFFSET), (96, 128));
+    assert_eq!((layout::READ_MARKS_OFFSET, layout::READ_MARKS_LENGTH), (100, 20));
+    assert_eq!((layout::FIRST_PAGE_NUMBERS_OFFSET, layout::PAGE_NUMBER_LENGTH), (136, 4));
+    assert_eq!((layout::SLOTS_OFFSET_IN_REGION, layout::SLOTS_LENGTH), (16384, 16384));
+    // The core names no other package, so this stands twice.
+    assert_eq!(layout::REGION_LENGTH, REGION_LENGTH);
+}
+
+/// Each header that `sqlite3` wrote says what it should, and comes out byte for byte.
+fn check_headers() {
+    for hex in [
+        CREATED.0,
+        INSERTED.0,
+        RECOVERED.0,
+        RESTARTED.0,
+        COMMITTED_ANEW,
+        EMPTY.0,
+        WIDE,
+        BIG_ENDIAN,
+    ] {
+        assert_eq!(header_of(hex).encode().to_vec(), bytes_of(hex));
+    }
+    let inserted = IndexHeader {
+        change_count: 4,
+        byte_order: ByteOrder::Little,
+        page_size: Some(page_size(512)),
+        committed: LogPlace { frame: 7, checksum: Checksum::from_words(0x3c50_4d4a, 0x2c15_8a05) },
+        last_page: Some(page(3)),
+        salts: [0xe664_198e, 0xb2b1_2991],
+    };
+    assert_eq!(header_of(INSERTED.0), inserted);
+    assert_eq!(header_of(RECOVERED.0), IndexHeader { change_count: 0, ..inserted });
+    assert_eq!(header_of(EMPTY.0), IndexHeader::empty());
+    assert_eq!(header_of(WIDE).page_size, Some(page_size(65536)));
+
+    assert_eq!(IndexHeader::empty().format(), None);
+    let format = FrameFormat { byte_order: ByteOrder::Little, geometry: geometry(512, 0), salts: inserted.salts };
+    assert_eq!(inserted.format(), Some(format));
+    // The salts are those of the log, whose own header has them too.
+    let format = FrameFormat {
+        byte_order: ByteOrder::Big,
+        geometry: geometry(512, 0),
+        salts: [0xe0f1_1514, 0xaa8e_c90f],
+    };
+    assert_eq!(header_of(BIG_ENDIAN).format(), Some(format));
+}
+
+/// The header behind a commit and behind a restart, as `sqlite3` wrote the next one.
+fn check_next_headers() {
+    let commit = |before: IndexHeader, format: FrameFormat, after: &IndexHeader| {
+        before.committed(&format, after.committed, after.last_page.unwrap())
+    };
+    let (created, inserted) = (header_of(CREATED.0), header_of(INSERTED.0));
+    let format = FrameFormat::of_new_log(geometry(512, 0), created.salts);
+    let first = commit(IndexHeader { salts: created.salts, ..IndexHeader::empty() }, format, &created);
+    assert_eq!(first.encode().to_vec(), bytes_of(CREATED.0));
+    // The reserved bytes of the pages are no matter of the index.
+    let format = FrameFormat { geometry: geometry(512, 8), ..created.format().unwrap() };
+    let third = (0..3).fold(created, |before, _| commit(before, format, &inserted));
+    assert_eq!(third.encode().to_vec(), bytes_of(INSERTED.0));
+
+    // The second half of the random bytes is what `sqlite3` drew.
+    let restarted = inserted.restarted([9, 9, 9, 9, 0xc5, 0xfd, 0x2f, 0x91]);
+    assert_eq!(restarted.encode().to_vec(), bytes_of(RESTARTED.0));
+    let format = FrameFormat::of_new_log(geometry(512, 0), restarted.salts);
+    let anew = commit(restarted, format, &header_of(COMMITTED_ANEW));
+    assert_eq!(anew.encode().to_vec(), bytes_of(COMMITTED_ANEW));
+
+    // A log that starts anew may have other pages and another order than the one before.
+    let big_endian = header_of(BIG_ENDIAN).restarted([0; 8]);
+    let format = FrameFormat::of_new_log(geometry(65536, 0), big_endian.salts);
+    let next = big_endian.committed(&format, LogPlace { frame: 1, checksum: Checksum::empty() }, page(1));
+    assert_eq!((next.format(), next.change_count), (Some(format), 1));
+    let last = IndexHeader { change_count: u32::MAX, ..inserted };
+    assert_eq!(commit(last, format, &inserted).change_count, 0);
+}
+
+/// The first salt counts up behind a log and is random without one, and the second is always random.
+fn check_first_salts() {
+    let salts = |salts: [u32; 2]| {
+        IndexHeader { salts, ..IndexHeader::empty() }.restarted([1, 2, 3, 4, 5, 6, 7, 8]).salts
+    };
+    assert_eq!(salts([0, 0]), [0x0102_0304, 0x0506_0708]);
+    assert_eq!(salts([9, 10]), [10, 0x0506_0708]);
+    assert_eq!(salts([u32::MAX, 10]), [0, 0x0506_0708]);
+    assert_eq!(salts([0, 10]), [1, 0x0506_0708]);
+}
+
+fn check_damaged_headers() {
+    // A byte that differs in one copy alone, or in both under the old checksum, makes no header of it.
+    let sound = bytes_of(INSERTED.0);
+    for_each_damage(&copies(&sound), &HOSTILE_BYTES, |bytes| {
+        let mut damaged = [0; 96];
+        damaged.copy_from_slice(bytes);
+        let is_same = damaged == copies(&sound);
+        assert_eq!(IndexHeader::parse_copies(&damaged), Ok(is_same.then(|| header_of(INSERTED.0))));
+    });
+    for_each_damage(&sound, &HOSTILE_BYTES, |bytes| {
+        let expected = (bytes == &sound[..]).then(|| header_of(INSERTED.0));
+        assert_eq!(parse(bytes), Ok(expected));
+    });
+    assert_eq!(IndexHeader::parse_copies(&[0; 96]), Ok(None));
+    assert_eq!(IndexHeader::parse_copies(&[0xff; 96]), Ok(None));
+
+    // Under a right checksum the values decide, and what they let pass comes out again.
+    for start in [INSERTED.0, EMPTY.0, WIDE] {
+        for_each_damage(&bytes_of(start)[..40], &HOSTILE_BYTES, |bytes| {
+            if let Ok(Some(header)) = parse(&sealed([bytes, &[0; 8]].concat())) {
+                assert_eq!(parse(&header.encode()), Ok(Some(header)));
+            }
+        });
+    }
+    let with = |start: &str, offset: usize, hex: &str| {
+        let mut header = bytes_of(start);
+        let bytes = bytes_of(hex);
+        header[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        parse(&sealed(header))
+    };
+    assert_eq!(with(INSERTED.0, 0, "18e22d00"), Ok(Some(header_of(INSERTED.0))));
+    // The version 3007001, also over values that no log of this one can have, but not before somebody wrote it whole.
+    assert_eq!(with(INSERTED.0, 0, "19e22d00"), Err(WalFault::UnknownVersion));
+    assert_eq!(with(INSERTED.0, 0, "19e22d000000000004000000010900030000"), Err(WalFault::UnknownVersion));
+    assert_eq!(with(INSERTED.0, 0, "19e22d00000000000400000000"), Ok(None));
+    assert_eq!(with(INSERTED.0, 12, "00"), Ok(None));
+    let damaged = Err(WalFault::DamagedIndex);
+    for order in ["02", "80", "ff"] {
+        assert_eq!(with(INSERTED.0, 13, order), damaged, "{}", order);
+    }
+    // 2, 256, 513, 32769, 65535, and none in a log with a commit, with frames and without.
+    for size in ["0200", "0001", "0102", "0180", "ffff", "0000"] {
+        assert_eq!(with(INSERTED.0, 14, size), damaged, "{}", size);
+        assert_eq!(with(RESTARTED.0, 14, size), damaged, "{}", size);
+    }
+    // No last page beside a page size, and a last page or a frame beside none.
+    assert_eq!(with(INSERTED.0, 20, "00000000"), damaged);
+    assert_eq!(with(RESTARTED.0, 20, "00000000"), damaged);
+    assert_eq!(with(EMPTY.0, 20, "01000000"), damaged);
+    assert_eq!(with(EMPTY.0, 16, "01000000"), damaged);
+    // Whether a count of frames fits the file is for who knows its size: here it costs nothing.
+    assert_eq!(with(INSERTED.0, 16, "ffffffff").unwrap().unwrap().committed.frame, u32::MAX);
+}
+
+/// The marks in the 40 bytes behind the headers.
+fn marks_of(hex: &str) -> ReadMarks {
+    let mut bytes = [0; 20];
+    bytes.copy_from_slice(&bytes_of(hex)[4..24]);
+    let marks = ReadMarks::parse(&bytes);
+    assert_eq!(marks.encode(), bytes);
+    marks
+}
+
+fn check_marks() {
+    let unused = UNUSED_MARK;
+    assert_eq!(marks_of(INSERTED.1), ReadMarks([0, 5, unused, unused, unused]));
+    assert_eq!(marks_of(RECOVERED.1), ReadMarks::recovered(7));
+    assert_eq!(marks_of(EMPTY.1), ReadMarks::recovered(0));
+    assert_eq!(marks_of(RESTARTED.1), ReadMarks::restarted());
+    assert_eq!(marks_of(CREATED.1), ReadMarks::restarted());
+
+    assert_eq!(MarkSlot::all().map(MarkSlot::get), [1, 2, 3, 4]);
+    assert_eq!(MarkSlot::all().map(MarkSlot::offset), [104, 108, 112, 116]);
+    assert_eq!([0, 5, 256, u32::MAX].map(MarkSlot::new), [None; 4]);
+    assert_eq!([1, 2, 3, 4].map(|number| MarkSlot::new(number).unwrap()), MarkSlot::all());
+    let marks = ReadMarks([9, 1, 2, 3, 0x0102_0304]);
+    assert_eq!(MarkSlot::all().map(|slot| marks.mark(slot)), [1, 2, 3, 0x0102_0304]);
+    assert_eq!(marks.encode()[16..], [4, 3, 2, 1]);
+}
+
+/// `walTryBeginRead` of `wal.c`: the greatest mark up to the end, of several the last. Below the end, or without one, a
+/// reader sets one if it can.
+fn check_mark_choices() {
+    let unused = UNUSED_MARK;
+    let cases = [
+        ([0, 5, unused, unused, unused], 5, Some(1), true),
+        ([0, 5, unused, unused, unused], 6, Some(1), false),
+        ([0, 5, unused, unused, unused], 4, None, false),
+        ([0, 3, 7, 5, 9], 7, Some(2), true),
+        ([0, 3, 7, 5, 9], 8, Some(2), false),
+        ([0, 3, 7, 5, 9], 6, Some(3), false),
+        ([0, 7, 7, 3, 7], 7, Some(4), true),
+        ([0, 6, 3, 6, 9], 7, Some(3), false),
+        ([0, unused, unused, unused, unused], 7, None, false),
+        // A mark of 0 is one too, and the slot 0 is none, whatever stands there.
+        ([0, 0, unused, unused, unused], 0, Some(1), true),
+        ([0, 0, unused, unused, unused], 3, Some(1), false),
+        ([4, 5, 5, 5, 5], 4, None, false),
+    ];
+    for (marks, frame_count, greatest, is_used) in cases {
+        let greatest = greatest.map(|number| MarkSlot::new(number).unwrap());
+        let choice = greatest.filter(|_| is_used).map_or(MarkChoice::Set, MarkChoice::Use);
+        let marks = ReadMarks(marks);
+        assert_eq!(marks.greatest(frame_count), greatest, "{:?} {}", marks, frame_count);
+        assert_eq!(marks.choose(frame_count), choice, "{:?} {}", marks, frame_count);
+    }
+}
+
+/// Every state between two bytes is at most the new count, so no reader leaves out a frame.
+fn check_counts() {
+    let info = bytes_of(CHECKPOINTED);
+    for offset in [0, 32] {
+        assert_eq!(parse_count(&[info[offset], info[offset + 1], info[offset + 2], info[offset + 3]]), 7);
+        assert_eq!(encode_count(7).to_vec(), info[offset..offset + 4].to_vec());
+    }
+    let counts =
+        [0, 1, 7, 0xff, 0x100, 0x101, 0x1ff, 0xffff, 0x1_0000, 0xff_ffff, 0x100_0000, 0x0102_0304, u32::MAX];
+    for (i, count) in counts.into_iter().enumerate() {
+        for before in &counts[..=i] {
+            let mut bytes = encode_count(*before);
+            for write in raise_backfill_count(count) {
+                bytes[(write.offset - 96) as usize] = write.byte;
+                assert!(parse_count(&bytes) <= count, "{} {} {:?}", before, count, bytes);
+            }
+            assert_eq!(parse_count(&bytes), count);
+        }
+    }
+}
+
+/// `walFramePage` and `walHashGet` of `wal.c` at the borders of the regions.
+fn check_regions() {
+    let cases = [
+        (1, 0, 0),
+        (4062, 0, 4061),
+        (4063, 1, 0),
+        (8158, 1, 4095),
+        (8159, 2, 0),
+        (12254, 2, 4095),
+        (u32::MAX, 1_048_576, 32),
+    ];
+    for (frame, number, entry) in cases {
+        let region = Region::of_frame(frame);
+        assert_eq!((region.number(), region.entry_of(frame)), (number, Some(entry)), "{}", frame);
+        assert_eq!(region.first_frame() as usize + entry, frame as usize);
+        assert_eq!(Region::count_for(frame), number + 1);
+    }
+    assert_eq!((Region::of_frame(0).number(), Region::count_for(0)), (0, 1));
+    let regions: Vec<Region> = Region::all_of(1..=8159).collect();
+    assert_eq!(regions, vec![Region::of_frame(1), Region::of_frame(4063), Region::of_frame(8159)]);
+    let (first, second) = (regions[0], regions[1]);
+    assert_eq!(Region::all_of(4063..=4063).collect::<Vec<_>>(), vec![second]);
+    // Behind the last frame there is none, also within a region.
+    assert_eq!(Region::all_of(6..=5).count(), 0);
+    assert_eq!(Region::all_of(4063..=4062).count(), 0);
+    assert_eq!([first.entry_of(0), first.entry_of(4063), second.entry_of(4062), second.entry_of(8159)], [None; 4]);
+    assert_eq!((first.capacity(), second.capacity()), (4062, 4096));
+    assert_eq!(regions.iter().map(|region| region.page_numbers_offset()).collect::<Vec<_>>(), vec![136, 32768, 65536]);
+    assert_eq!(regions.iter().map(|region| region.slots_offset()).collect::<Vec<_>>(), vec![16384, 49152, 81920]);
+    assert_eq!(Region::of_frame(u32::MAX).slots_offset(), 1_048_576 * 32768 + 16384);
+}
+
+fn check_short_segment() {
+    let mut file = vec![0; REGION_LENGTH as usize];
+    put_pieces(&mut file, REGION_LENGTH as usize, &SEGMENT);
+    let region = Region::of_frame(1);
+    assert_eq!(parse_page_numbers(&file[136..136 + 7 * 4]), Ok(pages_of(&SEGMENT_PAGES)));
+    let segment = build_segment(region, &pages_of(&SEGMENT_PAGES));
+    assert!([segment.page_numbers, segment.slots].concat() == file[136..]);
+    // Without a frame there is nothing but zeros.
+    let empty = Segment { page_numbers: vec![0; 4062 * 4], slots: vec![0; 16384] };
+    assert!(build_segment(region, &[]) == empty);
+}
+
+fn long_pages() -> Vec<PageNumber> {
+    let mut numbers = vec![1, 2, 1];
+    numbers.extend(2..=104);
+    for i in 0..4500 {
+        let row = 1 + i * 37 % 100;
+        // The pages 76 and 77 hold no row.
+        numbers.push(if row <= 73 { row + 2 } else { row + 4 });
+    }
+    pages_of(&numbers)
+}
+
+fn fnv_sum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum: u64, byte| (sum ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn check_long_segments() {
+    let pages = long_pages();
+    assert_eq!(pages.len(), LONG_FRAME_COUNT);
+    for (region, sum) in Region::all_of(1..=LONG_FRAME_COUNT as u32).zip(LONG_SUMS) {
+        // The first region leaves out what belongs to the second.
+        let behind = &pages[region.first_frame() as usize - 1..];
+        let Segment { page_numbers, slots } = build_segment(region, behind);
+        let count = behind.len().min(region.capacity());
+        assert_eq!(parse_page_numbers(&page_numbers[..count * 4]), Ok(behind[..count].to_vec()));
+        assert_eq!(fnv_sum(&[page_numbers, slots].concat()), sum, "{:?}", region);
+    }
+}
+
+fn check_damaged_page_numbers() {
+    let Segment { page_numbers, .. } = build_segment(Region::of_frame(1), &pages_of(&SEGMENT_PAGES));
+    // One frame more than there are has no page.
+    assert_eq!(parse_page_numbers(&page_numbers[..8 * 4]), Err(WalFault::DamagedIndex));
+    for entry in 0..7 {
+        let mut bytes = page_numbers[..7 * 4].to_vec();
+        bytes[entry * 4..entry * 4 + 4].copy_from_slice(&[0; 4]);
+        assert_eq!(parse_page_numbers(&bytes), Err(WalFault::DamagedIndex), "{}", entry);
+    }
+    for length in 0..7 * 4 {
+        let is_whole = length % 4 == 0;
+        let expected =
+            if is_whole { Ok(pages_of(&SEGMENT_PAGES[..length / 4])) } else { Err(WalFault::DamagedIndex) };
+        assert_eq!(parse_page_numbers(&page_numbers[..length]), expected, "{}", length);
+    }
+    for_each_damage(&page_numbers[..7 * 4], &HOSTILE_BYTES, |bytes| _ = parse_page_numbers(bytes));
+    // Any number but 0 is a page, and has its slot.
+    let pages = parse_page_numbers(&[0xff; 4096 * 4]).unwrap();
+    assert_eq!(pages[4095], page(u32::MAX));
+    let slots = build_segment(Region::of_frame(4063), &pages).slots;
+    assert_eq!(slots.chunks(2).filter(|slot| slot[..] != [0, 0]).count(), 4096);
+}
+
+fn check_laws() {
+    assert!(holds_laws(&ByteOrder::Little, &ByteOrder::Little, &ByteOrder::Big));
+    let (created, inserted) = (header_of(CREATED.0), header_of(INSERTED.0));
+    assert!(holds_laws(&created, &header_of(CREATED.0), &inserted));
+    assert!(holds_laws(&created.committed, &header_of(CREATED.0).committed, &inserted.committed));
+    let format = FrameFormat::of_new_log(geometry(512, 0), [1, 2]);
+    let greater = FrameFormat { salts: [1, 3], ..format };
+    assert!(holds_laws(&format, &format.clone(), &greater));
+    let header = LogHeader { sequence: 1, format };
+    assert!(holds_laws(&header, &header.clone(), &LogHeader { sequence: 1, format: greater }));
+
+    let [first, second, ..] = MarkSlot::all();
+    assert!(holds_laws(&first, &MarkSlot::new(1).unwrap(), &second));
+    assert!(holds_laws(&MarkChoice::Use(first), &MarkChoice::Use(first), &MarkChoice::Use(second)));
+    assert!(holds_laws(&MarkChoice::Use(second), &MarkChoice::Use(second), &MarkChoice::Set));
+    assert!(holds_laws(&ReadMarks::restarted(), &ReadMarks::restarted(), &ReadMarks::recovered(1)));
+    let writes = raise_backfill_count(7);
+    assert!(holds_laws(&writes[3], &raise_backfill_count(9)[3], &writes[7]));
+    assert!(holds_laws(&Region::of_frame(1), &Region::of_frame(2), &Region::of_frame(4063)));
+    let segment = |number: u32| build_segment(Region::of_frame(1), &[page(number)]);
+    assert!(holds_laws(&segment(1), &segment(1), &segment(2)));
+    let passes = |entry: u8| slot_passes(&[0, 0, 0, 0], &[0, 0, entry, 0]).unwrap();
+    assert!(holds_laws(&passes(1), &passes(1), &passes(2)));
+}
