@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+//! The closures of the program that hear of what its statements do, and that are asked whether they go on. What the
+//! machine asks and tells goes through here, where a database has its name.
+
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::engine::compiler::Compiler;
+use crate::engine::lock_wait::BusyHandler;
+use crate::engine::trace::TraceListener;
+use crate::engine::Engine;
+use crate::events::RowChange;
+
+/// How many instructions run at most before an interrupt is looked for. They take far less than a millisecond, and the
+/// look is a load of an atomic.
+const INTERRUPT_INTERVAL: u32 = 1000;
+
+/// Whoever says whether a statement ends, with the number of instructions between two questions.
+pub(crate) type ProgressHandler = (NonZeroU32, Box<dyn FnMut() -> bool + Send>);
+
+impl Engine {
+    /// Has a closure hear of each change of a row, or nobody. `sqlite3_update_hook`
+    pub fn set_update_hook(&mut self, hook: Option<Box<dyn FnMut(&RowChange<'_>) + Send>>) {
+        let Some(mut hook) = hook else { return self.machine.set_update_hook(None) };
+        let compiler = Arc::clone(&self.compiler);
+        // No id is given again, and the changes of one database mostly come one after the other.
+        let mut last: Option<(DatabaseId, String)> = None;
+        self.machine.set_update_hook(Some(Box::new(move |database, change| {
+            let (_, name) = match last.take() {
+                Some(known) if known.0 == database => last.insert(known),
+                _ => last.insert((database, name_of(database, &compiler))),
+            };
+            hook(&RowChange { database: name, table: change.table, kind: change.kind, rowid: change.rowid });
+        })));
+    }
+
+    /// Has a closure asked before each commit whether to roll back instead, or nobody. `sqlite3_commit_hook`
+    pub fn set_commit_hook(&mut self, hook: Option<Box<dyn FnMut() -> bool + Send>>) {
+        self.machine.set_commit_hook(hook);
+    }
+
+    /// Has a closure hear of each rollback, or nobody. `sqlite3_rollback_hook`
+    pub fn set_rollback_hook(&mut self, hook: Option<Box<dyn FnMut() + Send>>) {
+        self.machine.set_rollback_hook(hook);
+    }
+
+    /// Has a closure asked now and then whether the statement that runs is to end, or nobody.
+    /// `sqlite3_progress_handler`
+    pub fn set_progress_handler(&mut self, handler: Option<ProgressHandler>) {
+        let hook = progress_hook(Arc::clone(&self.interrupt), handler);
+        self.machine.set_progress_hook(Some(hook));
+    }
+
+    /// Has a closure asked whether to try again for a lock, or goes by the timeout. `sqlite3_busy_handler`
+    pub fn set_busy_handler(&mut self, handler: Option<BusyHandler>) {
+        self.lock_wait.set_handler(handler);
+    }
+
+    /// Has a closure hear of the end of each run, or nobody. `sqlite3_trace_v2`
+    pub fn set_trace(&mut self, listener: Option<TraceListener>) {
+        self.tracer.set_listener(listener);
+    }
+}
+
+/// The name of a database in a statement.
+fn name_of(database: DatabaseId, compiler: &Compiler) -> String {
+    compiler.state().catalog.schema(database).map(|schema| schema.name().to_string()).unwrap_or_default()
+}
+
+/// The one closure that the machine asks whether a statement ends. It looks for an interrupt every
+/// `INTERRUPT_INTERVAL` instructions at least, and asks `handler` each time that about as many ran as that says: where
+/// they are more than the interval, at the multiple of the looks that comes closest from below.
+pub(crate) fn progress_hook(interrupt: Arc<AtomicBool>, handler: Option<ProgressHandler>) -> ProgressHandler {
+    let instructions = handler.as_ref().map_or(INTERRUPT_INTERVAL, |(instructions, _)| instructions.get());
+    let looks_per_question = instructions.div_ceil(INTERRUPT_INTERVAL);
+    let interval = NonZeroU32::new(instructions / looks_per_question).unwrap_or(NonZeroU32::MIN);
+    let mut ask = handler.map(|(_, ask)| ask);
+    let mut looks = 0;
+    let is_ended = move || {
+        if interrupt.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Some(ask) = &mut ask else { return false };
+        looks += 1;
+        if looks < looks_per_question {
+            return false;
+        }
+        looks = 0;
+        ask()
+    };
+    (interval, Box::new(is_ended))
+}

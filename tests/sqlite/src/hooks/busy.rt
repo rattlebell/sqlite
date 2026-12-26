@@ -1,0 +1,124 @@
+//! The closure that is asked in the place of the timeout, against `sqlite3_busy_handler`.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rattlebell__sqlite::{Connection, ErrorKind, MemoryVfs, Settings, Vfs};
+
+use super::notes::{Listener, Notes};
+use crate::support::{connect, failure, rows, settings_over};
+
+pub fn run() {
+    it_is_asked_until_it_says_no();
+    a_no_holds_for_the_whole_call();
+    a_call_goes_on_as_the_lock_goes();
+    a_commit_asks_too();
+    the_timeout_holds_without_it();
+}
+
+/// A file with a table, the connection that made it, and one with a timeout.
+fn two_connections() -> (MemoryVfs, Connection, Connection) {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect(&files);
+    one.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1)").unwrap();
+    let busy_timeout = Duration::from_millis(1000);
+    let settings = Settings { busy_timeout, ..settings_over(Arc::new(files.clone())) };
+    (files, one, Connection::open_with(settings).unwrap())
+}
+
+/// Has a closure asked that writes down each question and says no to the one with the number `last`.
+fn ask_up_to(connection: &Connection, last: u32) -> Notes {
+    let notes = Notes::default();
+    let heard = notes.clone();
+    let is_trying_again = move |count| {
+        heard.add(format!("busy {}", count));
+        count < last
+    };
+    connection.set_busy_handler(Some(Box::new(is_trying_again))).unwrap();
+    notes
+}
+
+fn it_is_asked_until_it_says_no() {
+    let (files, one, patient) = two_connections();
+    let notes = ask_up_to(&patient, 2);
+    assert_eq!(rows(&patient, "SELECT a FROM t"), ["1"]);
+    assert!(notes.take().is_empty());
+    one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+    // As SQLite, for each call anew. The program does the waiting.
+    for sql in ["SELECT a FROM t", "INSERT INTO t VALUES(2)"] {
+        let refused = failure(patient.execute(sql, ()));
+        assert_eq!(refused, (ErrorKind::Busy, 5, String::from("database is locked")), "{sql}");
+        assert_eq!(notes.take(), ["busy 0", "busy 1", "busy 2"], "{sql}");
+    }
+    assert_eq!(files.now_milliseconds(), 0);
+}
+
+/// A script is one call, whose second statement could wait as well.
+fn a_no_holds_for_the_whole_call() {
+    let (_, one, patient) = two_connections();
+    one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+    let notes = ask_up_to(&patient, 0);
+    // The read of the schema meets the lock first, and the statement would be the second one to ask.
+    assert_eq!(failure(patient.query("PRAGMA optimize", ())).0, ErrorKind::Busy);
+    assert_eq!(notes.take(), ["busy 0"]);
+}
+
+fn a_call_goes_on_as_the_lock_goes() {
+    let (_, one, patient) = two_connections();
+    one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+    let holder = Arc::new(Mutex::new(one));
+    let other = Arc::clone(&holder);
+    let is_trying_again = move |count| {
+        if count == 3 {
+            other.lock().unwrap().execute("COMMIT", ()).unwrap();
+        }
+        true
+    };
+    patient.set_busy_handler(Some(Box::new(is_trying_again))).unwrap();
+    assert_eq!(patient.execute("INSERT INTO t VALUES(2)", ()), Ok(1));
+    assert_eq!(rows(&holder.lock().unwrap(), "SELECT a FROM t"), ["1", "2"]);
+}
+
+/// The rows went in before the wait, as SQLite tells it, and the failure takes them out.
+fn a_commit_asks_too() {
+    let (_, one, patient) = two_connections();
+    let reader = one.stream("SELECT a FROM t", ()).unwrap();
+    let Listener { notes, .. } = Listener::on(&patient);
+    let heard = notes.clone();
+    let is_trying_again = move |count| {
+        heard.add(format!("busy {}", count));
+        count < 1
+    };
+    patient.set_busy_handler(Some(Box::new(is_trying_again))).unwrap();
+    assert_eq!(failure(patient.execute("INSERT INTO t VALUES(2)", ())).0, ErrorKind::Busy);
+    let heard = ["insert main.t 2", "busy 0", "busy 1", "rollback", "[INSERT INTO t VALUES(2)] rows=0 code=5"];
+    assert_eq!(notes.take(), heard);
+    drop(reader);
+}
+
+fn the_timeout_holds_without_it() {
+    let (files, one, patient) = two_connections();
+    one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+    let refused = |expected: i64| {
+        let before = files.now_milliseconds();
+        assert_eq!(failure(patient.query("SELECT a FROM t", ())).0, ErrorKind::Busy);
+        assert_eq!(files.now_milliseconds() - before, expected);
+    };
+    refused(1000);
+    let notes = ask_up_to(&patient, 0);
+    refused(0);
+    assert_eq!(notes.take(), ["busy 0"]);
+    // As SQLite, which knows no timeout beside a handler.
+    assert_eq!(rows(&patient, "PRAGMA busy_timeout"), ["0"]);
+    patient.set_busy_handler(None).unwrap();
+    refused(1000);
+    assert_eq!(rows(&patient, "PRAGMA busy_timeout"), ["1000"]);
+
+    // A PRAGMA that sets a timeout takes the handler away, and one that asks for it does not.
+    let notes = ask_up_to(&patient, 0);
+    patient.execute("PRAGMA busy_timeout", ()).unwrap();
+    refused(0);
+    assert_eq!(rows(&patient, "PRAGMA busy_timeout = 500"), ["500"]);
+    refused(500);
+    assert_eq!(notes.take(), ["busy 0"]);
+}
