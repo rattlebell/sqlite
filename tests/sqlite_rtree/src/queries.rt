@@ -1,0 +1,182 @@
+//! Queries by a program, from the call of a function behind MATCH to the rows: what the function learns of its
+//! arguments and of the regions, the order that its scores give, its errors, and values behind MATCH that are of no
+//! such function. `search/queries.rt` has the searches themselves against SQLite.
+
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_functions::{FunctionDefinition, Origin};
+use rattlebell__sqlite_rtree::{
+    geometry, query_function, Judgement, QueryFunction, QueryParameter, Region, TreeQuery, Within,
+};
+use rattlebell__sqlite_vm::CallError;
+use sqlite_planner_tests::support::PlannedConnection;
+use sqlite_vm_tests::support::text;
+
+use crate::support::{check_rows, failure, rows, tree_connection};
+
+/// The code and the message where the value behind MATCH is of no query function.
+const NO_QUERY: (Option<i32>, &str) = (Some(1), "SQL logic error");
+
+/// How many points a side of the square has that the tests ask about.
+const SIDE: i64 = 20;
+
+pub fn run() {
+    for encoding in [TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+        check_parameters(encoding);
+    }
+    let mut connection = square();
+    check_geometry(&mut connection);
+    check_scores(&mut connection);
+    check_errors(&mut connection);
+    check_other_values(&mut connection);
+}
+
+/// A table with a point for each pair of whole numbers below `SIDE`, whose id is `x * SIDE + y`, and the functions
+/// below.
+fn square() -> PlannedConnection {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    for function in [query_function("circle", geometry(meets_circle)), query_function("Nearest", Arc::new(Nearest))] {
+        connection.schema().functions().register(Origin::Application, function.unwrap());
+    }
+    rows(&mut connection, "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, y0, y1)");
+    let points = (0..SIDE * SIDE).map(|id| format!("({0}, {1}, {1}, {2}, {2})", id, id / SIDE, id % SIDE));
+    rows(&mut connection, &format!("INSERT INTO r VALUES {}", points.collect::<Vec<_>>().join(", ")));
+    connection
+}
+
+/// Whether a box has a point within the circle of the numbers x, y, and radius.
+fn meets_circle(numbers: &[f64], coordinates: &[f64]) -> Result<bool, CallError> {
+    let [x, y, radius] = *numbers else { return Err(CallError::failed("a circle has three numbers")) };
+    Ok(distance_to_box(x, y, coordinates) <= radius)
+}
+
+fn distance_to_box(x: f64, y: f64, coordinates: &[f64]) -> f64 {
+    let [x0, x1, y0, y1] = *coordinates else { panic!("no box: {:?}", coordinates) };
+    (x - x.clamp(x0, x1)).hypot(y - y.clamp(y0, y1))
+}
+
+/// The rows by their distance to a point, for `nearest(x, y)`. It fails on the first point that lies further away than
+/// a third argument.
+struct Nearest;
+
+struct Distance {
+    x: f64,
+    y: f64,
+    limit: Option<f64>,
+}
+
+impl QueryFunction for Nearest {
+    fn begin(&self, parameters: &[QueryParameter]) -> Result<Box<dyn TreeQuery + Send>, CallError> {
+        let numbers: Vec<f64> = parameters.iter().map(|parameter| parameter.number).collect();
+        match *numbers {
+            [x, y] => Ok(Box::new(Distance { x, y, limit: None })),
+            [x, y, limit] => Ok(Box::new(Distance { x, y, limit: Some(limit) })),
+            _ => Err(CallError::failed("a point has two numbers")),
+        }
+    }
+}
+
+impl TreeQuery for Distance {
+    fn judge(&mut self, region: &Region<'_>) -> Result<Judgement, CallError> {
+        let score = distance_to_box(self.x, self.y, region.coordinates);
+        if region.level == 0 && self.limit.is_some_and(|limit| score > limit) {
+            return Err(CallError::failed("too far away"));
+        }
+        Ok(Judgement { within: Within::Partly, score })
+    }
+}
+
+/// A function learns the values of its arguments with their texts in UTF-8, and the number that each begins with.
+fn check_parameters(encoding: TextEncoding) {
+    struct Notes(Arc<Mutex<Vec<QueryParameter>>>);
+
+    impl QueryFunction for Notes {
+        fn begin(&self, parameters: &[QueryParameter]) -> Result<Box<dyn TreeQuery + Send>, CallError> {
+            self.0.lock().unwrap().extend(parameters.iter().cloned());
+            Ok(Box::new(Distance { x: 0.0, y: 0.0, limit: None }))
+        }
+    }
+
+    let noted = Arc::new(Mutex::new(Vec::new()));
+    let function: FunctionDefinition = query_function("notes", Arc::new(Notes(noted.clone()))).unwrap();
+    let mut connection = tree_connection(encoding);
+    connection.schema().functions().register(Origin::Application, function);
+    rows(&mut connection, "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, y0, y1)");
+    rows(&mut connection, "INSERT INTO r VALUES (1, 0, 0, 0, 0)");
+    check_rows(&mut connection, "SELECT id FROM r WHERE id MATCH NOTES(7, -2.5, '3é', NULL, x'ff')", &["1"]);
+    let expected = [
+        (Value::Integer(7), 7.0),
+        (Value::Real(-2.5), -2.5),
+        (text("3é"), 3.0),
+        (Value::Null, 0.0),
+        (Value::Blob(vec![0xff]), 0.0),
+    ];
+    assert_eq!(*noted.lock().unwrap(), expected.map(|(value, number)| QueryParameter { value, number }));
+    noted.lock().unwrap().clear();
+    check_rows(&mut connection, "SELECT id FROM r WHERE x0 MATCH notes()", &["1"]);
+    assert_eq!(*noted.lock().unwrap(), []);
+}
+
+/// A yes or no for each region, alone and beside other terms.
+fn check_geometry(connection: &mut PlannedConnection) {
+    let ids_near = |x: i64, y: i64, radius: f64| {
+        (0..SIDE * SIDE).filter(move |id| ((id / SIDE - x) as f64).hypot((id % SIDE - y) as f64) <= radius)
+    };
+    let mut check = |filter: &str, expected: Vec<i64>| {
+        let mut found: Vec<Value> = rows(connection, &format!("SELECT id FROM r WHERE {}", filter)).concat();
+        found.sort_by_key(|id| if let Value::Integer(id) = id { *id } else { panic!("no id: {:?}", id) });
+        assert_eq!(found, expected.into_iter().map(Value::Integer).collect::<Vec<_>>(), "{}", filter);
+    };
+    check("id MATCH circle(7, 7, 3.5)", ids_near(7, 7, 3.5).collect());
+    check("id MATCH circle(7, 7, 0)", vec![7 * SIDE + 7]);
+    check("id MATCH circle(-9, 7, 3)", Vec::new());
+    check("id MATCH circle(7, 7, 3.5) AND x0 > 8", ids_near(7, 7, 3.5).filter(|id| id / SIDE > 8).collect());
+    let both = |id: &i64| ids_near(9, 7, 2.0).any(|other| other == *id);
+    check("id MATCH circle(7, 7, 2) AND x1 MATCH circle(9, 7, 2)", ids_near(7, 7, 2.0).filter(both).collect());
+    // An id beside MATCH is looked at behind the search.
+    check("id = 147 AND id MATCH circle(7, 7, 3)", vec![147]);
+    check("id = 0 AND id MATCH circle(7, 7, 3)", Vec::new());
+}
+
+/// The least score comes first.
+fn check_scores(connection: &mut PlannedConnection) {
+    let found = rows(connection, "SELECT x0, y0 FROM r WHERE id MATCH nearest(4.2, 11.4)");
+    let distances: Vec<f64> = found
+        .iter()
+        .map(|row| match (&row[0], &row[1]) {
+            (Value::Real(x), Value::Real(y)) => (x - 4.2).hypot(y - 11.4),
+            other => panic!("no point: {:?}", other),
+        })
+        .collect();
+    assert_eq!(distances.len(), (SIDE * SIDE) as usize);
+    assert!(distances.is_sorted(), "{:?}", distances);
+    check_rows(connection, "SELECT id FROM r WHERE id MATCH nearest(4.2, 11.4) AND x0 = 4 AND y1 < 13 AND y0 > 9", &[
+        "91", "92", "90",
+    ]);
+}
+
+/// A failure ends the statement with its text. The rows before it were given.
+fn check_errors(connection: &mut PlannedConnection) {
+    let filter = |value: &str| format!("SELECT id FROM r WHERE id MATCH {}", value);
+    let failed = |message: &str| (Some(1), message.to_string());
+    assert_eq!(failure(connection, &filter("circle(1)")), failed("a circle has three numbers"));
+    assert_eq!(failure(connection, &filter("nearest(1)")), failed("a point has two numbers"));
+    assert_eq!(failure(connection, &filter("nearest(4, 4, 1)")), failed("too far away"));
+    // The next statement does not know of it.
+    check_rows(connection, &filter("circle(4, 4, 0)"), &["84"]);
+}
+
+/// Only the value of a query function stands behind MATCH, and only in the statement that called the function.
+fn check_other_values(connection: &mut PlannedConnection) {
+    check_rows(connection, "SELECT typeof(circle(1, 2, 3)), circle(1, 2, 3) = CIRCLE(1, 2, 3)", &["'blob', 1"]);
+    let query = connection.rows("SELECT hex(circle(1, 2, 3))").remove(0).remove(0);
+    let Value::Text(hex) = query else { panic!("no text: {:?}", query) };
+    let copy = format!("x'{}'", String::from_utf8(hex).unwrap());
+    for value in ["5", "'circle'", "NULL", "x''", "upper('circle')", &copy] {
+        for column in ["id", "rowid", "y1"] {
+            let found = failure(connection, &format!("SELECT id FROM r WHERE {} MATCH {}", column, value));
+            assert_eq!(found, (NO_QUERY.0, NO_QUERY.1.to_string()), "{} MATCH {}", column, value);
+        }
+    }
+}
