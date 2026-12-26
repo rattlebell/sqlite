@@ -24,7 +24,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, functions, vm, syntax, format | ready   |
 | `sqlite_functions` | scalar, aggregate, and window functions, dates, the registry that finds a function        | vm, format             | ready   |
 | `sqlite_json`      | the JSON functions, JSON5 and JSONB, `json_each` and `json_tree`                          | functions, vm, format  | ready   |
-| `sqlite_wal`       | the write-ahead log, for a single process: frames, transactions, recovery, checkpoints    | vfs, format            | ready   |
+| `sqlite_wal`       | the write-ahead log that connections share: frames, index, recovery, checkpoints          | vfs, format            | ready   |
 | `sqlite_fts5`      | full text search: FTS5 and `fts5vocab`, tokenizers, the query language, `bm25`, `snippet` | functions, vm, format  | ready   |
 | `sqlite_rtree`     | the R-tree with queries by a program, and the polygons of Geopoly with their functions    | functions, vm, syntax, format | ready   |
 | `sqlite`           | the package a program uses: connections, statements, typed rows, transactions, settings   | btree, format, fts5, functions, json, pager, planner, rtree, schema, syntax, vfs, vm | in work |

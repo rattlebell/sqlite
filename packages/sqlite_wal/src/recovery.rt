@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_vfs::LockKind;
+
+use crate::core::index::header::IndexHeader;
+use crate::core::index::lock::IndexLock;
+use crate::core::log::format::{LogHeader, LOG_HEADER_LENGTH};
+use crate::core::log::recovery::{LogRecovery, RecoveredLog};
+use crate::error::WalError;
+use crate::wal::Wal;
+
+impl Wal {
+    /// Builds the index anew from the log, under `IndexLock::Write`, or gives `false` where a checkpoint or another
+    /// recovery is in the way. What stands in the log behind the last commit that is whole counts as never written
+    /// (`walIndexRecover` of `wal.c`).
+    pub(crate) fn recover(&mut self) -> Result<bool, WalError> {
+        if self.index.holds(IndexLock::Checkpoint) {
+            return self.recover_beside_no_checkpoint();
+        }
+        if !self.index.try_lock(IndexLock::Checkpoint, LockKind::Exclusive)? {
+            return Ok(false);
+        }
+        let answer = self.recover_beside_no_checkpoint();
+        self.index.unlock_after(IndexLock::Checkpoint, answer)
+    }
+
+    fn recover_beside_no_checkpoint(&mut self) -> Result<bool, WalError> {
+        if !self.index.try_lock(IndexLock::Recover, LockKind::Exclusive)? {
+            return Ok(false);
+        }
+        let answer = self.rebuild_index();
+        self.index.unlock_after(IndexLock::Recover, answer.map(|()| true))
+    }
+
+    fn rebuild_index(&mut self) -> Result<(), WalError> {
+        let (header, log) = match self.read_log_header()? {
+            Some(header) => self.read_commits(LogRecovery::start(header), header)?,
+            None => (IndexHeader::empty(), RecoveredLog::empty()),
+        };
+        self.index.rebuild(&header, &log.frames)?;
+        self.state.note_recovery(header, log);
+        Ok(())
+    }
+
+    /// Finds the commits in the log by itself, where nobody keeps the index. The caller holds back every checkpoint.
+    pub(crate) fn read_log_alone(&mut self) -> Result<(), WalError> {
+        let (header, log) = match self.read_log_header()? {
+            Some(header) => {
+                // The commits that were there at the last begin are there still.
+                let recovery = match self.state.take_known_log(&header.format) {
+                    Some(known) => LogRecovery::resume(header, known),
+                    None => LogRecovery::start(header),
+                };
+                self.read_commits(recovery, header)?
+            }
+            None => (IndexHeader::empty(), RecoveredLog::empty()),
+        };
+        self.state.note_recovery(header, log);
+        if header.committed.frame == 0 {
+            // Others may have committed since, copied their log into the database, and left none.
+            self.state.note_unknown_change();
+        }
+        Ok(())
+    }
+
+    /// The header of the log, or `None` where SQLite takes the log for empty: also where nothing follows a header, of
+    /// whatever version that is.
+    fn read_log_header(&mut self) -> Result<Option<LogHeader>, WalError> {
+        let mut start = [0; LOG_HEADER_LENGTH + 1];
+        if self.file.read_at(&mut start, 0)? < start.len() {
+            return Ok(None);
+        }
+        Ok(LogHeader::parse(&start)?)
+    }
+
+    /// Goes on with `recovery` to the end of the log that begins with `header`.
+    fn read_commits(
+        &mut self,
+        mut recovery: LogRecovery,
+        header: LogHeader,
+    ) -> Result<(IndexHeader, RecoveredLog), WalError> {
+        let mut frame = vec![0; header.format.frame_length()];
+        while let Some(offset) = recovery.next_offset() {
+            let length = self.file.read_at(&mut frame, offset)?;
+            if !recovery.take_frame(&frame[..length]) {
+                break;
+            }
+        }
+        let log = recovery.finish();
+        Ok((IndexHeader::recovered(&header, log.committed, log.last_page), log))
+    }
+}

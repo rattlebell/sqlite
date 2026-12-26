@@ -1,10 +1,11 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{PageGeometry, PageNumber, DATABASE_HEADER_LENGTH};
-use rattlebell__sqlite_vfs::{OpenFile, OpenMode, SharedVfs, SyncMode, VfsError, VfsErrorKind, VfsOperation};
-use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, WalSync};
+use rattlebell__sqlite_vfs::{
+    OpenFile, OpenMode, SharedMemory, SharedVfs, SyncMode, VfsError, VfsErrorKind, VfsOperation,
+};
+use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, Wal, WalSync};
 
-use crate::attached_log::AttachedLog;
 use crate::core::database_state::{judge_database, should_open_log, DatabaseFacts, DatabaseVerdict, LogFacts};
 use crate::core::hot_journal::{judge_journal, JournalFacts, JournalVerdict, SuperJournal};
 use crate::core::journal_format::JournalLayout;
@@ -31,10 +32,19 @@ impl DatabasePaths {
     }
 }
 
+/// The write-ahead log while it is open.
+struct OpenLog {
+    wal: Wal,
+    /// Whether no power loss brings back the last journal from before the log.
+    is_journal_end_durable: bool,
+    /// The level of a checkpoint that follows the end of the transaction.
+    due_checkpoint: Option<WalSync>,
+}
+
 /// The file of a database with its lock and with what lies beside it: the journal and the log.
 ///
-/// While the log is open it holds the exclusive lock, also between transactions: the log knows its frames in memory
-/// alone, so no other program may read or write, as with `PRAGMA locking_mode = EXCLUSIVE` of SQLite.
+/// While the log is open it holds the exclusive lock, also between transactions: the index of the log is in private
+/// memory, so no other program may read or write, as with `PRAGMA locking_mode = EXCLUSIVE` of SQLite.
 pub(crate) struct DatabaseFile {
     vfs: SharedVfs,
     /// `None` for a temporary file, which no path names, so that nothing can lie beside it.
@@ -43,11 +53,9 @@ pub(crate) struct DatabaseFile {
     access: OpenMode,
     lock: FileLock,
     /// There from the first begin that finds the database in WAL mode.
-    log: Option<AttachedLog>,
-    /// How many logs it opened, the last of which may be open.
-    opened_logs: u32,
-    /// Whether no power loss brings back the last journal from before the open log. It says nothing without a log.
-    is_journal_end_durable: bool,
+    log: Option<OpenLog>,
+    /// How often a begin found a log that somebody else may have changed, as the first one on each log does.
+    log_changes: u32,
 }
 
 impl DatabaseFile {
@@ -71,8 +79,7 @@ impl DatabaseFile {
             access,
             lock: FileLock::new(),
             log: None,
-            opened_logs: 0,
-            is_journal_end_durable: false,
+            log_changes: 0,
         }
     }
 
@@ -125,12 +132,16 @@ impl DatabaseFile {
         self.lock.fall_back_to(&mut self.file, level)
     }
 
-    /// Ends the transaction on the log, where that is open, and else goes back to the lock `level`.
+    /// Ends the transaction on the log, where that is open, with the checkpoint that is due then, and else goes back to
+    /// the lock `level`.
     pub(crate) fn end(&mut self, level: LockLevel) -> Result<(), PagerError> {
-        match &mut self.log {
-            Some(log) => log.end(),
-            None => Ok(self.fall_back_to(level)?),
+        let Some(log) = &mut self.log else { return Ok(self.fall_back_to(level)?) };
+        log.wal.end_read()?;
+        if let Some(sync) = log.due_checkpoint.take() {
+            // The commits stand whatever becomes of it, and the next one makes another due.
+            let _ = self.checkpoint(CheckpointMode::Passive, sync);
         }
+        Ok(())
     }
 
     /// Whether the log is open.
@@ -138,19 +149,27 @@ impl DatabaseFile {
         self.log.is_some()
     }
 
-    /// Which of the logs it opened is open, or `None` where none is.
+    /// A number that stays as long as the same log is open and nobody else changes it, or `None` where none is open.
     pub(crate) fn log_number(&self) -> Option<u32> {
-        self.log.as_ref().map(|_| self.opened_logs)
+        self.log.as_ref().map(|_| self.log_changes)
     }
 
     /// The committed frames of the open log, or `None` where none is.
     pub(crate) fn log_frame_count(&self) -> Option<u32> {
-        self.log.as_ref().map(AttachedLog::frame_count)
+        self.log.as_ref().map(|log| log.wal.frame_count())
     }
 
     /// The open log.
-    pub(crate) fn require_log(&mut self) -> Result<&mut AttachedLog, PagerError> {
-        self.log.as_mut().ok_or(PagerError::NoTransaction)
+    pub(crate) fn require_log(&mut self) -> Result<&mut Wal, PagerError> {
+        self.log.as_mut().map(|log| &mut log.wal).ok_or(PagerError::NoTransaction)
+    }
+
+    /// Has the end of the transaction copy the log into the file, at the level `sync`. Until then the transaction keeps
+    /// the log from starting anew.
+    pub(crate) fn plan_checkpoint(&mut self, sync: WalSync) {
+        if let Some(log) = &mut self.log {
+            log.due_checkpoint = Some(sync);
+        }
     }
 
     /// Whether the log has to be opened before anybody judges the file, asked under the shared lock where none is open.
@@ -174,10 +193,17 @@ impl DatabaseFile {
             return Err(PagerError::Busy);
         }
         self.require_unmoved()?;
-        self.is_journal_end_durable = false;
         self.sync_ended_journal(sync)?;
-        self.log = Some(AttachedLog::open(self.vfs.clone(), &paths.wal, &paths.database)?);
-        self.opened_logs = self.opened_logs.wrapping_add(1);
+        let wal = Wal::open(self.vfs.clone(), &paths.wal, &paths.database, SharedMemory::open_private())?;
+        self.log = Some(OpenLog { wal, is_journal_end_durable: sync.keeps_order(), due_checkpoint: None });
+        Ok(())
+    }
+
+    /// Begins a transaction on the open log.
+    fn begin_log(&mut self) -> Result<(), PagerError> {
+        if self.require_log()?.begin_read()? {
+            self.log_changes = self.log_changes.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -189,7 +215,7 @@ impl DatabaseFile {
     /// A deletion needs nothing here. It always comes before the log opens, and the first write, checkpoint, or close
     /// at such a level syncs the folder of both, also a checkpoint that finds everything copied.
     fn sync_ended_journal(&mut self, sync: WalSync) -> Result<(), VfsError> {
-        if self.is_journal_end_durable || !sync.keeps_order() {
+        if !sync.keeps_order() || self.log.as_ref().is_some_and(|log| log.is_journal_end_durable) {
             return Ok(());
         }
         if let Some(paths) = &self.paths {
@@ -197,17 +223,19 @@ impl DatabaseFile {
                 journal.sync(SyncMode::Full)?;
             }
         }
-        self.is_journal_end_durable = true;
+        if let Some(log) = &mut self.log {
+            log.is_journal_end_durable = true;
+        }
         Ok(())
     }
 
-    /// Lets the transaction on the log write pages of `geometry`, as `Wal::begin_write` does.
+    /// Lets the transaction on the log write pages of `geometry`.
     pub(crate) fn begin_log_write(&mut self, geometry: PageGeometry, sync: WalSync) -> Result<(), PagerError> {
         // The log may have opened under a level that waits for nothing.
         self.sync_ended_journal(sync)?;
         let Some(log) = &mut self.log else { return Err(PagerError::NoTransaction) };
-        let file = &mut self.file;
-        log.with_transaction(|wal, transaction| wal.begin_write(transaction, file, geometry, sync))
+        log.wal.begin_write()?;
+        Ok(log.wal.prepare_pages(&mut self.file, geometry, sync)?)
     }
 
     /// Copies the committed pages of the log into the file, or gives `None` where no log is open.
@@ -216,25 +244,28 @@ impl DatabaseFile {
         mode: CheckpointMode,
         sync: WalSync,
     ) -> Result<Option<CheckpointOutcome>, PagerError> {
-        if self.has_log() {
-            self.sync_ended_journal(sync)?;
+        if !self.has_log() {
+            return Ok(None);
         }
-        match &mut self.log {
-            Some(log) => log.checkpoint(&mut self.file, mode, sync).map(Some),
-            None => Ok(None),
-        }
+        self.sync_ended_journal(sync)?;
+        let Some(log) = &mut self.log else { return Ok(None) };
+        // Nobody else has the log, so there is nobody to wait for.
+        Ok(Some(log.wal.checkpoint(&mut self.file, mode, sync, &mut || false)?))
     }
 
-    /// Copies every committed page of the log into the file and deletes the log, where one is open. The lock stays as
-    /// it is. After an error the log is not open any more, unless that is `PagerError::DatabaseMoved`, and no commit is
-    /// lost.
+    /// Ends the transaction on the log, copies every committed page of it into the file, and deletes the log, where one
+    /// is open. The lock stays as it is. After an error the log is not open any more, unless that is
+    /// `PagerError::DatabaseMoved`, and no commit is lost.
     pub(crate) fn close_log(&mut self, sync: WalSync) -> Result<(), PagerError> {
-        if self.has_log() {
-            self.require_unmoved()?;
+        if !self.has_log() {
+            return Ok(());
         }
-        let Some(log) = self.log.take() else { return Ok(()) };
-        self.sync_ended_journal(sync)?;
-        log.close(&mut self.file, sync)
+        self.require_unmoved()?;
+        let synced = self.sync_ended_journal(sync);
+        let Some(OpenLog { mut wal, .. }) = self.log.take() else { return Ok(()) };
+        synced?;
+        wal.end_read()?;
+        Ok(wal.close(&mut self.file, sync)?)
     }
 
     /// Leaves the log as a crash would, so that the next begin opens it anew. The lock goes with `end`.
@@ -269,12 +300,15 @@ impl DatabaseFile {
     /// Judges what the file and the log beside it say, under the shared lock. Where the log is open, a transaction on
     /// it begins.
     pub(crate) fn judge(&mut self) -> Result<DatabaseVerdict, PagerError> {
+        if self.has_log() {
+            self.begin_log()?;
+        }
+        // From here on no checkpoint changes what the transaction needs of the file.
         let file_size = self.file.size()?;
         let (log, logged_page) = match &mut self.log {
-            Some(log) => {
-                log.begin_read();
-                let facts = log.facts(file_size)?;
-                (facts, log.with_transaction(|wal, transaction| wal.read_page(transaction, PageNumber::FIRST))?)
+            Some(OpenLog { wal, .. }) => {
+                let facts = LogFacts::Open { last_page: wal.last_page(file_size)?, page_size: wal.page_size() };
+                (facts, wal.read_page(PageNumber::FIRST)?)
             }
             None => (LogFacts::Missing, None),
         };
@@ -331,7 +365,7 @@ impl DatabaseFile {
     /// The bytes of `page`, from the log where that has it; behind the end of the file are zeros.
     pub(crate) fn read_page(&mut self, page: PageNumber, geometry: PageGeometry) -> Result<PageImage, PagerError> {
         if let Some(log) = &mut self.log {
-            if let Some(bytes) = log.with_transaction(|wal, transaction| wal.read_page(transaction, page))? {
+            if let Some(bytes) = log.wal.read_page(page)? {
                 return Ok(PageImage::new(bytes));
             }
         }
