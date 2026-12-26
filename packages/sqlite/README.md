@@ -731,6 +731,50 @@ are held against `.backup`, `.restore`, and `.open --deserialize`. Either one is
 within a transaction and within a VACUUM, and both then read the same rows; and each refuses the other by the locks of
 SQLite. What this version refuses as `Unsupported` is left out.
 
+## How fast it is
+
+Slower than the C library, by how much depends on the work. A ratio of 4 means that this package takes four times as
+long:
+
+Measured on 2026-12-26 on Intel(R) Xeon(R) Processor @ 2.10GHz, 4 cores:
+version 0.1.0 of this package, built by Rattle 3237c1496bb7 with `-O3`,
+against SQLite 3.54.1 in Node 24.24.0.
+
+| What                                                      | This package | SQLite | Ratio |     Spread |
+| --------------------------------------------------------- | -----------: | -----: | ----: | ---------: |
+| Open the file, run one query, close: 200 times            |       171 ms |  12 ms |  14.9 |  9 %, 27 % |
+| INSERT 100,000 rows in one transaction                    |       464 ms | 107 ms |   4.3 |   7 %, 7 % |
+| INSERT 1,000 rows, each in its own transaction            |       678 ms | 631 ms |   1.1 | 33 %, 26 % |
+| Find a row by its rowid, 100,000 times                    |       865 ms | 461 ms |   1.9 | 11 %, 14 % |
+| Find a row by an index, 100,000 times                     |       974 ms | 444 ms |   2.2 |   4 %, 2 % |
+| Filter 100,000 rows without an index                      |        56 ms | 6.3 ms |   8.8 |  4 %, 39 % |
+| Sort 100,000 rows and read them all                       |       223 ms |  59 ms |   3.8 |   2 %, 6 % |
+| Join 100,000 rows with another table by its index         |       385 ms |  80 ms |   4.8 |  3 %, 32 % |
+| UPDATE a row by an index, 10,000 times in one transaction |        92 ms |  25 ms |   3.6 |  1 %, 15 % |
+| DELETE a row by an index, 10,000 times in one transaction |       113 ms |  32 ms |   3.5 | 35 %, 22 % |
+| LIKE over 100,000 texts                                   |        67 ms |  10 ms |   6.6 |  3 %, 10 % |
+| `json_extract` over 100,000 texts                         |       119 ms |  34 ms |   3.6 |   3 %, 4 % |
+| Run the same text 20,000 times, without `prepare`         |       170 ms | 160 ms |   1.1 |   1 %, 7 % |
+| Run 2,000 different texts                                 |       169 ms |  20 ms |   8.6 |   5 %, 5 % |
+
+- **The times are medians** of 5 to 15 runs in turns, each on a file of its own with the default settings of either
+  side. The spread is the width of the middle half of them, as a part of the median, first for this package and then for
+  SQLite.
+- **The C library is the one within Node**, called by `node:sqlite`, so its version is not the one that the port
+  follows, and its times hold the calls of Node: about 0.5 microseconds for each run of a statement, and more for its
+  values and rows. Where a statement does little, the ratio to a program in C is higher.
+- **A text that is new and a schema that is read cost a thread**, which has the deep stack for them, so opening a file
+  and running texts that differ are far behind, and further on a machine whose processors are all busy. Write values as
+  parameters, and keep a connection open.
+- **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
+- **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
+  of a build with the option `-O3` of `rattle build`.
+- A query within an expression, a compound such as UNION, a window, and a recursive query are common too, but are not
+  there yet, so nothing of them is measured.
+
+`scripts/benchmark.sh` measures all this again on x86-64 Linux, in about three minutes with the build, and
+`scripts/benchmark.sh join` one case by its name in `scripts/benchmark/cases.mjs`.
+
 ## What is not there yet
 
 What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
