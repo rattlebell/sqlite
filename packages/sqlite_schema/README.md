@@ -443,7 +443,9 @@ limit. Beside them:
   parser of SQLite drops x at once. Where it reads a text of the schema for a rename or a DROP COLUMN, it looks into the
   common tables of a query in x once more on the way, and finds faults there that nothing else reports. So
   `CREATE INDEX k ON t((WITH c AS (SELECT *) VALUES (2)) IN ())` is taken by both, and behind it every rename and every
-  DROP COLUMN ends there with `error in index k: no tables specified`. Here it goes on, since the index has no fault.
+  DROP COLUMN ends there with `error in index k: no tables specified`, or with
+  `error in index k after rename: no tables specified` where another table gets a new name. Here it goes on, since the
+  index has no fault.
 - **An ALTER TABLE under `TextSettings`** is taken where SQLite refuses the statements that it makes for it. Under
   `is_from_schema` a rename is `unsafe use of sqlite_rename_table()` there, and so on for each other form that calls a
   function of SQLite itself. Without `allows_virtual_tables`, ADD COLUMN with a CHECK is
@@ -504,7 +506,8 @@ limit. Beside them:
   column that is gone, and keeps each text as it is. It asks the authorizer for nothing: the ATTACH that SQLite asks for
   is the affair of the connection that runs the VACUUM. It refuses a schema that somebody wrote to where a row does not
   stand for the table or the index of its name, and SQLite can lose such a table.
-- **`regexp` and the functions SQLite has for its own tests** are the affair of the registry.
+- **`regexp` and the functions SQLite has for itself alone** are the affair of the registry, which knows the names of the
+  latter.
 
 ## License
 

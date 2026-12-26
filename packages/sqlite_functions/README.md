@@ -40,7 +40,8 @@ assert!(registry.find("upper", 1).is_ok());
 ## API
 
 - `FunctionRegistry::new(FunctionSettings)` holds every built-in function, and `match` as one of the application, as
-  SQLite has it on each connection. `find(name, argument_count)` is the function a call means, else a `LookupError`.
+  SQLite has it on each connection. `find(name, argument_count)` is the function a call means, else a `LookupError`:
+  `Unknown`, `WrongArgumentCount`, or `Internal` for one that SQLite has for itself alone, such as `sqlite_fail`.
   `find_any(name)` is the one SQLite comes to first whatever numbers of arguments it takes, by which it words the
   message for a call that no function of the name fits. `register(Origin, FunctionDefinition)` adds one and gives back
   the one it takes the place of, `remove` takes one of the application out, and `functions` lists all of them.
@@ -49,8 +50,8 @@ assert!(registry.find("upper", 1).is_ok());
   `overload(name, ArgumentCount)` is for a name that only a virtual table gives a meaning, as
   `sqlite3_overload_function` is: it adds a function of the application whose calls fail with
   `unable to use function <name> in the requested context`. It leaves the registry alone where a function is there
-  already: for `Exactly` one that answers a call with that number of arguments, also one that takes any number, and for
-  `AtLeast` only one with the same `ArgumentCount`.
+  already: for `Exactly` one that answers a call with that number of arguments, also one that takes any number or that
+  SQLite has for itself alone, and for `AtLeast` only one with the same `ArgumentCount`.
 - `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
   hold, and the options `sqlite_compileoption_get` lists.
 - `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
@@ -228,7 +229,9 @@ Hostile input is an error, never a panic:
 - `load_extension`, since an extension is a library of C.
 - `soundex` and `sqlite_offset`, which SQLite has only if it is built with an option, and `sqlite_log`, since there is
   no log.
-- The functions of SQLite for its own tests.
+- The functions that SQLite has for itself alone: those of its ALTER TABLE, such as `sqlite_rename_table`, and those of
+  its tests, such as `affinity`. The registry knows their names and the numbers of their arguments, since SQLite gives a
+  call of one messages of its own.
 - WITHIN GROUP, an option of the build that the parser of `sqlite_syntax` leaves out too.
 - The JSON functions, which come as `sqlite_json` over the same registry.
 
