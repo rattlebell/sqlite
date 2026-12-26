@@ -4,15 +4,15 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{PageNumber, TextEncoding, Value};
-use rattlebell__sqlite_schema::{Environment, IndexValue, Relation, Table};
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{Environment, Relation, Table};
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{CallError, DatabaseId, Program, StatementId, VmError};
 
-use crate::core::blob_place::{check_writable, has_part, BlobAccess, BlobPlace, BlobRefusal};
-use crate::engine::compiler::Reach;
+use crate::core::blob_place::{has_part, BlobAccess, BlobPlace};
+use crate::engine::compiler::{Compiler, Reach};
 use crate::engine::deep_stack::{DeepStack, Stack};
-use crate::engine::own_programs::{value_program, OwnRunner};
+use crate::engine::own_programs::{value_program, OwnRunner, RunProgram, ValueColumn};
 use crate::engine::questions::Refusal;
 use crate::engine::run::MAX_SCHEMA_RETRIES;
 use crate::engine::state::{CompileFailure, CompilerState, TextOrigin};
@@ -38,23 +38,6 @@ pub(crate) struct OpenBlob {
 /// The statement of a value that nobody reads any more, which did not end yet.
 pub(crate) struct LeftBlob(StatementId);
 
-/// Where a column stands, under the schema with this cookie.
-pub(crate) struct ValueColumn {
-    pub(crate) database: DatabaseId,
-    pub(crate) root: PageNumber,
-    pub(crate) column: usize,
-    pub(crate) column_count: usize,
-    pub(crate) schema_cookie: u32,
-    pub(crate) encoding: TextEncoding,
-}
-
-/// A value that was just opened, with the program that found it.
-struct OpenedValue {
-    program: Arc<Program>,
-    statement: StatementId,
-    length: u64,
-}
-
 impl OpenBlob {
     /// What is left to end, once.
     pub fn leave(&mut self) -> Option<LeftBlob> {
@@ -74,16 +57,7 @@ impl OpenBlob {
 impl Engine {
     /// Opens a value. As a statement it is refused once the transaction of a guard has ended. `sqlite3_blob_open`
     pub fn open_blob(&mut self, place: BlobPlace<'_>, access: BlobAccess) -> Result<OpenBlob, Error> {
-        let OpenedValue { program, statement, length } = self.open_value(place, access, None)?;
-        Ok(OpenBlob {
-            database: String::from(place.database),
-            table: String::from(place.table),
-            column: String::from(place.column),
-            access,
-            program,
-            statement: Some(statement),
-            length,
-        })
+        self.open_value(place, access, None)
     }
 
     /// How many bytes it has, or 0 once a call found that it has ended. `sqlite3_blob_bytes`
@@ -117,18 +91,19 @@ impl Engine {
             return self.settle_blob(statement, ended.and(Err(VmError::Aborted)));
         }
         let opened = self.open_value(open.place(rowid), open.access, Some(Arc::clone(&open.program)));
-        let left = open.leave().map_or(Ok(()), |left| self.end_blob(left));
-        let OpenedValue { program, statement, length } = match (opened, left) {
-            (Ok(opened), Ok(())) => opened,
-            (Ok(opened), Err(error)) => {
-                // The first failure counts.
-                let _ = self.end_blob(LeftBlob(opened.statement));
-                return Err(error);
+        let ended = open.leave().map_or(Ok(()), |left| self.end_blob(left));
+        match (opened, ended) {
+            (Ok(opened), Ok(())) => {
+                *open = opened;
+                Ok(())
             }
-            (Err(_), Err(error)) | (Err(error), Ok(())) => return Err(error),
-        };
-        (open.program, open.statement, open.length) = (program, Some(statement), length);
-        Ok(())
+            (Ok(mut opened), Err(error)) => {
+                // The first failure counts.
+                let _ = opened.leave().map(|left| self.end_blob(left));
+                Err(error)
+            }
+            (Err(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        }
     }
 
     /// Ends the statement of a value, whose writes are durable then where no transaction is open and no other statement
@@ -150,7 +125,7 @@ impl Engine {
         place: BlobPlace<'_>,
         access: BlobAccess,
         mut known: Option<Arc<Program>>,
-    ) -> Result<OpenedValue, Error> {
+    ) -> Result<OpenBlob, Error> {
         let mut retries = 0;
         loop {
             let program = match known.take() {
@@ -160,26 +135,26 @@ impl Engine {
                     value_program(&column, access).map_err(CompileFailure::from)?
                 }
             };
-            self.check_guard()?;
-            if self.is_interrupted() {
-                return Err(VmError::Interrupted.into());
-            }
-            self.check_databases(Stack::Unknown)?;
+            self.admit(Reach::Databases, true, Stack::Unknown)?;
             let opened = self.machine.open_blob(Arc::clone(&program), vec![Value::Integer(place.rowid)]);
-            let is_old = opened.as_ref().is_err_and(|error| self.is_of_old_schema(error));
+            let is_old = opened.as_ref().is_err_and(|error| self.note_old_schema(error));
             let statement = match opened {
                 Ok(Some(statement)) => Ok(statement),
-                Ok(None) => Err(CallError {
-                    error: VmError::Failed,
-                    text: Some(format!("no such rowid: {}", place.rowid)),
-                }),
+                Ok(None) => Err(CallError::failed(format!("no such rowid: {}", place.rowid))),
                 Err(error) => Err(error.into()),
             };
             let failure = match statement {
                 Ok(statement) => {
                     self.settle(Reach::Databases, &[], Ok(()))?;
-                    let length = self.machine.blob_length(statement).unwrap_or(0);
-                    return Ok(OpenedValue { program, statement, length });
+                    return Ok(OpenBlob {
+                        database: String::from(place.database),
+                        table: String::from(place.table),
+                        column: String::from(place.column),
+                        access,
+                        program,
+                        statement: Some(statement),
+                        length: self.machine.blob_length(statement).unwrap_or(0),
+                    });
                 }
                 Err(failure) => self.settle(Reach::Databases, &[], Err(failure)),
             };
@@ -190,82 +165,81 @@ impl Engine {
         }
     }
 
-    /// Looks up a column whose values can be opened. One that is refused is looked up again where a schema turns out to
-    /// be another one by now, as a statement is.
     fn find_value_column(&mut self, place: BlobPlace<'_>, access: BlobAccess) -> Result<ValueColumn, Error> {
         self.note_changes();
         let mut runner = OwnRunner { machine: &mut self.machine, stack: Stack::Unknown };
-        let (compiler, schemas) = (&self.compiler, self.compiler.schemas());
-        let mut find = || {
-            if schemas.has_unread(false) {
-                compiler.read_old(&mut runner)?;
-            }
-            let look = |state: &CompilerState, environment: &Environment, _: &DeepStack| {
-                Ok(look_up(state, environment, place, access))
-            };
-            let mut found = schemas.ask(TextOrigin::Connection, Refusal::Leaves, &mut runner, look)?;
-            if matches!(found, Ok(Err(_))) && schemas.read_outdated_in_reach(&mut runner)? {
-                found = schemas.ask(TextOrigin::Connection, Refusal::Leaves, &mut runner, look)?;
-            }
-            Ok::<_, CompileFailure>(found)
-        };
-        let found = find();
+        let found = find_column(&self.compiler, &mut runner, place, access);
         self.follow_transaction(Reach::Nothing);
-        found??.map_err(|refusal| Error::refused_blob(&refusal.to_string()))
+        Ok(found?)
     }
 }
 
 /// The statement of a value that has these bytes. What is not there is refused first, also for a value that ended.
 fn part_of(open: &OpenBlob, offset: u64, count: usize) -> Result<StatementId, Error> {
     if !has_part(open.length, offset, count) {
-        return Err(Error::past_blob());
+        return Err(VmError::Failed.into());
     }
     Ok(open.statement.ok_or(VmError::Aborted)?)
 }
 
-/// The column of a place under a state, or why its values cannot be opened. A table whose row in a damaged schema names
-/// no page is an `Err` of its own.
+/// Looks up a column whose values can be opened. One that is refused is looked up again where a schema turns out to be
+/// another one by now, as a statement is.
+fn find_column(
+    compiler: &Compiler,
+    runner: &mut OwnRunner<'_>,
+    place: BlobPlace<'_>,
+    access: BlobAccess,
+) -> Result<ValueColumn, CompileFailure> {
+    let schemas = compiler.schemas();
+    if schemas.has_unread(false) {
+        compiler.read_old(runner)?;
+    }
+    let look = |state: &CompilerState, environment: &Environment, _: &DeepStack| {
+        look_up(state, environment, place, access)
+    };
+    // `refuse` alone gives this error.
+    let is_final = |failure: &CompileFailure| failure.machine_error() != Some(&VmError::Failed);
+    compiler.ask_twice(runner, is_final, |runner: &mut dyn RunProgram| {
+        schemas.ask(TextOrigin::Connection, Refusal::Leaves, runner, look)
+    })
+}
+
+/// Why no value of a place can be opened, in the words of SQLite. Each name is as the caller wrote it.
+/// `sqlite3_blob_open` in `vdbeblob.c`
+fn refuse(message: impl Into<String>) -> CompileFailure {
+    CallError::failed(message).into()
+}
+
+/// The column of a place under a state. A table whose row in a damaged schema names no page is damage, and no refusal.
 fn look_up(
     state: &CompilerState,
     environment: &Environment,
     place: BlobPlace<'_>,
     access: BlobAccess,
-) -> Result<Result<ValueColumn, BlobRefusal>, VmError> {
-    let (database, table) = match find_table(state, environment, place) {
-        Ok(found) => found,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    let found = Text::new(place.column).and_then(|name| table.find_column(&name));
-    let Some(column) = found else { return Ok(Err(BlobRefusal::NoColumn(String::from(place.column)))) };
+) -> Result<ValueColumn, CompileFailure> {
+    let (database, table) = find_table(state, environment, place)?;
+    let column = Text::new(place.column).and_then(|name| table.find_column(&name));
+    let column = column.ok_or_else(|| refuse(format!("no such column: \"{}\"", place.column)))?;
     if access == BlobAccess::ReadWrite {
-        let is_in_foreign_key = table.foreign_keys.iter().flat_map(|key| &key.columns).any(|part| part.child == column);
-        let is_alias = table.rowid_alias() == Some(column);
-        let name = &table.columns[column.position()].name;
-        let is_indexed = table.indexes.iter().any(|index| {
-            let is_in_key = index.key.iter().any(|term| match &term.value {
-                IndexValue::Column(indexed) => *indexed == column,
-                // SQLite does not look into it.
-                IndexValue::Expression(_) => true,
-                IndexValue::Rowid => false,
-            });
-            // For SQLite the WHERE names the rowid there, and no column.
-            is_in_key || (!is_alias && index.filters_by(name))
-        });
-        let checked = check_writable(is_in_foreign_key, state.flags.is_on(Flag::ForeignKeys), is_indexed);
-        if let Err(refusal) = checked {
-            return Ok(Err(refusal));
+        // SQLite names the index where a foreign key is there too.
+        if table.is_indexed(column) {
+            return Err(refuse("cannot open indexed column for writing"));
+        }
+        let mut key_parts = table.foreign_keys.iter().flat_map(|key| &key.columns);
+        if state.flags.is_on(Flag::ForeignKeys) && key_parts.any(|part| part.child == column) {
+            return Err(refuse("cannot open foreign key column for writing"));
         }
     }
     let root = table.root.ok_or(VmError::DamagedSchema)?;
     let schema = state.catalog.schema(database).ok_or(VmError::DamagedSchema)?;
-    Ok(Ok(ValueColumn {
+    Ok(ValueColumn {
         database,
         root,
         column: column.position(),
         column_count: table.columns.len(),
         schema_cookie: schema.header().cookie,
         encoding: state.encoding,
-    }))
+    })
 }
 
 /// The table of a place, where it is one whose rows can be opened.
@@ -273,22 +247,22 @@ fn find_table<'s>(
     state: &'s CompilerState,
     environment: &Environment,
     place: BlobPlace<'_>,
-) -> Result<(DatabaseId, &'s Table), BlobRefusal> {
-    let written = String::from(place.table);
-    let missing = || BlobRefusal::NoTable { database: String::from(place.database), table: written.clone() };
+) -> Result<(DatabaseId, &'s Table), CompileFailure> {
+    let missing = || refuse(format!("no such table: {}.{}", place.database, place.table));
+    let refuse_kind = |kind: &str| Err(refuse(format!("cannot open {}: {}", kind, place.table)));
     // SQLite takes no name with a NUL.
     let (Some(database), Some(name)) = (Text::new(place.database), Text::new(place.table)) else {
         return Err(missing());
     };
     match state.catalog.find_relation(Some(&database), &name) {
-        Some((_, Relation::Virtual(_))) => Err(BlobRefusal::VirtualTable(written)),
-        Some((_, Relation::View(_))) => Err(BlobRefusal::View(written)),
-        Some((_, Relation::Table(table))) if !table.has_rowid() => Err(BlobRefusal::WithoutRowid(written)),
+        Some((_, Relation::Virtual(_))) => refuse_kind("virtual table"),
+        Some((_, Relation::View(_))) => refuse_kind("view"),
+        Some((_, Relation::Table(table))) if !table.has_rowid() => refuse_kind("table without rowid"),
         Some((_, Relation::Table(table))) if table.columns.iter().any(|column| column.is_generated()) => {
-            Err(BlobRefusal::GeneratedColumns(written))
+            refuse_kind("table with generated columns")
         }
         Some((database, Relation::Table(table))) => Ok((database, &**table)),
-        None if environment.modules.find_eponymous(&name).is_some() => Err(BlobRefusal::VirtualTable(written)),
+        None if environment.modules.find_eponymous(&name).is_some() => refuse_kind("virtual table"),
         None => Err(missing()),
     }
 }
