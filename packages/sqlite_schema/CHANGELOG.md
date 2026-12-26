@@ -14,8 +14,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundExpressionKind` has the kinds `Element` and `IfMatched`, which `prepare` never gives, and `MissingFunction`
     holds a `BoundMissingCall` with the arguments. `parts`, `operands`, `subquery`, `levels`, `descent`,
     `expressions_outside_queries`, `try_map_parts`, `parts_mut`, and `try_rewrite` go through a tree, and `likeness`,
-    `computed_part`, `value_count`, `value_types`, `BoundSelect::last_result`, and `ComparisonRule::between` answer what
-    SQLite makes of it.
+    `computed_part`, `value_count`, `value_types`, and `ComparisonRule::between` answer what SQLite makes of it.
   - No source and no query stands twice in a statement any more, also not in a window that several calls name, which
     counts at each of them for `TooLarge` and `TreeTooDeep`. `Numbering` gives further ones their numbers and copies a
     query.
@@ -151,6 +150,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which unique index was made before the value of its column (#75)
   - `Uniqueness` has the field `is_before_value`, whether it is the UNIQUE of a generated column in front of its
     `AS (…)`. SQLite does not look for the expression of the column in the entries of such an index.
+- type the columns of queries behind FROM as SQLite does (#89)
+  - `BoundSource` has the field `original`, the number of the source that it is a copy of, or its own.
+    `Numbering::renew` keeps it.
+  - `QueryOrigin::View` has the field `database`, the one whose schema has the view.
+  - The `columns` of a `BoundSelect` behind FROM have the names by which the source is read, such as `a:1` for the second
+    `a`. They had those of its results.
 
 ### Features
 
@@ -199,6 +204,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which columns an index rests on (#77)
   - `Table::is_indexed` answers whether the key or the WHERE of an index would be wrong behind a write over a value of a
     column in place, as SQLite decides it for a blob that is opened to be written.
+- type the columns of queries behind FROM as SQLite does (#89)
+  - `BoundSelect::result_type` gives the type that a query brings to a comparison, and
+    `BoundExpression::collation_for_compound` the collation by which a compound compares its rows.
+  - `BoundSelect::of_core` is public and builds a query with nothing behind it.
 
 ### Fixes
 
@@ -223,6 +232,15 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - take a RETURNING in a trigger that IF NOT EXISTS finds there (#81)
   - `CREATE TRIGGER IF NOT EXISTS` over a trigger that exists does nothing, whatever RETURNING its statements have, as in
     SQLite. For a new trigger it is refused as before, with `cannot use RETURNING in a trigger`.
+- type the columns of queries behind FROM as SQLite does (#89)
+  - A query behind FROM within an expression, over a column of another query behind the FROM around it, has no type yet
+    for that column, as in `SELECT (SELECT y FROM (SELECT o.b AS y)) FROM (SELECT b FROM t) AS o`. It had the affinity
+    and the collation of `b`. The columns of a view keep theirs.
+  - A compound that a query around it orders, because of a COLLATE, brings the affinity of its column to a comparison,
+    as in `5 = (SELECT b FROM t UNION SELECT 'x' ORDER BY 1 COLLATE nocase)`. It brought that of its last query.
+  - A COLLATE behind the first value of a row is none for a compound, as in
+    `SELECT (b, a COLLATE rtrim) = (2, 3) FROM p UNION SELECT b COLLATE nocase FROM q`, which compares by `BINARY` where
+    `b` has a collation of its own, and by `nocase` with a constant in its place. It compared by `rtrim`.
 - complete what a planner asks of constants and triggers (#61)
   - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
     where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
