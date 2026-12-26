@@ -242,6 +242,28 @@ const rightJoins = ['RIGHT JOIN', 'FULL JOIN'].flatMap((join) => [
   }),
 ]);
 
+const nullTestSetup = [
+  'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c NOT NULL)',
+  'INSERT INTO t VALUES (1, 1, 2)',
+  'CREATE TABLE p(x)',
+  'INSERT INTO p VALUES (3), (-9223372036854775807 - 1)',
+  'CREATE TABLE q(x, y)',
+  'INSERT INTO q VALUES (3, 1), (4, 2)',
+];
+
+// A test for NULL of a column around that is never NULL is false, and what stands beside it is not computed. abs fails
+// for one of the rows.
+const nullTests = [
+  't', 't LEFT JOIN q AS o ON o.x = 9', 'q AS o LEFT JOIN t ON t.a = o.y', 'q AS o RIGHT JOIN t ON t.a = o.y',
+].flatMap((around) => ['t.a', 't.rowid', 't.b', 't.c', 't.c || 1', 't.b IS NULL AND t.a'].flatMap((column) => [
+  `SELECT (SELECT count(*) FROM p WHERE (abs(x) = 7 AND ${column} IS NULL) OR x = 3) FROM ${around}`,
+  `SELECT (SELECT count(*) FROM p WHERE (abs(x) = 7 AND ${column} IS NOT NULL) OR x = 3) FROM ${around}`,
+  `SELECT t.a FROM ${around} WHERE EXISTS (SELECT 1 FROM p WHERE x = 3 OR (abs(x) = 7 AND ${column} IS NULL))`,
+  `SELECT (SELECT count(*) FROM p WHERE (abs(x) = 7 AND ${column} IS NULL) OR x = 3) FROM ${around} GROUP BY t.a`,
+  `SELECT (SELECT count(*) FROM p RIGHT JOIN q ON q.x = p.x WHERE ${column} IS NULL AND q.y IN (SELECT 1)) FROM ${around}`,
+  `SELECT (SELECT count(*) FROM q LEFT JOIN p ON q.x = p.x AND ${column} IS NULL) FROM ${around}`,
+]));
+
 export const plannerCorrelatedQueryCases = createPlannerCases([
   { name: 'correlated queries for a value', statements: values, setup: setup },
   { name: 'correlated queries over two levels', statements: twoLevels, setup: setup },
@@ -250,4 +272,5 @@ export const plannerCorrelatedQueryCases = createPlannerCases([
   { name: 'functions of a query around', statements: functionsAround, setup: setup },
   { name: 'queries within a join', statements: joins, setup: setup },
   { name: 'queries within a RIGHT and a FULL JOIN', statements: rightJoins, setup: setup },
+  { name: 'tests for NULL of a column around', statements: nullTests, setup: nullTestSetup },
 ]);
