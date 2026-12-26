@@ -381,7 +381,7 @@ const topics = [
 
 const newLayouts = buildLayouts({ pageSizes: [512, 65536], encodings: encodings });
 
-// auto_vacuum comes last, since it writes the first page in sqlite3 and not in the package, which settles the others.
+// With a mode that has a pointer map, auto_vacuum writes the first page, which settles the size of the pages.
 const compareNewLayout = async (bench, { pageSize, autoVacuum, encoding }) =>
 {
   const session = await openSession(bench, 'connection');
@@ -400,7 +400,9 @@ const compareNewLayout = async (bench, { pageSize, autoVacuum, encoding }) =>
     'PRAGMA encoding',
     'PRAGMA page_count',
     `PRAGMA auto_vacuum = ${autoVacuum}`,
-    'PRAGMA auto_vacuum',
+    'PRAGMA page_count',
+    'PRAGMA page_size = 8192',
+    ...readings,
     ...table,
     ...readings,
     'PRAGMA page_count',
