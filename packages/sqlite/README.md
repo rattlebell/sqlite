@@ -743,15 +743,16 @@ not left out.
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 271,309      | 11,267              |
-| unsupported | 52,052       | 6,946               |
-| failed      | 0            | 38                  |
-| left out    | 0            | 30,542              |
+| passed      | 271,309      | 12,667              |
+| unsupported | 52,052       | 6,295               |
+| failed      | 0            | 19                  |
+| left out    | 0            | 29,796              |
 
-- **Failed:** 22 belong to this package, 15 to `sqlite_planner`, and 1 to `sqlite_functions`. The lists in
+- **Failed:** 15 need the table-valued function of a PRAGMA, such as `pragma_table_info`, which this package does not
+  have yet, 3 belong to `sqlite_planner`, and 1 to `sqlite_functions`. The lists in
   `scripts/public-tests/known-failures/` name each one, and a run fails on any other.
-- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,603 stand behind one of those that may
-  have changed the database, 3,688 behind a change that is unsupported, and 59 behind one that failed. The other 2,175
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,944 stand behind one of those that may
+  have changed the database, 2,641 behind a change that is unsupported, and 19 behind one that failed. The other 2,175
   compare a plan, use a second connection or file, or need what only the test program of SQLite has. A loop counts as
   the tests that are written in it.
 
