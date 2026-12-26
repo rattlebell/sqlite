@@ -1,16 +1,16 @@
 #![dialect(Rust)]
 
-//! What the pragmas that check the rows of a database go over, bound as a planner needs it. `sqlite3Pragma` in
+//! What the pragmas that check the rows of the databases go over, bound as a planner needs it. `sqlite3Pragma` in
 //! `pragma.c`.
 
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::binder::{Binder, Located, SourceText};
-use crate::bound::change::ParentKey;
+use crate::binder::{Binder, Located};
+use crate::bound::change::{child_fields, ParentKey};
+use crate::bound::expression::RowField;
 use crate::bound::table::BoundTable;
 use crate::catalog::Catalog;
 use crate::definition::table::{ForeignKeyPosition, Relation};
@@ -19,26 +19,13 @@ use crate::environment::Environment;
 use crate::error::name::NameFault;
 use crate::error::{SchemaError, SchemaErrorKind};
 
-/// The tables that a check goes over, which stand in one database.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CheckedTables {
-    /// Every table of a database.
-    All(DatabaseId),
-    /// The table of a name.
-    Named {
-        /// The database that is written before the pragma. Without one, the first that has the name counts.
-        database: Option<DatabaseId>,
-        /// The name.
-        name: Text,
-    },
-}
-
-/// What `CheckedTables` stand for in the catalog.
+/// What `PRAGMA integrity_check` goes over in one database.
 #[derive(Debug, Clone)]
 pub struct CheckedRelations {
-    /// The database they stand in. A table that a module has with no CREATE stands in none, which is the main one here.
+    /// The database.
     pub database: DatabaseId,
-    /// Each of them, in the order in which SQLite goes through its schema.
+    /// Each of them, in the order in which SQLite goes through the schema. None where the check is about a table that
+    /// stands in another database, or in none, since a module has it with no CREATE.
     pub relations: Vec<CheckedRelation>,
 }
 
@@ -69,53 +56,66 @@ pub struct CheckedChild {
 pub struct CheckedKey {
     /// Its place in `Table::foreign_keys`.
     pub position: ForeignKeyPosition,
+    /// Where its columns stand in a row of the child, in the order of those of the parent.
+    pub columns: Vec<RowField>,
     /// What it finds in its parent, or `None` where the database has no such table, so that every row without a NULL in
     /// the key points to nothing.
     pub parent: Option<ParentKey>,
 }
 
-/// What `PRAGMA integrity_check` goes over. A name that nothing has is an error, and so is a table of a module that
-/// refuses it.
+/// What `PRAGMA integrity_check` goes over, by the database before its name and the table behind it: a part for each
+/// database that it reads, in the order of their ids. Without a database it reads every one, also where the first table
+/// of a name is all that it checks. A name that nothing has is an error, and so is a table of a module that refuses it.
 pub fn find_checked_relations(
-    tables: &CheckedTables,
+    database: Option<DatabaseId>,
+    table: Option<&Text>,
     catalog: &Catalog,
     environment: &Environment,
-) -> Result<CheckedRelations, SchemaError> {
-    let (database, relations) = located_relations(tables, catalog, environment)?;
-    let mut binder = Binder::new(SourceText::of_statement(&[], environment), catalog, environment);
-    let mut checked = Vec::with_capacity(relations.len());
-    for relation in relations {
-        checked.push(match relation {
-            Relation::Table(table) => CheckedRelation::Table(binder.bound_table(database, table)?),
-            Relation::View(_) => CheckedRelation::View,
-            Relation::Virtual(table) => CheckedRelation::Virtual(match binder.declare_virtual_table(database, table) {
-                Ok(declared) => Some(declared),
-                Err(SchemaError { kind: SchemaErrorKind::Name(NameFault::NoSuchModule { .. }), .. }) => None,
-                Err(error) => return Err(error),
-            }),
-        });
+) -> Result<Vec<CheckedRelations>, SchemaError> {
+    let named = table.map(|name| named_relation(database, name, catalog, environment)).transpose()?;
+    let mut schemas: Vec<_> = catalog.databases().filter(|(id, _)| database.is_none_or(|only| only == *id)).collect();
+    schemas.sort_by_key(|(id, _)| *id);
+    let mut binder = Binder::without_text(catalog, environment);
+    let mut checked = Vec::with_capacity(schemas.len());
+    for (id, schema) in schemas {
+        let relations: Vec<&Relation> = match named {
+            Some(named) => named.filter(|(home, _)| *home == id).map(|(_, relation)| relation).into_iter().collect(),
+            None => schema.relations_in_hash_order().collect(),
+        };
+        let relations = relations.into_iter().map(|relation| binder.checked_relation(id, relation));
+        checked.push(CheckedRelations { database: id, relations: relations.collect::<Result<_, _>>()? });
     }
-    Ok(CheckedRelations { database, relations: checked })
+    Ok(checked)
 }
 
-/// The tables whose rows `PRAGMA foreign_key_check` goes over, in the order in which SQLite goes through its schema. A
-/// name that nothing has is an error, and so is a parent that is there without what the key points to.
+/// The tables whose rows `PRAGMA foreign_key_check` goes over, by the database before its name and the table behind it,
+/// in the order in which SQLite goes through the schema. Without either they are those of the main database. A name
+/// that nothing has is an error, and so is a parent that is there without what the key points to.
 pub fn find_checked_children(
-    tables: &CheckedTables,
+    database: Option<DatabaseId>,
+    table: Option<&Text>,
     catalog: &Catalog,
     environment: &Environment,
 ) -> Result<Vec<CheckedChild>, SchemaError> {
-    let (database, relations) = located_relations(tables, catalog, environment)?;
-    let mut binder = Binder::new(SourceText::of_statement(&[], environment), catalog, environment);
+    let relations: Vec<(DatabaseId, &Relation)> = match table {
+        Some(name) => named_relation(database, name, catalog, environment)?.into_iter().collect(),
+        None => {
+            let database = database.unwrap_or(DatabaseId::MAIN);
+            let schema = catalog.schema(database).into_iter();
+            schema.flat_map(|schema| schema.relations_in_hash_order()).map(|relation| (database, relation)).collect()
+        }
+    };
+    let mut binder = Binder::without_text(catalog, environment);
     let mut children = Vec::new();
-    for relation in relations {
+    for (database, relation) in relations {
         let Relation::Table(table) = relation else { continue };
         if table.foreign_keys.is_empty() {
             continue;
         }
-        let positions = (0..table.foreign_keys.len()).rev().map(ForeignKeyPosition::new);
-        let keys = positions.map(|position| {
-            Ok(CheckedKey { position, parent: binder.checked_parent(database, table, position)? })
+        let keys = table.foreign_keys.iter().enumerate().rev().map(|(place, key)| {
+            let position = ForeignKeyPosition::new(place);
+            let parent = binder.checked_parent(database, table, position)?;
+            Ok(CheckedKey { position, columns: child_fields(table, key, parent.as_ref()), parent })
         });
         let keys = keys.collect::<Result<Vec<_>, SchemaError>>()?;
         children.push(CheckedChild { database, table: binder.bound_table(database, table)?, keys });
@@ -123,28 +123,38 @@ pub fn find_checked_children(
     Ok(children)
 }
 
-/// What `tables` names, with the database it stands in.
-fn located_relations<'a>(
-    tables: &CheckedTables,
+/// What has the name of a checked table, or `None` for a table that a module has with no CREATE. `sqlite3LocateTable`
+/// in `build.c`.
+fn named_relation<'a>(
+    database: Option<DatabaseId>,
+    name: &Text,
     catalog: &'a Catalog,
     environment: &Environment,
-) -> Result<(DatabaseId, Vec<&'a Relation>), SchemaError> {
-    let (database, name) = match tables {
-        CheckedTables::All(database) => {
-            let relations = catalog.schema(*database).map(|schema| schema.relations_in_hash_order().collect());
-            return Ok((*database, relations.unwrap_or_default()));
+) -> Result<Option<(DatabaseId, &'a Relation)>, SchemaError> {
+    match Located::find(catalog.find_relation_of(database, name), name, environment)? {
+        Some(Located::Stored { database, relation }) => Ok(Some((database, relation))),
+        Some(Located::Eponymous(_)) => Ok(None),
+        None => {
+            let database = database.and_then(|database| catalog.schema(database)).map(|schema| schema.name().clone());
+            Err(NameFault::NoSuchTable { database, table: name.clone() }.into())
         }
-        CheckedTables::Named { database, name } => (*database, name),
-    };
-    let written = database.and_then(|database| catalog.schema(database)).map(|schema| schema.name());
-    let stored = match (database, written) {
-        // The database that is written is not there.
-        (Some(_), None) => None,
-        _ => catalog.find_relation(written, name),
-    };
-    match Located::find(stored, name, environment)? {
-        Some(Located::Stored { database, relation }) => Ok((database, vec![relation])),
-        Some(Located::Eponymous(_)) => Ok((DatabaseId::MAIN, Vec::new())),
-        None => Err(NameFault::NoSuchTable { database: written.cloned(), table: name.clone() }.into()),
+    }
+}
+
+impl<'a> Binder<'a> {
+    fn checked_relation(
+        &mut self,
+        database: DatabaseId,
+        relation: &'a Relation,
+    ) -> Result<CheckedRelation, SchemaError> {
+        Ok(match relation {
+            Relation::Table(table) => CheckedRelation::Table(self.bound_table(database, table)?),
+            Relation::View(_) => CheckedRelation::View,
+            Relation::Virtual(table) => CheckedRelation::Virtual(match self.declare_virtual_table(database, table) {
+                Ok(declared) => Some(declared),
+                Err(SchemaError { kind: SchemaErrorKind::Name(NameFault::NoSuchModule { .. }), .. }) => None,
+                Err(error) => return Err(error),
+            }),
+        })
     }
 }

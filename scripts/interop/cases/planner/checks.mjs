@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
 
 import { expectNoDifferences } from '../../differences.mjs';
 import { loadDamagedFile, openDamagedFile, rewrite } from '../../planner/damaged-files.mjs';
-import { findDifferences, openSession, startDatabase, withoutPlans } from '../../planner/sessions.mjs';
+import {
+  findDifferences, openSession, startDatabase, toSessionPath, withoutPlans,
+} from '../../planner/sessions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 import { randomCheckCases } from './random-checks.mjs';
 
@@ -10,6 +13,9 @@ import { randomCheckCases } from './random-checks.mjs';
 // The messages of both sides have to be the same in their order.
 
 const checks = ['PRAGMA integrity_check', 'PRAGMA quick_check', 'PRAGMA integrity_check(2)', 'PRAGMA integrity_check(t)'];
+
+// Where the header of a database has the number of the free pages.
+const FREE_PAGE_COUNT_OFFSET = 36;
 
 // The file with the first place of each of these bytes in the place of others, both in hex.
 const replaceBytes = (file, replacements) =>
@@ -26,7 +32,91 @@ const replaceBytes = (file, replacements) =>
   return replaced;
 };
 
+const repeat = (count, value) => Array.from({ length: count }, () => value);
+
+// Entries of an index that are off by a unit in the last place, with larger ones behind them. The search for one of
+// them looks ten entries back from the one that it compared last.
+const buildImpreciseTopic = (largerCount) => ({
+  name: `eleven entries that are not precise in front of ${largerCount}`,
+  setup: [
+    'CREATE TABLE t(a)',
+    'CREATE INDEX i ON t(a * 0.1)',
+    `INSERT INTO t VALUES ${[...repeat(11, '(3)'), ...repeat(largerCount, '(7)')].join(', ')}`,
+  ],
+  replacements: repeat(11, ['3fd3333333333334', '3fd3333333333333']),
+});
+
+// The count of free pages in the header is wrong. Each view that stands before the schema table in the order of the
+// check changes what sqlite3 looks at beside the trees.
+const buildFreePageTopic = (viewNames) => ({
+  name: `a wrong count of free pages, views: ${viewNames.length}`,
+  setup: [
+    'CREATE TABLE u(a)',
+    'DROP TABLE u',
+    ...viewNames.map((name) => `CREATE VIEW ${name} AS SELECT 1`),
+  ],
+  freePageCount: 99,
+  statements: [...checks, ...['v1', 'sqlite_schema'].map((name) => `PRAGMA integrity_check(${name})`)],
+});
+
+const pragmaValues = [
+  ...['"2024"', "'2024'", "'1'", '"1"', "''", '2', '0', '00000000000002', '2.9', '.5', '1e1', '+2', '-2', '- 2'],
+  ...['0x1', '0X2', '-0x2', '0x0', '0x7fffffff', '0x80000000', '0x100000001', '0x000000000002'],
+  ...['2147483647', '2147483648', '4294967297', '99999999999', '-2147483648', '-99999999999', 'on', 't'],
+];
+
 const topics = [
+  {
+    name: 'every form of a value',
+    setup: ['CREATE TABLE t(a)', 'CREATE TABLE "2024"(a)', 'INSERT INTO t VALUES (NULL), (NULL), (NULL)'],
+    damage: [rewrite('t', 'CREATE TABLE t(a NOT NULL)')],
+    statements: ['integrity_check', 'quick_check', 'foreign_key_check'].flatMap((pragma) =>
+      pragmaValues.flatMap((value) => [`PRAGMA ${pragma}(${value})`, `PRAGMA main.${pragma} = ${value}`])),
+  },
+  {
+    name: 'several damaged databases',
+    setup: ['CREATE TABLE t(a)', 'CREATE TABLE u(a)', 'CREATE TABLE w(a)', 'INSERT INTO t VALUES (NULL), (NULL)'],
+    damage: ["DELETE FROM sqlite_schema WHERE name IN ('u', 'w')", rewrite('t', 'CREATE TABLE t(a NOT NULL)')],
+    copyNames: ['second.db', 'third.db'],
+    statements: [
+      "ATTACH 'second.db' AS second",
+      'CREATE TEMP TABLE x(a)',
+      "ATTACH 'third.db' AS third",
+      ...Array.from({ length: 13 }, (_, i) => `PRAGMA integrity_check(${i + 1})`),
+      ...checks,
+      ...['integrity_check(3)', 'quick_check', 'quick_check(t)'].map((check) => `PRAGMA second.${check}`),
+      'DETACH second',
+      ...[4, 5, 8, 9].map((most) => `PRAGMA quick_check(${most})`),
+    ],
+  },
+  {
+    name: 'a record that cannot be read in front of another database',
+    setup: ['CREATE TABLE t(a)', "INSERT INTO t VALUES (NULL), (x'deadbeef'), (NULL)"],
+    damage: [rewrite('t', 'CREATE TABLE t(a NOT NULL)')],
+    replacements: [['0214deadbeef', '7f14deadbeef']],
+    copyNames: ['second.db'],
+    statements: [
+      "ATTACH 'second.db' AS second",
+      ...checks,
+      'PRAGMA integrity_check(1)',
+      ...['main', 'second', 'temp'].map((schema) => `PRAGMA ${schema}.integrity_check`),
+    ],
+  },
+  ...[[], ['v1'], ['v1', 'v2'], ['v1', 'v2', 'v3']].map(buildFreePageTopic),
+  ...[1, 2, 3, 4].map(buildImpreciseTopic),
+  ...[
+    { form: 'a table with a rowid', table: 'CREATE TABLE t(a, b)' },
+    { form: 'a table without a rowid', table: 'CREATE TABLE t(a, b, PRIMARY KEY (b)) WITHOUT ROWID' },
+  ].map(({ form, table }) => ({
+    name: `an index by a collation that is gone, of ${form}`,
+    setup: [
+      table,
+      'CREATE INDEX i ON t(a)',
+      'CREATE INDEX j ON t(b)',
+      'INSERT INTO t VALUES (1, 2)',
+    ],
+    damage: [rewrite('i', 'CREATE INDEX i ON t(a COLLATE mine)')],
+  })),
   { name: 'a sound database', setup: ['CREATE TABLE t(a, b)', 'CREATE INDEX i ON t(a)', 'INSERT INTO t VALUES (1, 2)'] },
   {
     name: 'NULL under a NOT NULL that came later',
@@ -289,10 +379,18 @@ const foreignKeyTopics = [
 
 const checkDamagedDatabase = async (bench, topic, { encoding }) =>
 {
-  const { setup, damage = [], replacements = [], statements = checks } = topic;
+  const { setup, damage = [], replacements = [], freePageCount, copyNames = [], statements = checks } = topic;
   const session = await openSession(bench, 'planner');
   await startDatabase(session, { encoding: encoding, setup: setup });
   const file = replaceBytes(await loadDamagedFile(session, damage), replacements);
+
+  if (freePageCount !== undefined)
+  {
+    file.writeUInt32BE(freePageCount, FREE_PAGE_COUNT_OFFSET);
+  }
+
+  // Both programs attach these and only read them.
+  await Promise.all(copyNames.map((name) => writeFile(toSessionPath(bench, name), file)));
   assert.equal(await openDamagedFile(session, file), 'ok');
   expectNoDifferences(await findDifferences(session, withoutPlans(statements)));
 };

@@ -79,7 +79,8 @@ println!("{:?}", first_values(&mut machine, program));
 Values. A value is the `Value` or `ValueRef` of `sqlite_format`; every call takes the encoding of its texts:
 
 - `Affinity` with `apply_affinity`, what a column does to a value, and `cast`, what `CAST` does. `StrictType::take`
-  is the check of a column of a `STRICT` table. `ValueType::of` is `typeof`.
+  is the check of a column of a `STRICT` table, and `StrictType::stored_types` the types that its records hold.
+  `ValueType::of` is `typeof`, and `ValueType::name` the word that it answers.
 - `integer_of`, `real_of`, `number_of`, `text_of`, and `truth_of` read a value as another type without a change of it,
   and `whole_number_of` reads a text as a number where it is one as a whole. `Number::into_value` makes a value of what
   `number_of` answers.
