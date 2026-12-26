@@ -107,7 +107,8 @@ Programs:
 - An `Instruction` has a field for each operand, and its comment names the opcode of SQLite it does the work of.
 - `Program::explain` gives an `ExplainLine` for each instruction, whose `Display` is a line for EXPLAIN.
   It makes each when it is asked for, since all of them can take far more memory than the program.
-- `Program::instruction_count` tells about how large a program is, for whoever keeps programs.
+- `Program::instruction_count` tells how many instructions a program has, and `Program::byte_count` about how many bytes
+  it takes with what it owns, for whoever keeps programs.
 
 The machine:
 
@@ -117,15 +118,16 @@ The machine:
   later.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
-  Several statements can step in turns.
+  Several statements can step in turns. `run_each` runs one to its end at once, hands out each row, and forgets it.
 - `set_progress_hook` asks after each so many instructions whether to go on. Nothing else stops a program that never
   ends.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`. `is_in_transaction` answers whether a
   transaction begun by hand is open, and `set_defer_foreign_keys` is the pragma of that name, which
   `defers_foreign_keys` reads.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
-- `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`. The error itself says what the
-  machine met and names nothing of the database: the text of SQLite for the person who wrote the statement is `message`.
+- `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
+  of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: the text
+  of SQLite for the person who wrote the statement is `message`.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
@@ -228,6 +230,12 @@ a part of a module or what the machine lends to one.
   - each database of the program that connected a virtual table, where that is undone: the schema holds a handle then
     that has ended;
   - the database for whose cookie a program was refused, since another connection changed its schema.
+- A schema that the `SqlCompiler` read within the statement, by `Instruction::ReadSchema`, is not among them: the
+  compiler has it already. It is once a later change follows, or the change that was read is undone.
+- `ReadSchema` stands behind the last row and the cookie of a change. A schema that the compiler cannot read, or that is
+  past its limits, is the failure of the statement, which undoes the change as after any other failure. So no statement
+  leaves a schema behind that its connection cannot read. In a machine without a compiler the instruction does nothing,
+  and `take_changed_schemas` names the database.
 
   A program that changes the rows of a schema and writes no cookie counts as little as an `UPDATE sqlite_schema` does in
   SQLite, which goes on with the schema it read. Only what undoes such a change counts, since the schema may have been
@@ -296,8 +304,8 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `set_last_insert_rowid`.
 - **A schema that changes within the statement.** The statement changes it, and so do the nested programs of `create`,
   `rename`, and `destroy`. Before the machine asks the compiler for the next program, it names it the databases whose
-  schema changed since, or where a change was undone, by `SqlCompiler::forget_schemas`. The others are as they were, so
-  a program over one database needs no lock on another one.
+  schema changed since, or where a change was undone, by `SqlCompiler::forget_schemas`. The others are as they were, or
+  the compiler read them by a `ReadSchema`, so a program over one database needs no lock on another one.
 - **A change of a schema counts once the statement is through with it**: as it writes a schema cookie, before a
   `VirtualCreate`, a `VirtualRename`, or a `VirtualDestroy`, whose modules run statements over the new schema, and as it
   ends. Until then the rows need not make a schema. `CREATE TABLE … AS SELECT` reserves the row of its table before it
@@ -347,6 +355,11 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   way to a new one.
 - **It reads the schemas again that `forget_schemas` names**, whatever their cookies say. `rename` and `destroy` run
   when the statement around has changed rows of the schema and not set the cookie yet.
+- **It reads a schema at once in `read_schema`**, by statements within the one that changed it, and answers what is
+  wrong with it. `SchemaRead` says whether the statement added rows alone or changed some that were there, which matters
+  where SQLite turns a setting off as it reads the whole, and whether the statement is nested in another one, whose
+  calls have used a part of the stack. A module whose `create` makes tables of its own is called behind the read of the
+  row of its own table.
 - **It keeps no shadow table from the text**, though the connection is in defensive mode. SQLite does so only while no
   statement runs, `sqlite3ReadOnlyShadowTables` in `build.c`, and a module writes its own within one. Whatever else
   defensive mode refuses stays refused, such as a change of the schema table. A compiler over `sqlite_schema` sets

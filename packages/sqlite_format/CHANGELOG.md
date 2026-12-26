@@ -14,6 +14,10 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
   - `Value::from` takes the integers that an `i64` always holds, a `bool`, an `f64`, texts, bytes, and an `Option` of any
     of these.
   - The `Default` of `NewDatabase` is what SQLite starts with: pages of 4096 bytes, UTF-8, and no auto-vacuum.
+- bring a value from one encoding into another (#62)
+  - `Value::into_encoding` brings a text of UTF-8 into the encoding of a database, and `Value::into_utf8` one of a
+    database into UTF-8, without a copy where it is in that already. `Value::byte_count` tells how long a text or a blob
+    is.
 - plan by the samples of sqlite_stat4 (#68)
   - `KeyOrder::compare_damaged_record` and `read_damaged_value` read a record that can be damaged, such as one of these
     samples, as SQLite does: each fault counts for something, and none is an error.

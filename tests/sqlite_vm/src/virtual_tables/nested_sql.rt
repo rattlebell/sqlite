@@ -6,18 +6,19 @@ use std::sync::{Arc, Mutex};
 use rattlebell__sqlite_format::TextEncoding;
 use rattlebell__sqlite_vm::{
     CallError, ColumnDeclaration, ConflictClause, ConstraintKind, DatabaseId, DatabaseUse, HostStatement, Instruction,
-    Program, ProgramBuilder, SqlCompiler, StatementId, Step, TableDeclaration, TextSettings, VmError,
+    Program, ProgramBuilder, SchemaRead, SchemaRowUse, SqlCompiler, StatementId, Step, TableDeclaration, TextSettings,
+    VmError,
 };
 use sqlite_test_support::lawful;
 
 use super::bench::{insert, notes_handle, push_insert_note, rows_of_notes, scanning, Bench, Variants};
 use super::notes::{cookie_within, Notes};
 use crate::journal::Journal;
-use crate::stored_table::{push_inserts, schema_table};
+use crate::stored_table::{push_inserts, rowids, schema_table};
 use crate::support::{
-    begin, build_program, connecting, define_main, define_with_parameters, integer, load_one, push_emit,
-    push_emit_value, push_fail, push_next_cookie, roll_back, run_nested, text, Rows, ABORT, BROKEN, MAIN, NULL,
-    READING, TEMPORARY, WRITING,
+    begin, build_program, connecting, define_main, define_with_parameters, execute, integer, load_one, push_emit,
+    push_emit_value, push_fail, push_next_cookie, roll_back, run_nested, savepoint, text, Rows, ABORT, BROKEN, MAIN,
+    NULL, READING, TEMPORARY, WRITING,
 };
 
 pub fn run(variants: &mut Variants) {
@@ -27,6 +28,8 @@ pub fn run(variants: &mut Variants) {
     check_a_text_whose_schema_changed(variants);
     check_a_schema_that_the_statement_changes(variants);
     check_a_failure_within_a_change(variants);
+    check_a_schema_that_is_read_within_its_statement(variants);
+    check_a_schema_that_cannot_be_read(variants);
     check_a_handle_that_a_rollback_ended(variants);
     check_a_change_that_was_undone(variants);
     check_a_text_that_stays_outdated(variants);
@@ -36,6 +39,8 @@ pub fn run(variants: &mut Variants) {
     check_a_failure_that_a_compiler_passes_over(variants);
     assert_eq!(TextSettings::default(), PLAIN);
     assert!(lawful::holds_laws(&OVER_STORED, &OVER_STORED, &PLAIN));
+    let read = |is_nested| SchemaRead { database: MAIN, rows: SchemaRowUse::New, is_nested };
+    assert!(lawful::holds_laws(&read(false), &read(false), &read(true)));
 }
 
 /// The settings of a plain statement.
@@ -75,6 +80,13 @@ impl SqlCompiler for CookieCompiler {
         Ok(TableDeclaration::new(vec![ColumnDeclaration::new(create_table)])?)
     }
 
+    fn read_schema(&self, read: SchemaRead, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        let cookie = cookie_within(host)?;
+        let depth = if read.is_nested { " within another statement" } else { "" };
+        self.journal.note(format!("read {:?} of {}{} at {}", read.rows, read.database.number(), depth, cookie));
+        Ok(())
+    }
+
     fn forget_schemas(&self, databases: &[DatabaseId]) {
         self.journal.note(forgotten(databases));
     }
@@ -99,6 +111,10 @@ where
 
     fn read_declaration(&self, _: &str) -> Result<TableDeclaration, CallError> {
         Err(CallError::failed("no declaration"))
+    }
+
+    fn read_schema(&self, _: SchemaRead, _: &mut dyn HostStatement) -> Result<(), CallError> {
+        Ok(())
     }
 
     fn forget_schemas(&self, _: &[DatabaseId]) {}
@@ -187,6 +203,109 @@ fn check_a_machine_without_a_compiler(variants: &mut Variants) {
     });
     let message = "the machine has no compiler for sql within a statement".to_string();
     assert_eq!(bench.failure_of(insert(&table, &[1])), (VmError::NoSqlCompiler, message));
+
+    // Nobody reads the schema that a statement changed, so the connection hears of the change.
+    bench.execute(changing_schema(1, SchemaRowUse::New));
+    assert_eq!(bench.machine.take_changed_schemas(), [MAIN]);
+}
+
+/// Puts a row into the schema of the main database, and has that read.
+fn changing_schema(rowid: i64, rows: SchemaRowUse) -> Arc<Program> {
+    build_program(&[WRITING], |routine| {
+        push_inserts(routine, schema_table(MAIN), &[rowid]);
+        push_next_cookie(routine);
+        routine.push(Instruction::ReadSchema { database: MAIN, rows });
+    })
+}
+
+/// A schema that the compiler read within the statement is news to nobody, until a further change follows or an undoing
+/// takes back what was read.
+fn check_a_schema_that_is_read_within_its_statement(variants: &mut Variants) {
+    let (mut bench, journal) = bench_telling_cookies(variants);
+    let table = bench.create("a");
+    let nothing: [DatabaseId; 0] = [];
+    let prepare = |host: &mut dyn HostStatement| host.prepare_sql("q", PLAIN, Vec::new()).map(|_| ());
+
+    bench.execute(changing_schema(100, SchemaRowUse::New));
+    assert_eq!(bench.machine.take_changed_schemas(), nothing);
+    bench.journal.plan("a insert 1", prepare);
+    bench.execute(insert(&table, &[1]));
+    assert_eq!(journal.take_calls(), ["read New of 0 at 2", "compile q at 2"]);
+
+    // One level deeper, as for the tables that a module makes for itself.
+    bench.journal.plan("a insert 2", move |host| {
+        run_nested(host, changing_schema(101, SchemaRowUse::All), Vec::new())?;
+        prepare(host)
+    });
+    bench.execute(insert(&table, &[2]));
+    assert_eq!(journal.take_calls(), ["read All of 0 within another statement at 3", "compile q at 3"]);
+    assert_eq!(bench.machine.take_changed_schemas(), nothing);
+
+    // A change behind the read is one again.
+    bench.journal.plan("a insert 3", move |host| {
+        run_nested(host, changing_schema(102, SchemaRowUse::New), Vec::new())?;
+        change_schema(host);
+        prepare(host)
+    });
+    bench.execute(insert(&table, &[3]));
+    let expected = ["read New of 0 within another statement at 4", "forget [0]", "compile q at 5"];
+    assert_eq!(journal.take_calls(), expected);
+    assert_eq!(bench.machine.take_changed_schemas(), [MAIN]);
+
+    begin(&mut bench.machine);
+    bench.execute(changing_schema(103, SchemaRowUse::New));
+    assert_eq!(bench.machine.take_changed_schemas(), nothing);
+    roll_back(&mut bench.machine);
+    assert_eq!(bench.machine.take_changed_schemas(), [MAIN]);
+}
+
+/// A compiler that takes no schema.
+struct RefusingCompiler;
+
+impl SqlCompiler for RefusingCompiler {
+    fn compile(&self, _: &str, _: TextSettings, _: &mut dyn HostStatement) -> Result<Arc<Program>, CallError> {
+        Err(CallError::failed("no text"))
+    }
+
+    fn read_schema(&self, _: SchemaRead, _: &mut dyn HostStatement) -> Result<(), CallError> {
+        Err(CallError { error: VmError::TooManySchemaObjects, text: Some("no room for it".to_string()) })
+    }
+
+    fn forget_schemas(&self, _: &[DatabaseId]) {}
+}
+
+/// A schema that cannot be read fails the statement that changed it, which leaves the rows and the cookie as they were.
+/// A transaction begun by hand goes on.
+fn check_a_schema_that_cannot_be_read(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    bench.machine.set_sql_compiler(Arc::new(RefusingCompiler));
+    let expected = (VmError::TooManySchemaObjects, "no room for it".to_string());
+    let schema = |bench: &mut Bench<'_>| {
+        // It is refused where the schema has another cookie.
+        execute(&mut bench.machine, build_program(&[use_of(0)], |_| {})).unwrap();
+        rowids(&mut bench.machine, schema_table(MAIN))
+    };
+    let nothing: [i64; 0] = [];
+
+    assert_eq!(bench.failure_of(changing_schema(1, SchemaRowUse::New)), expected);
+    assert_eq!(schema(&mut bench), nothing);
+    assert_eq!(bench.machine.take_changed_schemas(), [MAIN]);
+    for is_under_savepoint in [false, true] {
+        begin(&mut bench.machine);
+        if is_under_savepoint {
+            savepoint(&mut bench.machine, "a");
+        }
+        // As an `UPDATE sqlite_schema`, which stays.
+        let kept = build_program(&[WRITING], |routine| push_inserts(routine, schema_table(MAIN), &[5]));
+        bench.execute(kept);
+        assert_eq!(bench.failure_of(changing_schema(6, SchemaRowUse::New)), expected);
+        assert!(bench.machine.is_in_transaction());
+        assert_eq!(schema(&mut bench), [5]);
+        assert_eq!(bench.machine.take_changed_schemas(), [MAIN]);
+        roll_back(&mut bench.machine);
+        assert_eq!(schema(&mut bench), nothing);
+        bench.machine.take_changed_schemas();
+    }
 }
 
 /// What a module declares by SQL is up to the compiler, which reads no schema for it.
@@ -310,6 +429,10 @@ impl SqlCompiler for ScanCompiler {
 
     fn read_declaration(&self, _: &str) -> Result<TableDeclaration, CallError> {
         Err(CallError::failed("no declaration"))
+    }
+
+    fn read_schema(&self, _: SchemaRead, _: &mut dyn HostStatement) -> Result<(), CallError> {
+        Ok(())
     }
 
     fn forget_schemas(&self, databases: &[DatabaseId]) {

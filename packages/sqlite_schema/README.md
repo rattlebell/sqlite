@@ -227,8 +227,8 @@ the call, and can go to another thread. A connection that changes its functions 
   the text and for the views and triggers that the text uses, and not for a text that SQLite reads for itself: one that
   ALTER TABLE rewrites, the rows of a schema, and a view whose columns `table_list` counts.
 - `is_within_statement` says that the statement runs within another one, as the SQL of a virtual table does. "Protection"
-  says what that changes. A schema that is read while a statement runs takes `true` too: behind the plan that the
-  statement carried out, and for ATTACH.
+  says what that changes. A schema that is read while a statement runs takes `true` too: at the end of the
+  CREATE or the ALTER TABLE that changed it, and for ATTACH.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
