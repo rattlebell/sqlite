@@ -1,0 +1,156 @@
+import { createPlannerCases } from '../../planner/sessions.mjs';
+
+// Queries and changes that read a virtual column over an index which holds the column, or what it is computed from.
+// SQLite never reads the column out of the entry by its place. It computes the expression of the column, and finds that
+// or a part of it among what the index holds, but not for every type, in every loop, or for a change.
+// sqlite3IndexedExprLookup in expr.c. JSON shows which of them it was, because an entry keeps no subtype.
+
+const rows = "VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z'), (4, 1, NULL)";
+
+const buildTable = ({ name, columns, key = null, filter = '', option = '' }) => [
+  `CREATE TABLE ${name}(k INT PRIMARY KEY, b, c, ${columns}) ${option}`,
+  `INSERT INTO ${name} ${rows}`,
+  ...(key === null ? [] : [`CREATE INDEX ${name}_i ON ${name}(${key}) ${filter}`]),
+];
+
+// Without a key, SQLite fills an index of its own for a join. An index with a filter holds each row, so that only what
+// the entry has to give differs.
+const tables = [
+  { name: 'held', columns: 'g AS (json_quote(c))', key: 'b, g' },
+  { name: 'computed', columns: 'g AS (json_quote(c))', key: 'b, json_quote(c)' },
+  { name: 'typed', columns: 'g TEXT AS (json_quote(c))', key: 'b, g' },
+  { name: 'covered', columns: 'g TEXT AS (json_quote(c))', key: 'b, c, g' },
+  { name: 'computed_beside', columns: 'g TEXT AS (json_quote(c))', key: 'b, json_quote(c), c' },
+  { name: 'filtered', columns: 'g AS (json_quote(c))', key: 'b, g', filter: 'WHERE k > 0' },
+  { name: 'collated', columns: 'g AS (json_quote(c) COLLATE nocase)', key: 'b, g' },
+  { name: 'marked', columns: 'g AS (likely(json_quote(c)))', key: 'b, g' },
+  { name: 'constant', columns: "g AS (json_array(json_quote('a')))", key: 'b, g' },
+  { name: 'nested', columns: 'e AS (json_quote(c)), g AS (json_array(e, json_quote(c)))', key: 'b, json_quote(c)' },
+  { name: 'nested_held', columns: 'e AS (json_quote(c)), g AS (json_array(e, json_quote(c)))', key: 'b, e' },
+  { name: 'keyed', columns: 'g AS (json_quote(c))', key: 'b, g', option: 'WITHOUT ROWID' },
+  { name: 'stored', columns: 'g AS (json_quote(c)) STORED', key: 'b, g' },
+  { name: 'bare', columns: 'g AS (json_quote(c))' },
+];
+
+const setup = ['CREATE TABLE o(n)', 'INSERT INTO o VALUES (1), (7), (1), (NULL), (2)', ...tables.flatMap(buildTable)];
+
+const values = ['g', 'json_quote(c)'];
+
+// Each value with the text it has as a string of JSON and as JSON itself.
+const conditions = values.flatMap((value) => [
+  `json_array(${value}) <> 'q'`,
+  ...['["x"]', '["\\"x\\""]', '[null]', '["null"]'].map((text) => `json_array(${value}) = '${text}'`),
+]);
+
+const sources = tables.map(({ name, key = null }) => ({
+  name: name,
+  source: key === null ? name : `${name} INDEXED BY ${name}_i`,
+}));
+
+const queries = sources.flatMap(({ name, source }) => [
+  ...values.flatMap((value) => [
+    `SELECT json_array(${value}) FROM ${source} WHERE b = 1`,
+    `SELECT json_array(${value}), c FROM ${source} WHERE b = 1`,
+    `SELECT ${value}, ${value} || 'z' FROM ${source} WHERE b = 1`,
+    `SELECT json_array(${value}) FROM ${source} WHERE b = 1 ORDER BY ${value}`,
+    `SELECT json_array(${value}) FROM ${source} WHERE b = 1 ORDER BY ${value} DESC, c`,
+    `SELECT json_group_array(${value}) FROM ${source} WHERE b = 1`,
+    `SELECT json_group_array(${value} ORDER BY ${value}) FROM ${source} WHERE b = 1`,
+    `SELECT json_group_array(DISTINCT ${value} ORDER BY ${value}) FROM ${source} WHERE b = 1`,
+    `SELECT json_group_array(${value}) FROM ${source} WHERE b >= 1 GROUP BY b`,
+    ...values.map((group) => `SELECT json_array(${value}), count(*) FROM ${source} WHERE b = 1 GROUP BY ${group}`),
+    `SELECT DISTINCT json_array(${value}) FROM ${source} WHERE b = 1`,
+    `SELECT json_array(${value}) FROM ${source} WHERE b IN (2, 3) ORDER BY b DESC`,
+    `SELECT json_array(${value}) FROM ${name} WHERE b = 1 OR b = 2`,
+  ]),
+  ...conditions.flatMap((condition) => [
+    `SELECT g FROM ${source} WHERE b = 1 AND ${condition}`,
+    `SELECT count(*) FROM ${source} WHERE b = 1 AND ${condition}`,
+    `SELECT g FROM ${name} WHERE (b = 1 AND ${condition}) OR (b = 2 AND ${condition})`,
+  ]),
+]);
+
+const joins = sources.flatMap(({ source }) => ['JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN'].flatMap((join) => [
+  ...values.flatMap((value) => [
+    `SELECT json_array(${value}), n FROM o ${join} ${source} ON b = n`,
+    `SELECT json_array(${value}), c, n FROM o ${join} ${source} ON b = n`,
+    `SELECT json_group_array(${value} ORDER BY ${value}) FROM o ${join} ${source} ON b = n`,
+  ]),
+  ...conditions.flatMap((condition) => [
+    `SELECT g, n FROM o ${join} ${source} ON b = n AND ${condition}`,
+    `SELECT g, n FROM o ${join} ${source} ON b = n WHERE ${condition}`,
+  ]),
+]));
+
+// What a statement changes stays for the next one.
+const changes = tables.flatMap(({ name }) => conditions.flatMap((condition) => [
+  `UPDATE ${name} SET c = c || 'n' WHERE b = 1 AND ${condition}; SELECT * FROM ${name}`,
+  `UPDATE ${name} SET b = b + 1 WHERE b = 2 AND ${condition} RETURNING json_array(g), json_array(json_quote(c))`,
+  `UPDATE ${name} SET c = json_array(g) WHERE b = 3 AND ${condition}; SELECT * FROM ${name}`,
+  `DELETE FROM ${name} WHERE b = 1 AND ${condition} RETURNING json_array(g), json_array(json_quote(c))`,
+  `REPLACE INTO ${name} ${rows}; SELECT * FROM ${name}`,
+  `DELETE FROM ${name} WHERE b = 1 AND ${condition}; SELECT * FROM ${name}`,
+  `REPLACE INTO ${name} ${rows}; SELECT * FROM ${name}`,
+]));
+
+const typedColumns = [
+  'INT AS (c)', 'AS (c)', 'TEXT AS (+c)', 'REAL AS (c + 1)', 'INT AS (c + 1)', 'AS (c + 1)',
+  'NUMERIC AS (CAST(c AS NUMERIC))', 'REAL AS (CAST(c AS REAL))', 'INT AS (CAST(c AS REAL))',
+  "AS (coalesce(c, 'none'))",
+];
+
+const typedReads = ['c', '+c', 'c + 1', 'CAST(c AS NUMERIC)', 'CAST(c AS REAL)', "coalesce(c, 'none')", 'g'];
+
+// An index holds what the type of the column made of the value.
+const types = {
+  name: 'virtual columns of each type and what they are computed from',
+  setup: [
+    'CREATE TABLE o(n)',
+    'INSERT INTO o VALUES (1), (7), (1), (NULL)',
+    ...typedColumns.flatMap((column, place) => [
+      `CREATE TABLE t${place}(b, c, g ${column})`,
+      `INSERT INTO t${place} VALUES (1, 5), (1, '7'), (2, 2.5), (1, 9007199254740993.0), (3, 'x'), (1, NULL)`,
+      `CREATE INDEX i${place} ON t${place}(b, g)`,
+    ]),
+  ],
+  statements: typedColumns.flatMap((_, place) => typedReads.flatMap((read) => [
+    `SELECT ${read}, typeof(${read}) FROM t${place} INDEXED BY i${place} WHERE b = 1`,
+    `SELECT ${read}, typeof(${read}), g, typeof(g) FROM t${place} INDEXED BY i${place} WHERE b = 1`,
+    `SELECT max(${read}), min(g) FROM t${place} INDEXED BY i${place} WHERE b = 1`,
+    `SELECT c FROM t${place} INDEXED BY i${place} WHERE b = 1 AND ${read} > 5`,
+    `SELECT ${read}, g, n FROM o LEFT JOIN t${place} INDEXED BY i${place} ON b = n`,
+    `SELECT ${read}, g, n FROM o FULL JOIN t${place} INDEXED BY i${place} ON b = n`,
+  ])),
+};
+
+// The text is a real for the type of the column, and the entry holds that real. Where a query reads the entry, SQLite
+// makes the real one of the column once more, which is an integer. sqlite3VdbeIntegerAffinity in vdbemem.c.
+const convertedTwice = {
+  name: 'virtual columns out of an entry',
+  setup: [
+    'CREATE TABLE i(a, c INTEGER AS (a))',
+    'CREATE TABLE t(a, c TEXT AS (a))',
+    'CREATE TABLE r(a, c REAL AS (a))',
+    'CREATE TABLE s(a ANY, c INTEGER AS (a)) STRICT',
+    ...['i', 't', 'r', 's'].flatMap((name) => [
+      `CREATE INDEX ${name}c ON ${name}(c)`,
+      `INSERT INTO ${name} VALUES (1), ('2.0'), (NULL)`,
+    ]),
+    ...['i', 't', 'r'].map((name) => `INSERT INTO ${name} VALUES ('-9223372036854775808.0')`),
+  ],
+  statements: ['i', 't', 'r', 's'].flatMap((name) => [
+    `SELECT * FROM ${name}`,
+    `SELECT c, typeof(c) FROM ${name} ORDER BY c`,
+    `SELECT * FROM ${name} ORDER BY c`,
+    `SELECT c FROM ${name} WHERE c < 2`,
+    `SELECT i.a, ${name}.c FROM i LEFT JOIN ${name} ON ${name}.c = i.c + 1`,
+  ]),
+};
+
+export const plannerVirtualColumnCases = createPlannerCases([
+  { name: 'virtual columns of an index in a query', setup: setup, statements: queries },
+  { name: 'virtual columns of an index in a join', setup: setup, statements: joins },
+  { name: 'virtual columns of an index in a change', setup: setup, statements: changes },
+  types,
+  convertedTwice,
+]);

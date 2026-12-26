@@ -10,14 +10,16 @@ mod unmatched;
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_schema::{keeps_left, BoundExpression, BoundSelect, BoundTable, IndexPosition, Numbering};
+use rattlebell__sqlite_schema::{
+    keeps_left, BoundExpression, BoundSelect, BoundTable, ColumnIndex, IndexPosition, Numbering,
+};
 
 use crate::access::candidates::automatic::automatic_index;
 use crate::access::candidates::coverage::{applied_filter, is_covered, Coverage};
 use crate::access::candidates::partial::fixed_columns;
 use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice, TreeColumn};
 use crate::access::candidates::{Approach, Candidate};
-use crate::access::entry::{computed_entry, read_entry, OpenLoops, OuterLoops};
+use crate::access::entry::{computed_entry, read_entry, EntryKnowledge, OpenLoops, OuterLoops};
 use crate::access::place::key::{PlacedKey, PlacedValues};
 use crate::access::place::settled::SettledTerms;
 use crate::access::solver::filters::can_filter_key;
@@ -118,10 +120,12 @@ fn place_loops(
         for (inner, _) in inner.filter(|(_, filter)| filter.is_some_and(|places| places.asked_at == level)) {
             settled.settle_key_ahead(inner);
         }
-        let mut placed = ChosenLoop { chosen, searched, way, level, outer }.place(settled, numbering)?;
+        let chosen_loop = ChosenLoop { chosen, searched, way, level, outer };
+        let is_open = chosen_loop.is_open();
+        let mut placed = chosen_loop.place(settled, numbering)?;
         placed.missed = chosen.loop_behind_miss(level, settled);
         placed.ends_if_empty = ends_if_empty(&placed, loops.levels());
-        loops.push(placed, way.coverage == Coverage::Expressions && !searched.source.keeps_unmatched());
+        loops.push(placed, is_open);
     }
     Ok(loops)
 }
@@ -199,7 +203,7 @@ impl ChosenLoop<'_> {
                 (AccessPath::Index(Box::new(path)), checks)
             }
         };
-        let entry = path.index_path().and_then(|path| path.entry.as_ref());
+        let entry = path.index_path().and_then(|path| path.entry.as_deref());
         checks.extend(self.read_checks(settled.take_transitive(self.way.place)?, entry)?);
         // The loops for the sides of an OR find the matches alone, and that around them goes on without one.
         let is_for_side = matches!(self.chosen.search.purpose, LoopPurpose::Side);
@@ -271,7 +275,7 @@ impl ChosenLoop<'_> {
         };
         let PlacedLoops { loops, waits_for_sources } = choose_loops(search, Some(&self.outer), numbering)?;
         // The loop is not open: its index gives its columns alone.
-        Ok((loops.settle(std::iter::empty()), waits_for_sources))
+        Ok((loops.settle(std::iter::empty())?, waits_for_sources))
     }
 
     /// The one tree that the loop goes over.
@@ -287,6 +291,24 @@ impl ChosenLoop<'_> {
     /// `WHERE_OR_SUBCLAUSE` and `WHERE_RIGHT_JOIN` in `sqliteInt.h`.
     fn is_for_other_loop(&self) -> bool {
         matches!(self.chosen.search.purpose, LoopPurpose::Side | LoopPurpose::Unmatched)
+    }
+
+    /// Whether only `OpenLoops::settle` can tell if the entries of the index stand in for the rows. SQLite takes a
+    /// virtual column that the index has for one that is read there, also where it computes the column from others, and
+    /// then ends the statement by `internal query planner error` if the index lacks one of those.
+    fn is_open(&self) -> bool {
+        let source = self.searched.source;
+        let is_virtual = |column: &ColumnIndex| {
+            source.table.table.columns.get(column.position()).is_some_and(|column| !column.is_stored())
+        };
+        let is_query = matches!(self.chosen.search.purpose, LoopPurpose::Query { .. });
+        let has_filter = self.filter_places().is_some();
+        let can_be_open = match self.way.coverage {
+            Coverage::Expressions => true,
+            Coverage::Entries => is_query && !has_filter && source.named_columns.iter().any(is_virtual),
+            Coverage::Rows | Coverage::Condition => false,
+        };
+        can_be_open && !source.keeps_unmatched() && matches!(self.way.approach, Approach::Tree(TreeChoice::Index(_)))
     }
 
     /// The way over an index, with what is left to check once the loop stands on a row.
@@ -315,26 +337,36 @@ impl ChosenLoop<'_> {
             Coverage::Entries if changes_in_place && table.table.has_rowid() => EntryCoverage::Rows,
             // Beside a Bloom filter SQLite goes to the row whatever the entry holds, and for a RIGHT JOIN too.
             Coverage::Entries if (has_filter || source.keeps_unmatched()) && !is_own_tree => EntryCoverage::Rows,
+            // `OpenLoops::settle` may still find that nothing is read of the rows.
+            Coverage::Entries if self.is_open() && !is_own_tree => EntryCoverage::Rows,
             Coverage::Entries => EntryCoverage::Entries,
             // It says so for a RIGHT JOIN all the same.
             Coverage::Expressions if source.keeps_unmatched() => EntryCoverage::Entries,
-            // `OpenLoops::settle` may still find that nothing is read of the rows.
             Coverage::Rows | Coverage::Condition | Coverage::Expressions => EntryCoverage::Rows,
         };
         // An index that is changed at the same time gives its columns alone, as SQLite has it, and so does one that
         // finds rows for another loop.
         let gives_columns_alone = changes_in_place || self.is_for_other_loop();
-        let entry = if gives_columns_alone { None } else { computed_entry(bound, numbering)? };
+        let entry = if gives_columns_alone { None } else { computed_entry(table, bound, numbering)? };
         // The last pass of a RIGHT JOIN has rows that the filter leaves out.
         let tells_columns = !gives_columns_alone && !source.keeps_unmatched();
         let fixed_columns = tree.filter.filter(|_| tells_columns).map(|filter| fixed_columns(table, filter));
+        let fixed_columns = fixed_columns.unwrap_or_default();
         // An index that is the row covers it beside a filter too, but what the index holds is still checked first.
         let has_entry_checks = coverage != EntryCoverage::Entries || is_read_in_table || has_filter;
         let covered = settled.take_checks_of_entry(|term| has_entry_checks && is_covered(term, tree, source));
-        let covered = self.read_checks(covered, entry.as_ref())?;
+        let mut entry_checks = self.read_checks(covered, entry.as_deref())?;
+        let knowledge = EntryKnowledge {
+            table,
+            index: &bound.index,
+            entry: entry.as_deref(),
+            fixed_columns: fixed_columns.iter().map(|fixed| fixed.column).collect(),
+            can_lack_row: false,
+        };
         // Where the entry is the row, what reads no computed column still goes first.
-        let (entry_checks, mut checks) = if is_own_tree { (Vec::new(), covered) } else { (covered, Vec::new()) };
-        checks.extend(self.read_checks(settled.take_checks(), entry.as_ref())?);
+        let answered_count = if is_own_tree { 0 } else { knowledge.count_answered(&entry_checks, source.id)? };
+        let mut checks = entry_checks.split_off(answered_count);
+        checks.extend(self.read_checks(settled.take_checks(), entry.as_deref())?);
         let is_one_entry = way.is_one_row || is_one_entry(&equalities, tree) && !way.has_nulls_apart;
         let has_range = lower.is_some() || upper.is_some();
         let second_pass = if is_of_pattern {
@@ -350,7 +382,7 @@ impl ChosenLoop<'_> {
             coverage,
             reads_row: is_change || has_entry_checks && !is_own_tree,
             entry_checks,
-            fixed_columns: fixed_columns.unwrap_or_default(),
+            fixed_columns,
             entry,
             skipped_count: way.skipped_count,
             equalities,

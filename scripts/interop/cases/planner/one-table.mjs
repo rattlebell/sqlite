@@ -554,30 +554,6 @@ const failing = {
   ]),
 };
 
-// The text is a real for the type of the column, and the entry holds that real. Where a query reads the entry, SQLite
-// makes the real one of the column once more, which is an integer. sqlite3VdbeIntegerAffinity in vdbemem.c.
-const convertedTwice = {
-  name: 'virtual columns out of an entry',
-  setup: [
-    'CREATE TABLE i(a, c INTEGER AS (a))',
-    'CREATE TABLE t(a, c TEXT AS (a))',
-    'CREATE TABLE r(a, c REAL AS (a))',
-    'CREATE TABLE s(a ANY, c INTEGER AS (a)) STRICT',
-    ...['i', 't', 'r', 's'].flatMap((name) => [
-      `CREATE INDEX ${name}c ON ${name}(c)`,
-      `INSERT INTO ${name} VALUES (1), ('2.0'), (NULL)`,
-    ]),
-    ...['i', 't', 'r'].map((name) => `INSERT INTO ${name} VALUES ('-9223372036854775808.0')`),
-  ],
-  statements: ['i', 't', 'r', 's'].flatMap((name) => [
-    `SELECT * FROM ${name}`,
-    `SELECT c, typeof(c) FROM ${name} ORDER BY c`,
-    `SELECT * FROM ${name} ORDER BY c`,
-    `SELECT c FROM ${name} WHERE c < 2`,
-    `SELECT i.a, ${name}.c FROM i LEFT JOIN ${name} ON ${name}.c = i.c + 1`,
-  ]),
-};
-
 // SQLite walks the left spine of a filter to find which terms it makes true, so what nests to the right stays a column
 // to read. whereTermImpliedByPartialIndex in where.c.
 const nestedFilters = {
@@ -751,8 +727,7 @@ const markedConditions = {
 
 const topics = [
   rowids, indexed, ranges, orders, coverings, expressions, marks, keyed, ...statistics, impossible, failing,
-  convertedTwice, nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, untrue, rowidsBehindKeys,
-  markedConditions,
+  nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, untrue, rowidsBehindKeys, markedConditions,
 ];
 
 export const plannerOneTableCases = createPlannerCases(topics);

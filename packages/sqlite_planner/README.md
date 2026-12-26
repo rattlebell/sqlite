@@ -271,9 +271,12 @@ but rows without ORDER BY can come in another order:
   counts as a value that is not known, so another way to the rows can be chosen. An index whose samples stand under two
   names, its own and that of its table WITHOUT ROWID, has all of them here, and in SQLite as many as the first name has.
   No ANALYZE writes such rows.
-- **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
-  `internal query planner error`. This package answers them, and also those over a partial index whose filter compares
-  rows, such as `WHERE (a, b) = (1, 2)`, where SQLite fails in the same way if the index lacks one of the columns.
+- **A virtual column that an index holds.** SQLite computes the expression of such a column and looks for it in the
+  index. It does not find it where the column makes another value of it, as a REAL column over a CAST to INT does, or
+  hides its type behind a COLLATE, or has the type ANY in a STRICT table. It has planned the index as covering all the
+  same, so if that lacks what the column is computed from, SQLite ends the query by `internal query planner error`.
+  This package goes to the row and answers. So it does for a partial index whose filter compares rows, such as
+  `WHERE (a, b) = (1, 2)`, where SQLite fails in the same way if the index lacks one of the columns.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
