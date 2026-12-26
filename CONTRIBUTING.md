@@ -116,8 +116,9 @@ not there and on an entry that passes, so whoever mends one takes its line away.
 package it belongs to, which `--renew` only guesses.
 
 `scripts/public-tests/passed.txt` has how many records of each file pass. A run fails where a file passes fewer, which
-is how a statement shows that was taken before and is unsupported now. A change that lets the package do more leaves the
-run green and may leave the list as it is; `--renew` raises the numbers.
+is how a statement shows that was taken before and is unsupported now. It also fails where a file has no line, but for a
+run with `--long`, and prints the lines that the list needs. A change that lets the package do more leaves the run green
+and may leave the list as it is; `--renew` raises the numbers.
 
 `--renew` writes both lists anew for the files of its run. `--sqlite3 <path>` holds the readers of the test files
 against the real program, and then neither list counts.

@@ -27,7 +27,7 @@ describe('parsePassedCounts', () =>
 
 describe('comparePassedCounts', () =>
 {
-  it('finds the files that pass fewer or more records, and says nothing of one that did not run', () =>
+  it('finds the files that pass fewer or more records or have no number, and leaves out one that did not run', () =>
   {
     const outcomes = [
       { name: 'a.test', passed: 11 }, { name: 'b.test', passed: 4 }, { name: 'c.test', passed: 1 },
@@ -36,9 +36,21 @@ describe('comparePassedCounts', () =>
 
     assert.deepEqual(comparePassedCounts(passedCounts, outcomes), {
       fallen: [{ name: 'a.test', passed: 11, expected: 12 }],
-      risen: ['b.test', 'c.test'],
+      risen: ['b.test'],
+      missing: new Map([['c.test', 1]]),
     });
-    assert.deepEqual(comparePassedCounts(passedCounts, [{ name: 'b.test', passed: 3 }]), { fallen: [], risen: [] });
+    assert.deepEqual(
+      comparePassedCounts(passedCounts, [{ name: 'b.test', passed: 3 }]),
+      { fallen: [], risen: [], missing: new Map() },
+    );
+  });
+
+  it('takes a listed file of which nothing passes for one that passes fewer', () =>
+  {
+    assert.deepEqual(
+      comparePassedCounts(passedCounts, [{ name: 'long.test', passed: 0 }]).fallen,
+      [{ name: 'long.test', passed: 0, expected: 7 }],
+    );
   });
 });
 
