@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 
 import { askForValue, expectAnswer, LARGE_CACHE, loadFilePages } from './bench.mjs';
 import { createNotes, OLD_TEXT, replaceText, replaceTextBySql } from './notes.mjs';
@@ -7,6 +8,15 @@ export const LOG_HEADER_LENGTH = 32;
 export const FRAME_HEADER_LENGTH = 24;
 
 export const COPY_NAME = 'copy.db';
+
+export const checkpointModes = ['passive', 'full', 'restart', 'truncate'];
+
+// files is a bench or a copy of one. areThere says whether its log and its index lie beside the database.
+export const expectLogFiles = (files, areThere, when) =>
+{
+  const logPaths = [files.walPath, files.shmPath];
+  assert.deepEqual(logPaths.map(existsSync), [areThere, areThere], `the log and its index ${when}`);
+};
 
 // A sqlite3 on a copy of the database and its log, so that the files of the bench stay as they are.
 export const startSqliteOnCopy = async (bench) =>
