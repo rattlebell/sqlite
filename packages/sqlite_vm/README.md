@@ -146,6 +146,8 @@ A database as a whole, for what no program can say:
 - `reader(database)` gives a `DatabaseReader` with `page_count` and `read_page`, also while statements run and within a
   transaction. All pages in their order are the database as a file. `is_written` says whether the machine writes the
   database at the moment.
+- `read_apart(job)` lets a closure run programs that read for the connection itself, such as the ones that fetch a
+  schema. A database that was in no transaction before is in none behind it, also within one begun by hand.
 - `copy_pages(database, copy, source, pages)` is a step of a backup into a database that nobody uses, out of the
   `DatabaseReader` of another machine. `PageCopy` and `CopyProgress` are those of `sqlite_pager`.
 - `replace_with_copy(database, copy)` puts the pages of the database that `attach_copy` added in place of the old ones,
