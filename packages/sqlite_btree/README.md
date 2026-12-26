@@ -122,6 +122,8 @@ Cursors:
   Every other entry takes its overflow pages before those of the old one become free, as in SQLite.
 - `overwrite_payload(cursor: RowCursorId, offset, bytes)` writes over a part of a row where it stands. The row keeps its
   length, so bytes past its end are `BtreeError::PastPayload`, and a page that holds them already is not written.
+- Both calls for a part read the overflow pages that hold it, and before them those that the cursor did not come by yet,
+  since each names the next. It knows them until it goes to another entry or its tree changes otherwise.
 - `expect_ascending_keys(cursor)` says that the keys a `KeyCursorId` puts in come in the order of the index, as where
   `CREATE INDEX` fills it. Then the pages are left full. In any other order the index is sound all the same.
 
@@ -156,8 +158,9 @@ the ids of cursors have the lawful `Eq`, `Ord`, and `Hash`. `Btree` holds an ope
   change refuses a page it uses itself only where it would take that page as free or write the freelist into it. Every
   other page in use that a freelist names goes unnoticed, as in SQLite.
 - An overflow chain that comes back to itself, or names a page on the way from the root to its cell, is an error before
-  a page of it becomes free or is written over; `clear_tree` and `drop_tree` find it as they come to that page, with a
-  rollback due. One that names a page of another entry or tree goes unnoticed, as in SQLite.
+  a page of it becomes free or is written over. A write of a part looks at the pages up to its end alone. `clear_tree`
+  and `drop_tree` find it as they come to that page, with a rollback due. One that names a page of another
+  entry or tree goes unnoticed, as in SQLite.
 - `check_integrity` finds what SQLite finds in the pages, and no more: not the order of the keys of an index, not a page
   of an index below a table or the reverse, and not whether an index has an entry for each row. The rest of
   `PRAGMA integrity_check` needs the schema.

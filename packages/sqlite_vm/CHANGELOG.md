@@ -204,6 +204,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 ### Fixes
 
+- read and write a part of an open value by its own pages (#NN)
+  - `Machine::read_blob` and `Machine::write_blob` go to a page that a call came by before without those before it.
+    Each call went along the value from its start, and a write along all of it.
+  - Behind a rollback they answer `VmError::AbortedByRollback`, as SQLite does, in place of `VmError::Aborted`.
+
 - give the message of SQLite for every failure (#24)
   - A statement that fails with an error alone has the message that SQLite prints for its code, such as `database is
     locked` or `constraint failed`. The error itself still says what happened, but for `VmError::Failed`, which knows no

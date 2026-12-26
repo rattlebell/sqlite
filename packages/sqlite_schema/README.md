@@ -186,7 +186,8 @@ What a planner does with a bound statement:
 - `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it, and `statistics_queries` the
   statements that read what ANALYZE left: one for the rows of `sqlite_stat1` where that table is there, then one for the
   samples in `sqlite_stat4`, which only a SQLite with `SQLITE_ENABLE_STAT4` writes.
-- `Index::entry_terms` gives what an entry of an index holds, the key and the payload behind it.
+- `Index::entry_terms` gives what an entry of an index holds, the key and the payload behind it, and `Index::filters_by`
+  whether its WHERE names a column.
 - `KeyPair::condition` compares a column of a parent with that of a child as SQLite does, by an index of the child where
   one can serve.
 - `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
