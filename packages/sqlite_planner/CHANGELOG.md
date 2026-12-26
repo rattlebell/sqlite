@@ -14,3 +14,5 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
     `IntegrityCheck::of_pragma` reads the value of the first two.
   - The `value` of `ConnectionTask::Pragma` is the `PragmaValue` of `sqlite_syntax`.
   - A program names the table and the kind of each change of a row for the update hook of the machine.
+- tell the size of a table at its last ANALYZE (#70)
+  - `Statistics::known_rows` gives how many rows a table had at its last ANALYZE.
