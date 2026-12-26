@@ -1,0 +1,160 @@
+//! What a writer that broke off leaves in the index: the next commit takes it out, so that each region is what
+//! `build_segment` makes of the pages of its frames, and a program with the C library finds every page in it.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::PageNumber;
+use rattlebell__sqlite_vfs::{MemoryVfs, SharedMemory, SharedVfs};
+use rattlebell__sqlite_wal::core::index::segment::{build_segment, Region, Segment};
+use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync};
+use sqlite_test_support::pages::page;
+use sqlite_test_support::watched_vfs::{refuse_calls, refuse_every_call, Refusal, WatchedVfs};
+
+use super::index_passes::Table;
+use super::support::{LoggedDatabase, DATABASE, INDEX};
+
+/// The frames of the first region.
+const FIRST_REGION_FRAMES: u32 = 4062;
+
+pub fn run() {
+    for lost in [&[1, 5, 6, 7, 8, 9, 10][..], &[7]] {
+        for next in [&[2, 9][..], &[2, 11, 12, 13, 3, 14]] {
+            for start in [4, FIRST_REGION_FRAMES - 3, FIRST_REGION_FRAMES] {
+                check_broken_commit(start, lost, next);
+            }
+        }
+    }
+    check_region_of_older_log();
+}
+
+/// Pages that a transaction writes, each with the same byte.
+fn images_of(pages: &[u32], byte: u8) -> Vec<(u32, u8)> {
+    pages.iter().map(|number| (*number, byte)).collect()
+}
+
+/// What `region` holds in the shared index now, which is nothing where the index has not grown so far.
+fn read_segment(vfs: &SharedVfs, region: Region) -> Segment {
+    let mut memory = SharedMemory::open(vfs, INDEX, DATABASE).unwrap();
+    let mut segment = build_segment(region, &[]);
+    if memory.region_count().unwrap() <= region.number() {
+        return segment;
+    }
+    memory.read_at(&mut segment.page_numbers, region.page_numbers_offset()).unwrap();
+    memory.read_at(&mut segment.slots, region.slots_offset()).unwrap();
+    segment
+}
+
+/// The pages of the frames that `region` tells of, among those of all frames.
+fn pages_in(region: Region, pages: &[PageNumber]) -> &[PageNumber] {
+    let behind = &pages[region.first_frame() as usize - 1..];
+    &behind[..behind.len().min(region.capacity())]
+}
+
+/// Holds that a C reader of `table` finds the newest of `pages` for each of `asked`, and nothing for one that is not
+/// among them.
+fn check_lookups(table: &Table, pages: &[PageNumber], asked: &BTreeSet<PageNumber>) {
+    for number in asked {
+        let expected = pages.iter().rposition(|page| page == number).map_or(0, |index| index + 1);
+        assert_eq!(table.find(number.get(), pages.len(), &mut Vec::new()), expected, "page {}", number.get());
+    }
+}
+
+/// Holds that the index is what `pages`, those of all frames, give, and has nothing of `lost`.
+fn check_index(vfs: &SharedVfs, pages: &[PageNumber], lost: &[u32]) {
+    for region in Region::all_of(1..=pages.len() as u32) {
+        let here = pages_in(region, pages);
+        let found = read_segment(vfs, region);
+        assert!(found == build_segment(region, here), "{:?}", (region, pages.len(), lost));
+        let asked = here.iter().rev().take(20).copied().chain(lost.iter().map(|number| page(*number))).collect();
+        check_lookups(&Table::of(&found), here, &asked);
+    }
+}
+
+/// Holds that a program with the C library can append `next` behind `committed` to what stands in the index now.
+fn check_c_writer(vfs: &SharedVfs, committed: &[PageNumber], next: &[u32]) {
+    let mut pages = committed.to_vec();
+    pages.extend(next.iter().map(|number| page(*number)));
+    for region in Region::all_of(committed.len() as u32 + 1..=pages.len() as u32) {
+        let mut table = Table::of(&read_segment(vfs, region));
+        let kept = committed.len().saturating_sub(region.first_frame() as usize - 1);
+        let here = pages_in(region, &pages);
+        for (i, page) in here.iter().enumerate().skip(kept) {
+            table.append(kept, i + 1, page.get());
+        }
+        check_lookups(&table, here, &here.iter().copied().collect());
+    }
+}
+
+/// Behind `start` frames, breaks the commit of `lost` off at each of its calls, by a crash of its program or by a fault
+/// it is rolled back after. Then another connection commits `next`.
+fn check_broken_commit(start: u32, lost: &[u32], next: &[u32]) {
+    let run = |refusal: Refusal| {
+        let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+        let files: SharedVfs = Arc::new(watched.files.clone());
+        // It keeps the index, so that nobody empties that once the other one is gone.
+        let mut survivor = LoggedDatabase::open(&files).unwrap();
+        let first: Vec<u32> = (1..=start).collect();
+        survivor.commit(&images_of(&first, 1), start, WalSync::Never).unwrap();
+        let mut pages: Vec<PageNumber> = first.into_iter().map(page).collect();
+
+        let mut victim = LoggedDatabase::open(&(Arc::new(watched.clone()) as SharedVfs)).unwrap();
+        victim.begin_write(WalSync::Never).unwrap();
+        watched.refuse(refusal);
+        let answer = victim.commit_in(&images_of(lost, 2), start);
+        let is_refused = watched.lift_refusal();
+        // Only the last call, which gives the right to write up, fails without a word.
+        assert!(matches!(answer, Ok(()) | Err(WalError::Vfs(_))), "{:?}", answer);
+        if answer.is_err() && !matches!(refusal, Refusal::From(_)) {
+            victim.wal.roll_back().unwrap();
+        }
+        drop(victim);
+
+        survivor.wal.begin_read().unwrap();
+        // A crash behind the log and before the index leaves a commit that nobody was told of.
+        if survivor.wal.frame_count() > start {
+            assert!(answer.is_ok() || matches!(refusal, Refusal::From(_)));
+            pages.extend(lost.iter().map(|number| page(*number)));
+        }
+        assert_eq!(survivor.wal.frame_count() as usize, pages.len());
+        check_c_writer(&files, &pages, next);
+        survivor.wal.end_read().unwrap();
+        survivor.commit(&images_of(next, 3), start, WalSync::Never).unwrap();
+        pages.extend(next.iter().map(|number| page(*number)));
+        assert_eq!(survivor.wal.frame_count() as usize, pages.len());
+        check_index(&files, &pages, lost);
+        // Once more, now over what this connection keeps in memory.
+        survivor.commit(&images_of(&[3, 4], 4), start, WalSync::Never).unwrap();
+        pages.extend([page(3), page(4)]);
+        check_index(&files, &pages, lost);
+        is_refused
+    };
+    if start < 100 {
+        let calls = refuse_every_call(run);
+        assert!(calls > 10, "{}", calls);
+    } else {
+        // The frames go first, with one call each at least, and then the index.
+        assert_eq!(refuse_calls([1, lost.len() + 1], run), None);
+        let run_from = lost.len() + 2;
+        refuse_calls(run_from.., run).unwrap();
+    }
+}
+
+/// A log that starts anew finds the regions of the longer one before it as they were.
+fn check_region_of_older_log() {
+    let vfs: SharedVfs = Arc::new(MemoryVfs::new(1, 0));
+    let mut database = LoggedDatabase::open(&vfs).unwrap();
+    let count = FIRST_REGION_FRAMES + 5;
+    let older: Vec<u32> = (1..=count).collect();
+    database.commit(&images_of(&older, 1), count, WalSync::Never).unwrap();
+    database.checkpoint(CheckpointMode::Full, WalSync::Never).unwrap();
+
+    let mut pages = Vec::new();
+    for numbers in [&older[..3], &older[1..FIRST_REGION_FRAMES as usize], &older[7..9]] {
+        database.commit(&images_of(numbers, 2), count, WalSync::Never).unwrap();
+        pages.extend(numbers.iter().map(|number| page(*number)));
+        assert_eq!(database.wal.frame_count() as usize, pages.len());
+        check_index(&vfs, &pages, &[count, count - 1]);
+    }
+    assert!(pages.len() > FIRST_REGION_FRAMES as usize);
+}
