@@ -4,12 +4,18 @@
 the rows as types of the program:
 
 ```rust
-use rattlebell__sqlite::Connection;
+use rattlebell__sqlite::{Connection, Error};
 
-let connection = Connection::open("shop.db")?;
-connection.execute("INSERT INTO book (title, stock) VALUES (?, ?)", ("Emma", 2))?;
-for row in connection.query("SELECT title, stock FROM book WHERE stock > ?", (0,))? {
-    println!("{}: {}", row.get::<String>("title")?, row.get::<i64>("stock")?);
+/// Adds a book to the shop in the file at `path`, and gives the title and the number of each one in stock.
+fn stock_books(path: &str) -> Result<Vec<(String, i64)>, Error> {
+    let connection = Connection::open(path)?;
+    connection.execute("CREATE TABLE IF NOT EXISTS book (title TEXT, stock INTEGER)", ())?;
+    connection.execute("INSERT INTO book (title, stock) VALUES (?, ?)", ("Emma", 2))?;
+    let mut books = Vec::new();
+    for row in connection.query("SELECT title, stock FROM book WHERE stock > ?", (0,))? {
+        books.push((row.get::<String>("title")?, row.get::<i64>("stock")?));
+    }
+    Ok(books)
 }
 ```
 
@@ -190,6 +196,7 @@ These differ from the library of SQLite:
 | waiting for the lock of another program  | 5 seconds                         | not at all                       |
 | the rows of `query`                      | 256 MB, by `Limits::result_bytes` | no bound                         |
 | the rows of a schema                     | 256 MB, by `Limits::schema_bytes` | no bound                         |
+| all temporary files together             | 16 GiB, then `ErrorKind::Full`    | no bound                         |
 | a schema past a limit that is set later  | refused at once                   | refused once it is read again    |
 | a parameter without a value              | an error                          | NULL                             |
 | a second statement in a text             | an error, but for `run_script`    | the caller asks for it           |
@@ -235,9 +242,10 @@ parameters and expressions of a depth of 10, so set those that your own statemen
   its own database either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or
   is past a limit, the statement fails and nothing of it stays.
 - **What `hardened` still lacks:** a bound on how many instructions a statement runs, since
-  `Limits::program_instructions` bounds only how many it has, one on temporary files, and a check of the file before its
-  first use. So a file or a text can keep a thread busy for long, or fill a disk. Until a later version has these, run
-  such work in a process that you can end.
+  `Limits::program_instructions` bounds only how many it has, a bound on temporary files that is narrower than the
+  16 GiB of every connection, and a check of the file before its first use. So a file or a text can keep a thread busy
+  for long, or fill a disk that has less room than that. Until a later version has these, run such work in a process
+  that you can end.
 
 ## Threads and async
 

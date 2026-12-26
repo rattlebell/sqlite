@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 //! How long a call waits for the lock of another connection, by the clock of a file system in memory, which goes on by
 //! what is slept alone.
 
@@ -19,6 +17,9 @@ pub fn run() {
     a_call_waits_once_for_a_reader();
     two_locks_are_one_wait();
     a_known_schema_is_no_second_wait();
+    a_schema_that_was_read_keeps_no_lock();
+    a_schema_that_a_pragma_told_stays();
+    a_pragma_tells_one_schema();
     the_open_waits_once();
     a_call_goes_on_as_the_lock_goes();
 }
@@ -89,9 +90,18 @@ fn a_call_waits_once_for_a_reader() {
     assert_eq!(rows(&one, "SELECT * FROM t"), ["1", "2"]);
 }
 
+/// Each call that takes a text reads the schema for it and then writes.
+fn two_locks_are_one_wait() {
+    let insert = "INSERT INTO t VALUES(2) RETURNING a";
+    check_two_locks("execute", |patient| patient.execute(insert, ()).map(drop));
+    check_two_locks("query", |patient| patient.query(insert, ()).map(drop));
+    check_two_locks("query_first", |patient| patient.query_first(insert, ()).map(drop));
+    check_two_locks("stream", |patient| patient.stream(insert, ()).map(drop));
+}
+
 /// The other connection lets the call read the schema in the middle of the wait, and stands in the way of its write
 /// from then on.
-fn two_locks_are_one_wait() {
+fn check_two_locks(name: &str, call: impl FnOnce(&Connection) -> Result<(), Error>) {
     let (files, one, _) = two_connections();
     one.execute("BEGIN EXCLUSIVE", ()).unwrap();
     let watched = WatchedVfs::new(files.clone());
@@ -104,9 +114,9 @@ fn two_locks_are_one_wait() {
         *place.lock().unwrap() = clock.now_milliseconds();
     });
     watched.interrupt(vec![(30, change_hands)]);
-    expect_one_wait(&files, "execute", || patient.execute("INSERT INTO t VALUES(2)", ()));
+    expect_one_wait(&files, name, || call(&patient));
     let changed_at = *changed_at.lock().unwrap();
-    assert!((1..TIMEOUT).contains(&changed_at), "{changed_at}");
+    assert!((1..TIMEOUT).contains(&changed_at), "{name}: {changed_at}");
     one.lock().unwrap().execute("COMMIT", ()).unwrap();
     assert_eq!(timed(&files, || patient.execute("INSERT INTO t VALUES(2)", ())), (Ok(1), 0));
 }
@@ -123,6 +133,78 @@ fn a_known_schema_is_no_second_wait() {
     assert_eq!((failure(refused).2.as_str(), waited), ("no such table: nope", TIMEOUT));
     let (refused, waited) = timed(&files, || patient.query("SELECT * FRM t", ()));
     assert_eq!((failure(refused).2.as_str(), waited), ("near \"FRM\": syntax error", 0));
+}
+
+/// The first statement of a transaction reads the schema and then waits for its own lock. So it does not fail at once as
+/// one that read before, and the other connection can commit meanwhile.
+fn a_schema_that_was_read_keeps_no_lock() {
+    let insert = "INSERT INTO t VALUES(3)";
+    let (files, one, mut patient) = two_connections();
+    one.run_script("BEGIN IMMEDIATE; INSERT INTO t VALUES(2)").unwrap();
+    let transaction = patient.begin().unwrap();
+    assert_eq!(timed(&files, || transaction.prepare(insert).map(drop)), (Ok(()), 0));
+    expect_one_wait(&files, "execute", || transaction.execute(insert, ()));
+    assert_eq!(timed(&files, || one.execute("COMMIT", ()).map(drop)), (Ok(()), 0));
+    assert_eq!(timed(&files, || transaction.execute(insert, ())), (Ok(1), 0));
+    transaction.commit().unwrap();
+    assert_eq!(rows(&one, "SELECT * FROM t"), ["1", "2", "3"]);
+
+    // What a statement of the program read stays as it is up to the end of the transaction.
+    let transaction = patient.begin().unwrap();
+    assert_eq!(transaction.query("SELECT * FROM t", ()).unwrap().len(), 3);
+    one.run_script("BEGIN IMMEDIATE; INSERT INTO t VALUES(4)").unwrap();
+    assert_eq!(failure(transaction.query("SELECT * FROM nope", ())).2, "no such table: nope");
+    assert_eq!(failure(one.execute("COMMIT", ())).0, ErrorKind::Busy);
+    transaction.commit().unwrap();
+    one.execute("COMMIT", ()).unwrap();
+}
+
+const TABLE_INFO: &str = "PRAGMA table_info(t)";
+const ADD_COLUMN: &str = "ALTER TABLE t ADD COLUMN b";
+
+/// A PRAGMA that opens a database for SQLite is a statement of the program, which holds what it read.
+fn a_schema_that_a_pragma_told_stays() {
+    let (_, one, mut patient) = two_connections();
+    one.execute("CREATE INDEX i ON t(a)", ()).unwrap();
+    for sql in [TABLE_INFO, "PRAGMA table_list", "PRAGMA index_list(t)", "PRAGMA main.index_info(i)"] {
+        let transaction = patient.begin().unwrap();
+        let told = rows(&transaction, sql);
+        assert_eq!(failure(one.execute(ADD_COLUMN, ())).0, ErrorKind::Busy, "{sql}");
+        assert_eq!(rows(&transaction, sql), told);
+        transaction.commit().unwrap();
+    }
+
+    // One that finds nothing opens nothing.
+    let transaction = patient.begin().unwrap();
+    assert!(rows(&transaction, "PRAGMA index_list(nope)").is_empty());
+    assert!(rows(&transaction, "PRAGMA foreign_key_list(t)").is_empty());
+    one.execute(ADD_COLUMN, ()).unwrap();
+    assert_eq!(rows(&transaction, TABLE_INFO).len(), 2);
+    transaction.commit().unwrap();
+}
+
+/// Another connection changes the schema right before each call of the file system in turn, until none is left. What
+/// the PRAGMA answers is the schema that the transaction has from then on.
+fn a_pragma_tells_one_schema() {
+    let mut told_columns = Vec::new();
+    for call in 1.. {
+        let (files, one, _) = two_connections();
+        let watched = WatchedVfs::new(files.clone());
+        let settings = Settings { vfs: Arc::new(watched.clone()), ..patient_settings(&files) };
+        let mut patient = Connection::open_with(settings).unwrap();
+        let transaction = patient.begin().unwrap();
+        // It can be refused, for the lock of the PRAGMA.
+        watched.interrupt(vec![(call, Box::new(move || drop(one.execute(ADD_COLUMN, ()))))]);
+        let told = rows(&transaction, TABLE_INFO);
+        let is_through = watched.calls() < call;
+        assert_eq!(rows(&transaction, TABLE_INFO), told, "call {call}");
+        told_columns.push(told.len());
+        if is_through {
+            break;
+        }
+    }
+    // The change came early enough to be told, and late enough to be refused.
+    assert_eq!((told_columns.first(), told_columns.last()), (Some(&2), Some(&1)));
 }
 
 fn the_open_waits_once() {

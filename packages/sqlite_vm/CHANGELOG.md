@@ -45,6 +45,23 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - read a changed schema within the statement that changed it (#66)
   - `SqlCompiler` has the new method `read_schema`, which `Instruction::ReadSchema` calls. One that does nothing and
     answers `Ok` leaves the schema as it knew it, and nobody else tells it of the change.
+- open a machine to what a connection does beside programs (#71)
+  - `Instruction::InsertRow` and `Instruction::Delete` have the new field `reported`, a `RowReport` for the update hook.
+    With `None` they do what they did.
+  - `Instruction::Step` has the new field `counted_as`, a `CountedStep`, which only the counters go by. With `None` they
+    count nothing.
+  - `MachineSettings` has the new field `instruction_limit`. `None` sets no bound, as before.
+  - `MachineSettings` has the new fields `temporary_storage`, `temporary_limit_bytes`, `row_set_limit`, and
+    `bloom_filter_limit_bytes`. What a machine writes to temporary files has a bound now, 16 GiB unless the settings say
+    another one, and so has a set of rowids, 100000000 of them.
+  - `Machine::set_progress_hook` takes an `Option` of the interval and the boxed closure, and `None` in place of
+    `Machine::clear_progress_hook`, which is gone.
+  - A stored record that is longer than `length_limit` is `VmError::TooLong` where it is needed as a whole. A value of
+    it that is no longer than that is read as before.
+  - `VmError` has the new variant `OutOfMemory`.
+  - `ConstraintKind` has the new variant `CommitHook`, and `SorterError` the new variant `Interrupted`.
+  - A walk over a whole tree and the merge of a sorter ask the progress hook too, so it is asked more often than by the
+    count of the instructions.
 
 ### Features
 
@@ -93,8 +110,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `VmError::DamagedSchema` and `VmError::Unauthorized` are `SQLITE_CORRUPT` and `SQLITE_AUTH`, for a compiler that
     reads a damaged schema or asks an authorizer.
 - exchange all pages, and tell what a connection asks of them (#59)
-  - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
-    and a `COMMIT` that waited is rolled back.
+  - Where the flag of `Waiting` of the pager ends a wait for a lock, the answer is `VmError::Interrupted`, and a
+    `COMMIT` that waited is rolled back.
 - show functions and virtual tables by their names (#67)
   - `VirtualTable` has a `Debug`, which prints its module, its database, and its name, but not its arguments, since these
     can hold what does not belong into a log.
@@ -119,6 +136,35 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::ReadSchema` has the `SqlCompiler` read a schema as `OP_ParseSchema` does. One that cannot be read
     fails the statement, which undoes its change. `Machine::take_changed_schemas` does not name one that was read so.
   - `VmError::TooManySchemaObjects` is for a compiler that finds more objects in a schema than its limit.
+- open a machine to what a connection does beside programs (#71)
+  - `Machine::with_trees` lends the trees of a database that nobody uses, for its journal mode, a checkpoint, and the
+    form of a new database.
+  - `Machine::reader` gives the pages of a database as the new `DatabaseReader`, and `Machine::copy_pages` puts those of
+    another machine in place of its own, in steps, for a backup.
+  - `Machine::read_apart` runs programs that read for the connection itself, such as the ones that fetch a schema, and
+    leaves no lock behind them within a transaction. What a `SqlCompiler` reads for a statement leaves none there either.
+  - `Machine::replace_with_copy` puts the pages that a `VACUUM` wrote in place of the old ones within the transaction.
+  - `Machine::pager_settings`, `change_pager_settings`, and `set_waiting` read and change how the pagers work, also while
+    statements run.
+  - `Machine::set_update_hook`, `set_commit_hook`, and `set_rollback_hook` tell an application of changes, commits, and
+    rollbacks, and let it refuse a commit. Each takes its boxed closure in an `Option`, and `None` takes the hook away.
+  - `Machine::statement_counters` says what the runs of a statement did: full scans, the filling of automatic indexes,
+    sorts, instructions, and what its Bloom filters spared.
+  - `Instruction::RewindSorted` begins to read an ephemeral index that holds rows in order, and counts as a sort, as
+    `OP_Sort` does.
+  - `MachineSettings::instruction_limit` bounds the instructions of a run, past which it is
+    `VmError::TooManyInstructions`.
+  - `Machine::open_blob`, `blob_length`, `read_blob`, and `write_blob` read and write a text or a blob in parts, which
+    `Instruction::LocateValue` finds.
+  - `DatabaseReader::is_written` says whether a backup out of the database could take what is not committed.
+  - `MachineSettings::temporary_limit_bytes` bounds the temporary files of a machine together: ephemeral trees, the
+    temporary database with its journal, and sorters. Past it a statement fails as on a full disk.
+  - `MachineSettings::temporary_storage` keeps those files on disk or in memory, by the new `TemporaryStorage`, and
+    `Machine::drop_temporary` closes the temporary database, as a change of `PRAGMA temp_store` does.
+  - `MachineSettings::row_set_limit` bounds the memory of a set of rowids, past which a statement is
+    `VmError::OutOfMemory`, and `bloom_filter_limit_bytes` that of a Bloom filter, past which the filter is left out.
+- name the primary result codes (#71)
+  - `ResultCode` has a constant for each of them, such as `ResultCode::BUSY` for `SQLITE_BUSY`.
 
 ### Fixes
 

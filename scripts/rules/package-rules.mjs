@@ -123,9 +123,12 @@ const packageModules = {
     limits: [],
     parameters: ['core::parameter_slots'],
     row: ['core::column', 'error', 'from_value'],
-    rows: ['connection', 'core::column', 'core::parameter_slots', 'engine', 'error', 'row'],
+    rows: ['connection', 'core::column', 'engine', 'error', 'row'],
     settings: ['error', 'flags', 'limits', 'uri'],
-    statement: ['connection', 'core::column', 'core::row_budget', 'engine', 'error', 'parameters', 'row', 'rows'],
+    statement: [
+      ...['connection', 'core::column', 'core::parameter_slots', 'core::row_budget', 'engine', 'error', 'parameters'],
+      ...['row', 'rows'],
+    ],
     transaction: ['connection', 'core::parameter_slots', 'core::transaction_end', 'engine', 'error'],
     uri: ['core::pragma_values'],
   },
@@ -348,6 +351,9 @@ const findModuleEdgeBreaches = (path, code) =>
   );
 };
 
+// The root of the crate of a package's tests, and that of the test program.
+const testRootPathPattern = /^tests\/(?:[^/]+\/src\/lib|src\/main)\.rt$/u;
+
 // What no code of the files isSearchedIn takes may hold; formatFault takes the text the pattern found.
 const sourceSearches = [
   {
@@ -361,6 +367,12 @@ const sourceSearches = [
     isSearchedIn: () => true,
     pattern: /\bunsafe\b/gu,
     formatFault: () => 'the code is unsafe',
+  },
+  {
+    rule: 'rule 4',
+    isSearchedIn: (path) => path.startsWith('tests/') && !testRootPathPattern.test(path),
+    pattern: /#!\s*\[\s*dialect\s*\(\s*Rust\s*\)\s*\]/gu,
+    formatFault: () => 'a submodule of a test crate names the Rust dialect, which its root alone does',
   },
   {
     rule: 'rule 7',
@@ -568,6 +580,32 @@ const findTableBreaches = (packageName, manifest, tableRows) =>
   ];
 };
 
+// The packages whose README shows only code that their tests run.
+const testedReadmePackageNames = ['sqlite'];
+
+const rustBlockPattern = /^ *```rust\b[^\n]*\n(?<code>[^]*?)^ *```$/gmu;
+
+const removeBlankSpace = (text) =>
+{
+  return text.replaceAll(/\s+/gu, '');
+};
+
+const findReadmeBreaches = (packageName, files) =>
+{
+  const path = `packages/${packageName}/README.md`;
+  const readme = files.find((file) => file.path === path)?.text ?? '';
+  const testFolderPath = `tests/${packageName}/`;
+  const testTexts = files
+    .filter((file) => file.path.startsWith(testFolderPath))
+    .map((file) => removeBlankSpace(file.text));
+
+  return Array.from(readme.matchAll(rustBlockPattern))
+    .filter((block) => !testTexts.some((text) => text.includes(removeBlankSpace(block.groups.code))))
+    .map((block) =>
+      formatBreach('readme', formatPlace(path, readme, block.index), `no file of ${testFolderPath} holds this example`),
+    );
+};
+
 const findPackageBreaches = (params) =>
 {
   const folderPath = `packages/${params.packageName}`;
@@ -589,8 +627,9 @@ const findPackageBreaches = (params) =>
   ];
 };
 
-// files are those below packages/, each { path, text } with the path from the root of the repository. manifests holds
-// one { packageName, manifest } for each folder in packages/, with null for a manifest that is missing or no object.
+// files are those below packages/ and tests/, each { path, text } with the path from the root of the repository.
+// manifests holds one { packageName, manifest } for each folder in packages/, with null for a manifest that is missing
+// or no object.
 export const findRuleBreaches = (params) =>
 {
   const tableRows = parsePackageTable(params.readme);
@@ -599,6 +638,7 @@ export const findRuleBreaches = (params) =>
   return [
     ...Object.entries(packageModules).flatMap(([packageName, modules]) => findCycleBreaches(packageName, modules)),
     ...params.files.flatMap((file) => findFileBreaches(file, searches)),
+    ...testedReadmePackageNames.flatMap((packageName) => findReadmeBreaches(packageName, params.files)),
     ...params.manifests.flatMap((entry) =>
       findPackageBreaches({
         packageName: entry.packageName,

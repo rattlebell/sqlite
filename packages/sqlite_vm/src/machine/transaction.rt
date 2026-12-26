@@ -11,6 +11,7 @@ use std::sync::Arc;
 use rattlebell__sqlite_btree::BtreeError;
 use rattlebell__sqlite_pager::PagerError;
 
+use crate::core::failure::ConstraintKind;
 use crate::core::transaction::{
     shown_changes, stays_open_after_failed_commit, CommitDecision, FailedBeginFate, Refusal, SavepointOwner,
     StatementAccess, TransactionFate,
@@ -31,6 +32,15 @@ pub(super) struct EndingFailure {
     pub(super) failure: StatementFailure,
     /// Whether the transaction was rolled back under the statement.
     pub(super) is_transaction_lost: bool,
+}
+
+/// What a commit makes durable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitContent {
+    Changes,
+    /// Nothing: the one statement of the transaction failed and was undone. A commit in place of a rollback leaves the
+    /// cursors of other statements where they are.
+    Undone,
 }
 
 impl Machine {
@@ -173,8 +183,7 @@ impl Machine {
         let Some(mut joined) = self.tables.next_to_settle(handle, owner) else { return Ok(()) };
 
         // What is written now makes none of these a statement that writes.
-        let mut statements = self.statements.hosts_of(caller.statement);
-        statements.push(caller.statement);
+        let statements = self.statements_of(caller.statement);
         let were_transacting: Vec<bool> =
             statements.iter().map(|statement| self.session.set_transacting(*statement, true)).collect();
         let savepoint = self.tables.number_savepoint(owner);
@@ -336,7 +345,8 @@ impl Machine {
                 }
             }
             TransactionFate::Commits { is_statement_undone } => {
-                if let Err(commit_failure) = self.commit_or_roll_back(caller) {
+                let content = if is_statement_undone { CommitContent::Undone } else { CommitContent::Changes };
+                if let Err(commit_failure) = self.commit_or_roll_back(caller, content) {
                     // A statement that was undone failed for its own reason, which another try would meet again.
                     if !is_statement_undone {
                         failure = Some(commit_failure);
@@ -400,7 +410,7 @@ impl Machine {
         while_writing: &str,
     ) -> Result<(), StatementFailure> {
         match self.session.commit_decision() {
-            CommitDecision::Commit => self.commit_or_roll_back(caller),
+            CommitDecision::Commit => self.commit_or_roll_back(caller, CommitContent::Changes),
             CommitDecision::NoTransaction => {
                 Err(failure_with(VmError::NoTransaction, "cannot commit - no transaction is active"))
             }
@@ -475,13 +485,21 @@ impl Machine {
         place.ok_or_else(|| failure_with(VmError::NoSavepoint, &format!("no such savepoint: {}", name)))
     }
 
-    fn commit_or_roll_back(&mut self, caller: CallingStatement<'_>) -> Result<(), StatementFailure> {
+    fn commit_or_roll_back(
+        &mut self,
+        caller: CallingStatement<'_>,
+        content: CommitContent,
+    ) -> Result<(), StatementFailure> {
         let is_autocommit = self.session.is_autocommit();
-        let committed = self.commit(caller);
+        let committed = self.commit(caller, content);
         if let Err(failure) = &committed {
             let is_busy = matches!(failure.error, VmError::Btree(BtreeError::Pager(PagerError::Busy)));
-            if !stays_open_after_failed_commit(is_busy, is_autocommit) {
-                // The failure of the commit counts, not one of the rollback, which the next begin finishes.
+            // The failure of the commit counts, not one of the rollback, which the next begin finishes.
+            if failure.error == VmError::TemporaryLost {
+                // What is durable of the transaction is committed, so nobody hears that it was rolled back.
+                let own = self.statements_of(caller.statement);
+                let _ = self.undo_transaction(&own);
+            } else if !stays_open_after_failed_commit(is_busy, is_autocommit) {
                 let _ = self.roll_back(caller.statement);
             }
         }
@@ -489,8 +507,10 @@ impl Machine {
     }
 
     /// Commits: the tables write out what they hold while the transaction is whole and the statement runs, then the
-    /// trees commit, then the tables hear of it. `vdbeCommit`.
-    fn commit(&mut self, caller: CallingStatement<'_>) -> Result<(), StatementFailure> {
+    /// commit hook is asked, then the trees commit, then the tables hear of it. `vdbeCommit`.
+    ///
+    /// SQLite rolls a transaction back whose one statement was undone, so what the hooks hear is that.
+    fn commit(&mut self, caller: CallingStatement<'_>, content: CommitContent) -> Result<(), StatementFailure> {
         self.tables.begin_sync();
         let mut synced = Ok(());
         while let Some(joined) = self.tables.next_to_sync() {
@@ -503,18 +523,55 @@ impl Machine {
         synced?;
         // A program of a table can have met damage that the table kept to itself.
         self.session.require_sound()?;
+        if content == CommitContent::Changes {
+            self.ask_commit_hook()?;
+        }
+        let was_writing = self.session.is_writing();
         self.session.commit()?;
         self.tables.commit();
+        if content == CommitContent::Undone && was_writing {
+            self.hooks.tell_rollback();
+        }
+        Ok(())
+    }
+
+    /// Has the commit hook refuse the commit of a transaction that writes. The lock for the commit is there before, so
+    /// that the hook is not asked again and again while another program is in the way.
+    fn ask_commit_hook(&mut self) -> Result<(), VmError> {
+        if self.hooks.has_commit_hook() && self.session.lock_for_commit()? && self.hooks.is_commit_refused() {
+            return Err(VmError::Constraint(ConstraintKind::CommitHook));
+        }
         Ok(())
     }
 
     /// Rolls back: the trees, then the tables. It ends each statement that uses what is undone, but for `statement` and
     /// the ones around it. `sqlite3RollbackAll`.
     fn roll_back(&mut self, statement: StatementId) -> Result<(), VmError> {
+        let own = self.statements_of(statement);
+        self.roll_back_beside(&own)
+    }
+
+    /// A statement with the ones around it.
+    fn statements_of(&self, statement: StatementId) -> Vec<StatementId> {
+        let mut statements = self.statements.hosts_of(statement);
+        statements.push(statement);
+        statements
+    }
+
+    /// As `roll_back`, for the statements `own`, or for a call that is none of a statement. The rollback hook hears of
+    /// it where there was a transaction to roll back, once everything is undone.
+    pub(super) fn roll_back_beside(&mut self, own: &[StatementId]) -> Result<(), VmError> {
+        let had_transaction = !self.session.is_autocommit() || self.session.is_writing();
+        let answer = self.undo_transaction(own);
+        if had_transaction {
+            self.hooks.tell_rollback();
+        }
+        answer
+    }
+
+    fn undo_transaction(&mut self, own: &[StatementId]) -> Result<(), VmError> {
         self.keep_sound_connections();
-        let mut own = self.statements.hosts_of(statement);
-        own.push(statement);
-        let answer = self.session.roll_back(&own);
+        let answer = self.session.roll_back(own);
         let outdated = self.tables.roll_back();
         self.session.outdate_schemas(outdated);
         self.end_aborted();

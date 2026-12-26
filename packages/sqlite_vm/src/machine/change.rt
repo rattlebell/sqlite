@@ -2,14 +2,17 @@
 
 use std::cmp::Ordering;
 
-use rattlebell__sqlite_btree::{Btree, BtreeError, RowCursorId, SeekPosition};
+use rattlebell__sqlite_btree::{Btree, BtreeError, CursorId, RowCursorId, SeekPosition};
 use rattlebell__sqlite_format::{KeyProbe, ValueRef};
 use rattlebell__sqlite_vfs::SharedVfs;
 
 use crate::core::comparison::differs_in_computed_alone;
 use crate::core::rowid::{next_rowid, random_rowid, RowidChoice, RANDOM_TRIES};
 use crate::error::VmError;
-use crate::machine::cursor::{unless_gone, AnyCursor, CurrentRow, KeyPosition, OpenCursor, VersionedTrees};
+use crate::machine::cursor::{
+    payload_within, unless_gone, AnyCursor, ChangedRows, CurrentRow, KeyPosition, OpenCursor, VersionedTrees,
+};
+use crate::machine::hooks::Progress;
 
 /// How far on each side of its place `DeleteKey` looks for an entry before it reads the whole index.
 /// `BTREE_FDK_RANGE` in `vdbeaux.c`.
@@ -22,14 +25,20 @@ impl AnyCursor {
         if !matches!(self.row, CurrentRow::Entry(_)) {
             return Err(BtreeError::NoEntry.into());
         }
-        unless_gone(trees.unpinned_tree_to_change(self.root, Some(self.id))?.delete(self.id))?;
+        let rows = match self.id {
+            CursorId::Row(position) if trees.has_open_values() => {
+                unless_gone(trees.trees().rowid(position))?.map_or(ChangedRows::None, ChangedRows::One)
+            }
+            CursorId::Row(_) | CursorId::Key(_) => ChangedRows::None,
+        };
+        unless_gone(trees.unpinned_tree_to_change(self.root, rows, Some(self.id))?.delete(self.id))?;
         Ok(())
     }
 
     /// Takes out every entry of the tree. A pin of this cursor too keeps them.
-    pub(crate) fn clear(&mut self, trees: &mut VersionedTrees) -> Result<(), VmError> {
+    pub(crate) fn clear(&mut self, trees: &mut VersionedTrees, progress: &mut Progress) -> Result<(), VmError> {
         self.row = CurrentRow::None;
-        trees.clear_tree(self.root)?;
+        trees.clear_tree(self.root, progress)?;
         Ok(())
     }
 }
@@ -56,7 +65,7 @@ impl OpenCursor<RowCursorId> {
 
     /// Puts a row into the table, in place of the one with its rowid, and goes to it.
     pub(crate) fn insert_row(&mut self, trees: &mut VersionedTrees, rowid: i64, record: &[u8]) -> Result<(), VmError> {
-        let trees = trees.unpinned_tree_to_change(self.any.root, Some(self.any.id))?;
+        let trees = trees.unpinned_tree_to_change(self.any.root, ChangedRows::One(rowid), Some(self.any.id))?;
         let inserted = trees.insert_row(self.position, rowid, record);
         self.any.stand(inserted.map(|()| true))?;
         Ok(())
@@ -66,19 +75,21 @@ impl OpenCursor<RowCursorId> {
 impl OpenCursor<KeyPosition> {
     /// Puts an entry into the index, in place of an equal one, and goes to it.
     pub(crate) fn insert_key(&mut self, trees: &mut VersionedTrees, record: &[u8]) -> Result<(), VmError> {
-        let trees = trees.unpinned_tree_to_change(self.any.root, Some(self.any.id))?;
+        let trees = trees.unpinned_tree_to_change(self.any.root, ChangedRows::None, Some(self.any.id))?;
         let inserted = trees.insert_key(self.position.cursor, record);
         self.any.stand(inserted.map(|()| true))?;
         Ok(())
     }
 
     /// Takes out the entry that begins with `key`, or else one that differs from it in the computed columns alone.
-    /// Without one it is `VmError::MissingKey`, or nothing to do where the entry `may_be_missing`.
+    /// Without one it is `VmError::MissingKey`, or nothing to do where the entry `may_be_missing`. An entry longer than
+    /// `length_limit` that it has to look into is `VmError::TooLong`.
     pub(crate) fn delete_key(
         &mut self,
         trees: &mut VersionedTrees,
         key: &[ValueRef<'_>],
         may_be_missing: bool,
+        length_limit: usize,
     ) -> Result<(), VmError> {
         self.any.row = CurrentRow::None;
         let probe = KeyProbe { values: key, on_prefix: Ordering::Equal };
@@ -86,18 +97,24 @@ impl OpenCursor<KeyPosition> {
             SeekPosition::Found => true,
             SeekPosition::EmptyTree => false,
             SeekPosition::AtSmaller | SeekPosition::AtLarger => {
-                !self.position.computed_columns.is_empty() && self.find_misplaced(trees.trees(), key)?
+                !self.position.computed_columns.is_empty() && self.find_misplaced(trees.trees(), key, length_limit)?
             }
         };
         if !is_found {
             return if may_be_missing { Ok(()) } else { Err(VmError::MissingKey) };
         }
-        Ok(trees.unpinned_tree_to_change(self.any.root, Some(self.any.id))?.delete(self.any.id)?)
+        let trees = trees.unpinned_tree_to_change(self.any.root, ChangedRows::None, Some(self.any.id))?;
+        Ok(trees.delete(self.any.id)?)
     }
 
     /// Goes to the entry that differs from `key` in the computed columns alone, and answers whether there is one: near
     /// the entry the cursor stands on at first, then in the whole index. `sqlite3VdbeFindIndexKey` in `vdbeaux.c`.
-    fn find_misplaced(&self, trees: &mut Btree, key: &[ValueRef<'_>]) -> Result<bool, VmError> {
+    fn find_misplaced(
+        &self,
+        trees: &mut Btree,
+        key: &[ValueRef<'_>],
+        length_limit: usize,
+    ) -> Result<bool, VmError> {
         let mut is_past_start = false;
         for _ in 0..NEARBY_COUNT {
             if !trees.previous(self.any.id)? {
@@ -106,17 +123,23 @@ impl OpenCursor<KeyPosition> {
             }
         }
         // Near the start the walk over the whole index passes the near entries as soon.
-        if !is_past_start && self.find_from_here(trees, key, 2 * NEARBY_COUNT)? {
+        if !is_past_start && self.find_from_here(trees, key, 2 * NEARBY_COUNT, length_limit)? {
             return Ok(true);
         }
-        Ok(trees.first(self.any.id)? && self.find_from_here(trees, key, usize::MAX)?)
+        Ok(trees.first(self.any.id)? && self.find_from_here(trees, key, usize::MAX, length_limit)?)
     }
 
     /// As `find_misplaced`, among `count` entries from the one the cursor stands on.
-    fn find_from_here(&self, trees: &mut Btree, key: &[ValueRef<'_>], count: usize) -> Result<bool, VmError> {
+    fn find_from_here(
+        &self,
+        trees: &mut Btree,
+        key: &[ValueRef<'_>],
+        count: usize,
+        length_limit: usize,
+    ) -> Result<bool, VmError> {
         let KeyPosition { order, computed_columns, .. } = &self.position;
         for _ in 0..count {
-            let record = trees.payload(self.any.id)?;
+            let record = payload_within(trees, self.any.id, length_limit)?.ok_or(BtreeError::NoEntry)?;
             if differs_in_computed_alone(order, &record, key, computed_columns)? {
                 return Ok(true);
             }

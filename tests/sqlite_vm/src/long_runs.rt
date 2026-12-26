@@ -1,0 +1,506 @@
+//! What a machine counts of its statements, the bound of a run, and how the progress hook ends what takes long within
+//! one instruction.
+
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{Collation, PageNumber};
+use rattlebell__sqlite_pager::{Patience, Waiting, WriteIntent};
+use rattlebell__sqlite_vfs::MemoryVfs;
+use rattlebell__sqlite_vm::{
+    CountedStep, DatabaseUse, Direction, IndexSource, Instruction, Machine, MachineSettings, Program, Register,
+    Root, RoutineBuilder, SorterSettings, StatementCounters, Step, TableSource, VmError,
+};
+use sqlite_test_support::files::{crash_of_program, read_file};
+use sqlite_test_support::lawful;
+use sqlite_test_support::watched_vfs::{refuse_calls, Refusal};
+
+use super::ascending;
+use super::shelf::Shelf;
+use super::stored_table::{create_table, cursor_on, insert, push_insert, rowids, select, StoredTable};
+use super::support::{
+    begin, blob, build_calling_program, build_program, connect, connecting, count_questions, counters_of, execute,
+    failure_of, integer, integers, load_one, open_machine, open_machine_with, open_planted, over_table, push_emit,
+    push_emit_value, push_insert_row, push_invoke, push_scan, push_walk, remaining_rows, roll_back, run_nested,
+    run_program, sorting, start, DATABASE, MAIN, NULL, READING, WRITING,
+};
+
+pub fn run() {
+    check_counters();
+    check_counters_of_nested_statements();
+    check_instruction_limit();
+    check_instruction_limit_of_nested_statements();
+    check_what_the_limit_undoes();
+    check_walks();
+    check_ephemeral_trees();
+    check_what_an_interrupted_walk_undoes();
+    check_refused_undo_of_an_interrupted_walk();
+    check_sorter();
+    check_interrupted_wait();
+    check_laws();
+}
+
+fn check_counters() {
+    let (_, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
+    let statement = machine.prepare(select(table));
+    assert_eq!(machine.statement_counters(statement), Some(StatementCounters::default()));
+    // Rewind, and Rowid, EmitRow, and Step for each of the rows, and Halt. The third step finds no row.
+    let once = StatementCounters { runs: 1, instructions: 11, full_scan_steps: 2, ..StatementCounters::default() };
+    let expected = [(3, 0), (6, 1), (9, 2), (11, 2)];
+    for (instructions, full_scan_steps) in expected {
+        machine.step(statement).unwrap();
+        let counters = StatementCounters { instructions, full_scan_steps, ..once };
+        assert_eq!(machine.statement_counters(statement), Some(counters));
+    }
+    // They go on over the runs and stay behind a reset.
+    remaining_rows(&mut machine, statement).unwrap();
+    machine.reset(statement).unwrap();
+    let twice = StatementCounters { runs: 2, instructions: 22, full_scan_steps: 4, ..once };
+    assert_eq!(machine.statement_counters(statement), Some(twice));
+    machine.finalize(statement).unwrap();
+    assert_eq!(machine.statement_counters(statement), None);
+
+    // A step counts as what its loop is, and each sort counts, also of nothing.
+    let stepping = |counted_as| {
+        build_program(&[READING], |routine| {
+            let (cursor, sorter) = (cursor_on(routine, table), routine.sorter(vec![ascending(Collation::Binary)], 1));
+            let (each, end) = (routine.label(), routine.label());
+            let direction = Direction::Backwards;
+            routine.push(Instruction::Rewind { cursor: cursor.into(), direction, if_empty: end });
+            routine.place(each);
+            routine.push(Instruction::Step { cursor: cursor.into(), direction, to: each, counted_as });
+            routine.place(end);
+            for _ in 0..2 {
+                let empty = routine.label();
+                routine.push(Instruction::Sort { sorter, if_empty: empty });
+                routine.place(empty);
+            }
+        })
+    };
+    let uncounted = StatementCounters { runs: 1, instructions: 7, sorts: 2, ..StatementCounters::default() };
+    for (counted_as, expected) in [
+        (None, uncounted),
+        (Some(CountedStep::FullScan), StatementCounters { full_scan_steps: 2, ..uncounted }),
+        (Some(CountedStep::AutomaticIndex), StatementCounters { automatic_index_steps: 2, ..uncounted }),
+    ] {
+        assert_eq!(counters_of(&mut machine, stepping(counted_as)), expected);
+    }
+    let rewinding = build_program(&[], |routine| {
+        let index = routine.ephemeral_index(vec![ascending(Collation::Binary)]);
+        let cursor = routine.index_cursor(IndexSource::Ephemeral(index), 1);
+        for _ in 0..2 {
+            let if_empty = routine.label();
+            routine.push(Instruction::RewindSorted { cursor, if_empty });
+            routine.place(if_empty);
+        }
+    });
+    assert_eq!(counters_of(&mut machine, rewinding).sorts, 2);
+
+    // A key that is in the filter is searched for, and one that is not is spared.
+    let program = build_program(&[], |routine| {
+        let (filter, key) = (routine.bloom_filter(1000, 1), load_one(routine, integer(1)));
+        routine.push(Instruction::AddToFilter { filter, key: key.into() });
+        for value in [1, 2, 3] {
+            let (key, if_absent) = (load_one(routine, integer(value)), routine.label());
+            routine.push(Instruction::JumpIfNotInFilter { filter, key: key.into(), to: if_absent });
+            routine.place(if_absent);
+        }
+    });
+    let counters = counters_of(&mut machine, program);
+    assert_eq!((counters.filter_hits, counters.filter_misses), (2, 1));
+
+    // A run counts that could not begin, and the instruction that failed.
+    let outdated = build_program(&[DatabaseUse { schema_cookie: Some(77), ..READING }], |_| {});
+    let statement = machine.prepare(outdated);
+    assert_eq!(machine.step(statement), Err(VmError::SchemaChanged));
+    let begun = StatementCounters { runs: 1, ..StatementCounters::default() };
+    assert_eq!(machine.statement_counters(statement), Some(begun));
+    let failing = build_program(&[WRITING], |routine| {
+        let (cursor, rowid) = (cursor_on(routine, table), load_one(routine, integer(9)));
+        routine.push(Instruction::RequireRow { cursor, rowid });
+    });
+    let statement = machine.prepare(failing);
+    assert_eq!(machine.step(statement), Err(VmError::MissingRow));
+    assert_eq!(machine.statement_counters(statement), Some(StatementCounters { instructions: 2, ..begun }));
+}
+
+/// A table whose scans run `program` to its end, connected.
+fn connect_running(machine: &mut Machine, program: Arc<Program>) -> Arc<Program> {
+    let shelf = Shelf::new(1, vec![vec![integer(1).into()]])
+        .on_filter(move |_, host| run_nested(host, program.clone(), Vec::new()).map(|_| ()))
+        .eponymous();
+    execute(machine, connecting(&shelf)).unwrap();
+    over_table(&[READING], &shelf, |routine, table| {
+        let (cursor, arguments) = (routine.virtual_cursor(table), load_one(routine, NULL));
+        push_scan(routine, cursor, 0, None, arguments.into(), |routine| push_emit_value(routine, NULL));
+    })
+}
+
+/// What a virtual table does with programs of its own is none of what the statement did.
+fn check_counters_of_nested_statements() {
+    let (_, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
+    let nested = select(table);
+    let scanning = connect_running(&mut machine, nested);
+    // Load, VirtualFilter, Load, EmitRow, VirtualNext, and Halt.
+    let expected = StatementCounters { runs: 1, instructions: 6, ..StatementCounters::default() };
+    assert_eq!(counters_of(&mut machine, scanning), expected);
+}
+
+fn limited(limit: u64) -> MachineSettings {
+    MachineSettings { instruction_limit: NonZeroU64::new(limit), ..MachineSettings::default() }
+}
+
+fn check_instruction_limit() {
+    // Two instructions for each row and the end.
+    let program = || {
+        build_program(&[], |routine| {
+            for value in 1..=3 {
+                push_emit_value(routine, integer(value));
+            }
+        })
+    };
+    let (_, mut machine) = open_machine_with(limited(7));
+    let statement = machine.prepare(program());
+    // Each run has the whole of it, also behind an early reset.
+    for _ in 0..2 {
+        assert_eq!(remaining_rows(&mut machine, statement), Ok(integers(1..=3)));
+        assert_eq!(machine.step(statement), Ok(Step::Row));
+        machine.reset(statement).unwrap();
+    }
+
+    // Two statements in turns have their own, and the progress hook hears of none.
+    machine.change_settings(|settings| *settings = limited(6));
+    machine.set_progress_hook(Some((NonZeroU32::new(1000).unwrap(), Box::new(|| true))));
+    let other = machine.prepare(program());
+    for statement in [statement, other, statement, other, statement, other] {
+        assert_eq!(machine.step(statement), Ok(Step::Row));
+    }
+    for statement in [statement, other] {
+        assert_eq!(machine.step(statement), Err(VmError::TooManyInstructions));
+        assert_eq!(machine.message(statement), Some("interrupted"));
+        assert_eq!(machine.step(statement), Ok(Step::Row));
+    }
+    assert_eq!(VmError::TooManyInstructions.code().number(), 9);
+    assert_eq!(failure_of(&mut machine, select_nothing(7)), (VmError::TooManyInstructions, "interrupted".to_string()));
+    machine.change_settings(|settings| settings.instruction_limit = None);
+    assert_eq!(remaining_rows(&mut machine, statement), Ok(integers(2..=3)));
+}
+
+/// A program of `count` instructions that gives no row.
+fn select_nothing(count: usize) -> Arc<Program> {
+    build_program(&[], |routine| {
+        for _ in 1..count {
+            load_one(routine, NULL);
+        }
+    })
+}
+
+/// The instructions of a trigger and of the programs of a virtual table are those of the statement that runs them.
+fn check_instruction_limit_of_nested_statements() {
+    let (_, mut machine) = open_machine();
+    let scanning = connect_running(&mut machine, select_nothing(20));
+    for (limit, expected) in [(26, Ok(vec![vec![NULL]])), (25, Err(VmError::TooManyInstructions))] {
+        machine.change_settings(|settings| settings.instruction_limit = NonZeroU64::new(limit));
+        let statement = machine.prepare(scanning.clone());
+        assert_eq!(remaining_rows(&mut machine, statement), expected);
+    }
+    // The nested one fails for the root.
+    machine.change_settings(|settings| settings.instruction_limit = NonZeroU64::new(10));
+    assert_eq!(run_program(&mut machine, scanning), Err(VmError::TooManyInstructions));
+
+    let invoking = build_calling_program(
+        ("trigger", 1),
+        |routine, _| {
+            load_one(routine, NULL);
+        },
+        |routine, trigger| {
+            let argument = load_one(routine, NULL);
+            push_invoke(routine, trigger, argument, false);
+        },
+    );
+    // Load and Invoke, Load and Halt within, and Halt.
+    for (limit, expected) in [(5, Ok(Vec::new())), (4, Err(VmError::TooManyInstructions))] {
+        machine.change_settings(|settings| settings.instruction_limit = NonZeroU64::new(limit));
+        assert_eq!(run_program(&mut machine, invoking.clone()), expected);
+    }
+}
+
+/// It undoes what an interrupt does: nothing of a transaction where the statement only reads, else all of it.
+fn check_what_the_limit_undoes() {
+    let (_, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    machine.change_settings(|settings| *settings = limited(5));
+    assert_eq!(run_program(&mut machine, select_nothing(6)), Err(VmError::TooManyInstructions));
+    assert!(machine.is_in_transaction());
+    assert_eq!(execute(&mut machine, insert(table, &[2, 3])), Err(VmError::TooManyInstructions));
+    assert!(!machine.is_in_transaction());
+    machine.change_settings(|settings| *settings = MachineSettings::default());
+    assert_eq!(rowids(&mut machine, table), []);
+}
+
+/// More than two hundred, so that a walk over the table asks twice.
+const ROWS: i64 = 250;
+
+/// A connection to a database with a table whose rows take a page each.
+fn open_paged() -> (Arc<MemoryVfs>, Machine, StoredTable) {
+    let (vfs, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    let program = build_program(&[WRITING], |routine| {
+        let cursor = cursor_on(routine, table);
+        for rowid in 1..=ROWS {
+            push_insert_row(routine, cursor, rowid, &[blob(&[7; 400])]);
+        }
+    });
+    execute(&mut machine, program).unwrap();
+    (vfs, machine, table)
+}
+
+/// The programs that go over every page of a table in one instruction, each with whether it writes.
+fn walks_over(table: StoredTable) -> Vec<(&'static str, bool, Arc<Program>)> {
+    let root = Root::Page(table.root);
+    vec![
+        ("Count", false, over_registers(READING, |routine, [into, _]| {
+            let cursor = cursor_on(routine, table).into();
+            routine.push(Instruction::Count { cursor, into });
+        })),
+        ("CheckIntegrity", false, over_registers(READING, |routine, [into, budget]| {
+            let roots = vec![PageNumber::FIRST, table.root];
+            routine.push(Instruction::CheckIntegrity { database: MAIN, roots, budget, into });
+        })),
+        ("ClearTree", true, over_registers(WRITING, |routine, _| {
+            routine.push(Instruction::ClearTree { database: MAIN, root, is_counted: true });
+        })),
+        ("Clear", true, over_registers(WRITING, |routine, _| {
+            let cursor = cursor_on(routine, table).into();
+            routine.push(Instruction::Clear { cursor });
+        })),
+        ("DropTree", true, over_registers(WRITING, |routine, [into, _]| {
+            routine.push(Instruction::DropTree { database: MAIN, root, into });
+        })),
+    ]
+}
+
+/// A program that gives out the first of two registers behind what `write` does with them. Both begin with 100.
+fn over_registers(access: DatabaseUse, write: impl FnOnce(&mut RoutineBuilder, [Register; 2])) -> Arc<Program> {
+    build_program(&[access], |routine| {
+        let registers = [100, 100].map(|value| load_one(routine, integer(value)));
+        write(routine, registers);
+        push_emit(routine, registers[0]);
+    })
+}
+
+/// How often `program` has the hook asked beside once for each instruction, and how often in all.
+fn questions_of(machine: &mut Machine, program: Arc<Program>) -> (u64, u64) {
+    let asked = count_questions(machine, NonZeroU32::MIN);
+    let instructions = counters_of(machine, program).instructions;
+    machine.set_progress_hook(None);
+    let asked = asked.load(Ordering::Relaxed);
+    // Nothing is behind the first instruction for which the hook could be asked.
+    (asked + 1 - instructions, asked)
+}
+
+fn check_walks() {
+    for (name, _, _) in walks_over(open_paged().2) {
+        let (_, mut machine, table) = open_paged();
+        let walk = || walks_over(table).into_iter().find(|(other, ..)| *other == name).unwrap().2;
+        assert_eq!(questions_of(&mut machine, walk()).0, 2, "{}", name);
+
+        // Each hundredth page counts as a hundred instructions, so the hook is asked less often by a longer interval.
+        let (_, mut machine, _) = open_paged();
+        let asked = count_questions(&mut machine, NonZeroU32::new(150).unwrap());
+        execute(&mut machine, walk()).unwrap();
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "{}", name);
+    }
+}
+
+/// Copies the rows of a table into an ephemeral one that a call has for itself, whose end empties it.
+fn copying_within_a_call(table: StoredTable) -> Arc<Program> {
+    build_calling_program(
+        ("copy", 1),
+        |routine, _| {
+            let from = cursor_on(routine, table);
+            let copy = routine.ephemeral_table();
+            let into = routine.table_cursor(TableSource::Ephemeral(copy), 1);
+            let (rowid, record) = (routine.register(), routine.register());
+            push_walk(routine, from, Direction::Forwards, |routine| {
+                routine.push(Instruction::Rowid { cursor: from, into: rowid });
+                routine.push(Instruction::RowData { cursor: from.into(), into: record });
+                routine.push(Instruction::InsertRow {
+                    cursor: into,
+                    rowid,
+                    record,
+                    is_counted: false,
+                    is_last_rowid: false,
+                    reported: None,
+                });
+            });
+        },
+        |routine, copy| {
+            let argument = load_one(routine, NULL);
+            push_invoke(routine, copy, argument, false);
+        },
+    )
+}
+
+fn check_ephemeral_trees() {
+    let (_, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    let program = build_program(&[WRITING], |routine| {
+        let cursor = cursor_on(routine, table);
+        // More than two hundred pages of the 4096 bytes that those of ephemeral trees have.
+        push_insert_row(routine, cursor, 1, &[blob(&vec![7; 1_000_000])]);
+    });
+    execute(&mut machine, program).unwrap();
+    let (beside, in_all) = questions_of(&mut machine, copying_within_a_call(table));
+    assert_eq!(beside, 2);
+    for question in 1..=in_all {
+        interrupt_at(&mut machine, question);
+        let copied = run_program(&mut machine, copying_within_a_call(table));
+        assert_eq!(copied, Err(VmError::Interrupted), "question {}", question);
+    }
+    machine.set_progress_hook(None);
+    assert_eq!(rowids(&mut machine, table), [1]);
+}
+
+/// Has the hook say yes to the question of this number, counted from 1, and no to every other.
+fn interrupt_at(machine: &mut Machine, question: u64) {
+    let mut asked = 0;
+    let is_interrupted = move || {
+        asked += 1;
+        asked == question
+    };
+    machine.set_progress_hook(Some((NonZeroU32::MIN, Box::new(is_interrupted))));
+}
+
+/// Has the hook, which says yes, be asked by a walk alone, since a program here has fewer instructions than that.
+fn interrupt_walks(machine: &mut Machine) {
+    machine.set_progress_hook(Some((NonZeroU32::new(100).unwrap(), Box::new(|| true))));
+}
+
+/// Half of a tree can be gone then. Without a transaction begun by hand the statement is undone, else all of that where
+/// the statement writes, as SQLite does for an interrupt.
+fn check_what_an_interrupted_walk_undoes() {
+    let whole: Vec<i64> = (1..=ROWS).collect();
+    let (_, _, table) = open_paged();
+    for (name, is_writing, walk) in walks_over(table) {
+        for is_by_hand in [false, true] {
+            let (vfs, mut machine, _) = open_paged();
+            let before = read_file(&*vfs, DATABASE);
+            if is_by_hand {
+                begin(&mut machine);
+                execute(&mut machine, insert(table, &[1000])).unwrap();
+            }
+            interrupt_walks(&mut machine);
+            let failure = (VmError::Interrupted, "interrupted".to_string());
+            assert_eq!(failure_of(&mut machine, walk.clone()), failure, "{}", name);
+            machine.set_progress_hook(None);
+            assert_eq!(machine.is_in_transaction(), is_by_hand && !is_writing, "{}", name);
+            if machine.is_in_transaction() {
+                assert_eq!(rowids(&mut machine, table).last(), Some(&1000));
+                roll_back(&mut machine);
+            }
+            assert_eq!(rowids(&mut machine, table), whole, "{}", name);
+            assert!(read_file(&*vfs, DATABASE) == before, "{}", name);
+            // The walk comes to its end once nobody stops it.
+            execute(&mut machine, walk.clone()).unwrap();
+        }
+    }
+}
+
+/// The undo of a walk that was stopped meets a file system that fails at each call in turn. The table stays whole.
+fn check_refused_undo_of_an_interrupted_walk() {
+    let whole: Vec<i64> = (1..=ROWS).collect();
+    let (old, _, table) = open_paged();
+    let old = read_file(&*old, DATABASE);
+    let clearing = || {
+        over_registers(WRITING, |routine, _| {
+            let root = Root::Page(table.root);
+            routine.push(Instruction::ClearTree { database: MAIN, root, is_counted: true });
+        })
+    };
+    // The calls of the walk itself are many, so of these every thirteenth fails.
+    let (_, vfs, mut machine) = open_planted(&old);
+    interrupt_walks(&mut machine);
+    vfs.refuse(Refusal::Nothing);
+    assert_eq!(execute(&mut machine, clearing()), Err(VmError::Interrupted));
+    let calls = vfs.calls();
+    assert!(calls > 100, "{} calls", calls);
+    let last_ones = calls - 60..=calls;
+    refuse_calls((1..calls - 60).step_by(13).chain(last_ones), |refusal| {
+        let (files, vfs, mut machine) = open_planted(&old);
+        interrupt_walks(&mut machine);
+        vfs.refuse(refusal);
+        assert!(execute(&mut machine, clearing()).is_err(), "{:?}", refusal);
+        let is_refused = vfs.lift_refusal();
+        assert!(is_refused, "{:?}", refusal);
+        machine.set_progress_hook(None);
+        let after_crash = connect(&crash_of_program(&files, DATABASE));
+        for mut machine in [after_crash, machine] {
+            assert_eq!(rowids(&mut machine, table), whole, "{:?}", refusal);
+        }
+        is_refused
+    });
+}
+
+/// Each record that a merge moves counts, and a no at any of them ends the statement.
+fn check_sorter() {
+    const COUNT: i64 = 40;
+    let sorter_of = |memory_limit| {
+        let sorter = SorterSettings { memory_limit };
+        open_machine_with(MachineSettings { sorter, ..MachineSettings::default() }).1
+    };
+    assert_eq!(questions_of(&mut sorter_of(1_000_000), sorting(COUNT, &[])).0, 0);
+    // More runs than one merge takes, so that a pass before it moves every record.
+    let mut machine = sorter_of(1);
+    let (beside, in_all) = questions_of(&mut machine, sorting(COUNT, &[]));
+    assert_eq!(beside as i64, COUNT);
+    for question in 1..=in_all {
+        interrupt_at(&mut machine, question);
+        assert_eq!(run_program(&mut machine, sorting(COUNT, &[])), Err(VmError::Interrupted), "{}", question);
+    }
+    interrupt_at(&mut machine, in_all + 1);
+    assert_eq!(run_program(&mut machine, sorting(COUNT, &[])), Ok(integers(1..=COUNT)));
+}
+
+/// An interrupt of the wait for a lock, before a statement could begin. As behind any other, a transaction begun by
+/// hand goes on where the statement only reads, and is rolled back where it writes.
+fn check_interrupted_wait() {
+    let (vfs, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    let mut other = connect(&vfs);
+    let writing_alone = DatabaseUse { write: Some(WriteIntent::Exclusive), ..WRITING };
+    let holding = build_program(&[writing_alone], |routine| {
+        let cursor = cursor_on(routine, table);
+        push_insert(routine, cursor, 1);
+        push_emit_value(routine, NULL);
+    });
+    let holder = start(&mut other, holding);
+    let interrupt = Arc::new(AtomicBool::new(true));
+    machine.set_waiting(Waiting { patience: Patience::Timeout(60_000), interrupt: Some(interrupt.clone()) });
+    for is_by_hand in [false, true] {
+        if is_by_hand {
+            begin(&mut machine);
+        }
+        for (program, is_writing) in [(select(table), false), (insert(table, &[2]), true)] {
+            let failure = (VmError::Interrupted, "interrupted".to_string());
+            assert_eq!(failure_of(&mut machine, program), failure);
+            assert_eq!(machine.is_in_transaction(), is_by_hand && !is_writing);
+        }
+    }
+    remaining_rows(&mut other, holder).unwrap();
+    interrupt.store(false, Ordering::Relaxed);
+    execute(&mut machine, insert(table, &[2])).unwrap();
+    assert_eq!(rowids(&mut other, table), [1, 2]);
+}
+
+fn check_laws() {
+    let of = |runs| StatementCounters { runs, ..StatementCounters::default() };
+    assert!(lawful::holds_laws(&of(1), &of(1), &of(2)));
+}
