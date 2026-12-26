@@ -169,6 +169,13 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'the settings in a row', path: publicRowPath, text: 'use crate::settings::A;', rule: 'rule 7', line: 1 },
     { name: 'a machine in settings', path: publicSettingsPath, text: '\nstruct A(Machine);', rule: 'rule 7', line: 2 },
     { name: 'a machine in the root', path: publicRootPath, text: 'pub use b::Machine;', rule: 'rule 7', line: 1 },
+    ...['tests/sqlite/src/sessions/calls.rt', 'tests/src/interop/vm.rt'].map((path) => ({
+      name: `the dialect in the submodule ${path}`,
+      path: path,
+      text: '//! Calls.\n#![dialect(Rust)]',
+      rule: 'rule 4',
+      line: 2,
+    })),
   ];
 
   for (const testCase of refusedCases)
@@ -246,6 +253,9 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'the modules of a core', path: searchCorePath, text: 'pub mod position;\npub mod query;' },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
     { name: 'the one proof file', path: 'packages/sqlite_vfs/proofs/Lib.antt', text: '' },
+    { name: 'the dialect in the root of a test crate', path: 'tests/sqlite/src/lib.rt', text: '#![dialect(Rust)]' },
+    { name: 'the dialect in the test program', path: 'tests/src/main.rt', text: '#![dialect(Rust)]' },
+    { name: 'another dialect in a submodule', path: 'tests/support/src/lawful.rt', text: '#![dialect(Rattle)]' },
   ];
 
   for (const testCase of acceptedCases)
@@ -269,6 +279,42 @@ describe('findRuleBreaches of a source file', () =>
 
       assert.equal(breaches.length, 1);
       assert.ok(breaches[0].startsWith(`${refusedFile.rule}: ${refusedFile.path}: `), breaches[0]);
+    });
+  }
+});
+
+describe('findRuleBreaches of the examples in a README', () =>
+{
+  const example = 'fn a() -> u8 {\n    1\n}';
+  const exampleReadme = `# a\n\n- b:\n\n  \`\`\`rust\n  ${example.replaceAll('\n', '\n  ')}\n  \`\`\`\n\n\`\`\`sh\nls\n\`\`\`\n`;
+
+  const findExampleBreaches = (testPath, testText) =>
+  {
+    return findPagerBreaches({
+      files: [
+        { path: 'packages/sqlite/README.md', text: exampleReadme },
+        { path: testPath, text: testText },
+      ],
+    });
+  };
+
+  it('accepts one that a test of the package holds, whatever its blank space', () =>
+  {
+    assert.deepEqual(findExampleBreaches('tests/sqlite/src/readme.rt', `use b;\n\n${example}\n\nfn c() {}\n`), []);
+  });
+
+  const refusedCases = [
+    { name: 'one that differs', path: 'tests/sqlite/src/readme.rt', text: example.replace('1', '2') },
+    { name: 'one that the tests of another package hold', path: 'tests/sqlite_vfs/src/readme.rt', text: example },
+  ];
+
+  for (const testCase of refusedCases)
+  {
+    it(`refuses ${testCase.name}`, () =>
+    {
+      assert.deepEqual(findExampleBreaches(testCase.path, testCase.text), [
+        'readme: packages/sqlite/README.md:5: no file of tests/sqlite/ holds this example',
+      ]);
     });
   }
 });

@@ -2,10 +2,10 @@
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
 # argument: the tests of the scripts, in every folder below scripts, pass; every package is wired into the
 # test program, carries the root LICENSE, keeps what scripts/check-package-rules.mjs holds,
-# which is rules 1, 3, 5, 6 and 7 of CONTRIBUTING.md as far as a search of the code and the manifests can and
-# the column "Builds on" of the README, and passes the local rules of a publish; then the test program builds
-# and runs. Exit 0 is a pass. scripts/check-against-sqlite.sh and scripts/check-verified-build.sh are the
-# other checks.
+# which is rules 1 and 3 to 7 of CONTRIBUTING.md as far as a search of the code and the manifests can, the
+# column "Builds on" of the README, and that the tests hold the examples in the README of sqlite, and passes
+# the local rules of a publish; then the test program builds and runs. Exit 0 is a pass.
+# scripts/check-against-sqlite.sh and scripts/check-verified-build.sh are the other checks.
 set -eu
 
 . "$(dirname "$0")/script-base.sh"

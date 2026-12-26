@@ -46,7 +46,8 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    the package defines that derives every lawful trait and that no other checked type of the package holds, so the build
    refuses a type that is only loose: a lawful derive takes no field that is. A type that derives fewer of them under
    rule 2, or has only one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of
-   `Eq` and `Hash` in one.
+   `Eq` and `Hash` in one. `scripts/check.sh` refuses the Rust dialect in a submodule, and an example in the README of
+   `sqlite` that stands in no file of `tests/sqlite/`, so that the build compiles what the README shows.
 
    What the tests of several packages share has one of two homes. The crate in `tests/support/`, `sqlite_test_support`,
    holds what belongs to no one package, such as a page number or a file system that fails. What builds on one package,
