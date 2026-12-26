@@ -214,9 +214,11 @@ the call, and can go to another thread. A connection that changes its functions 
   `SchemaPlan` has the `DeclaredTable` too, and its `ModuleWork` says what becomes of the handle. For CREATE VIRTUAL
   TABLE it is a new one, which `Instruction::VirtualCreate` connects and the connection keeps. DROP TABLE and a rename
   ask for the table as every statement over it does, so without its module they are `no such module`, as in SQLite. A
-  declaration with more columns than `SchemaSettings::limits` allows
-  or with a NUL in a text is `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the
-  key of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
+  declaration with more columns than `SchemaSettings::limits` allows or with a NUL in a text is
+  `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the key of a table WITHOUT ROWID,
+  and a table WITHOUT ROWID that takes writes with a key of several columns.
+- `Environment::read_declaration` reads the CREATE TABLE by which a module declares its table, with the messages of
+  `sqlite3_declare_vtab`. A `SqlCompiler` of `sqlite_vm` answers a call of that name by it.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 - `TextSettings` of `sqlite_vm` belongs to one text, with the default of a plain statement. For the SQL that a virtual
@@ -466,6 +468,9 @@ limit. Beside them:
 - **A virtual table named `sqlite_sequence` or `sqlite_stat1` to `sqlite_stat4`**, which only `writable_schema` can make,
   keeps its rows where DROP TABLE, DROP INDEX, a rename of a table, or ANALYZE of one table or index changes them in
   SQLite.
+- **The CREATE TABLE by which a module declares its table** can have any name for the table. SQLite refuses one in a
+  database that is not there and one that begins with `sqlite_`. Of a table with a rowid the pragmas show no key, unless
+  the module names a `row_key`, and SQLite shows the one of the text, which it goes by nowhere.
 - **The index of a virtual table WITHOUT ROWID** has the name of the table in its own, as in `sqlite_butoindex_t_1`.
   SQLite puts the name there that the module gives the table in its declaration.
 - **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected

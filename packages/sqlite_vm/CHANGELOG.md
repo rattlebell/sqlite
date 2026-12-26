@@ -34,6 +34,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - read a changed schema within the statement that changed it (#66)
   - `SqlCompiler` has the new method `read_schema`, which `Instruction::ReadSchema` calls. One that does nothing and
     answers `Ok` leaves the schema as it knew it, and nobody else tells it of the change.
+- let a module declare its table by SQL (#67)
+  - `SqlCompiler` has the new method `read_declaration`, and so has `HostStatement`.
+  - `ColumnDeclaration` has the new field `is_not_null`, which `ColumnDeclaration::new` sets to `false`.
 
 ### Features
 
@@ -98,6 +101,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::ReadSchema` has the `SqlCompiler` read a schema as `OP_ParseSchema` does. One that cannot be read
     fails the statement, which undoes its change. `Machine::take_changed_schemas` does not name one that was read so.
   - `VmError::TooManySchemaObjects` is for a compiler that finds more objects in a schema than its limit.
+- let a module declare its table by SQL (#67)
+  - `HostStatement::read_declaration` has the `SqlCompiler` read a CREATE TABLE and gives the `TableDeclaration` of it,
+    as `sqlite3_declare_vtab` does, for a module whose columns come of the arguments of the table.
+  - `ColumnDeclaration::is_not_null` is a column that the module declares NOT NULL. Whoever plans a query may rest on
+    it, and nobody checks what the module gives.
 
 ### Fixes
 

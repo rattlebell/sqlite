@@ -170,6 +170,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     ANALYZE left in `sqlite_stat1`.
   - `BoundExpression::collated`, which puts a COLLATE around an expression, and `is_collated`, whether one stands there,
     are public, and `without_collations` gives what stands behind every COLLATE around one.
+- let a module declare its table by SQL (#67)
+  - `Environment::read_declaration` reads the CREATE TABLE by which a module declares its table, with the messages of
+    SQLite, for the method of that name of a `SqlCompiler` of `sqlite_vm`.
+  - A column that a module declares NOT NULL is one in its `Table`, so `table_info` shows it, and `IS NULL` of it is 0.
 
 ### Fixes
 
