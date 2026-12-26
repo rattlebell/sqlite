@@ -557,8 +557,6 @@ Each changes the same setting as the field of `Settings` for it. These have an a
   triggers, where SQLite counts otherwise.
 - `page_size` and `auto_vacuum` hold for the database that is named, also for its next VACUUM, where SQLite has one such
   setting for all.
-- `auto_vacuum` leaves a file without a page as it is until something is written, so a later `page_size` or `encoding`
-  still counts. SQLite writes the first page at once, which settles both.
 - `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
 - `encoding` cannot change that of a file that has a page.
 
