@@ -748,8 +748,8 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 271,309      | 12,667              |
-| unsupported | 52,052       | 6,295               |
+| passed      | 271,309      | 13,677              |
+| unsupported | 52,052       | 5,285               |
 | left out    | 0            | 29,796              |
 
 - **Failed:** a few records, most of which need the table-valued function of a PRAGMA, such as `pragma_table_info`,
@@ -771,22 +771,23 @@ Measured on 2026-12-26 on Intel(R) Xeon(R) Processor @ 2.10GHz, 4 cores:
 version 0.1.0 of this package, built by Rattle 3237c1496bb7 with `-O3`,
 against SQLite 3.54.1 in Node 24.24.0.
 
-| What                                                      | This package |  SQLite | Ratio |     Spread |
-| --------------------------------------------------------- | -----------: | ------: | ----: | ---------: |
-| Open the file, run one query, close: 200 times            |        96 ms |  9.8 ms |   9.8 |  9 %, 38 % |
-| INSERT 100,000 rows in one transaction                    |       474 ms |  113 ms |   4.2 |  3 %, 13 % |
-| INSERT 1,000 rows, each in its own transaction            |       481 ms |  489 ms |   1.0 | 10 %, 11 % |
-| Find a row by its rowid, 100,000 times                    |       806 ms |  444 ms |   1.8 |   0 %, 2 % |
-| Find a row by an index, 100,000 times                     |       934 ms |  441 ms |   2.1 |   2 %, 2 % |
-| Filter 100,000 rows without an index                      |        53 ms |  5.8 ms |   9.2 |   1 %, 6 % |
-| Sort 100,000 rows and read them all                       |       218 ms |   60 ms |   3.6 |   1 %, 3 % |
-| Join 100,000 rows with another table by its index         |       375 ms |   73 ms |   5.1 |   1 %, 0 % |
-| UPDATE a row by an index, 10,000 times in one transaction |        90 ms |   23 ms |   3.9 |   2 %, 8 % |
-| DELETE a row by an index, 10,000 times in one transaction |       112 ms |   32 ms |   3.5 |   8 %, 5 % |
-| LIKE over 100,000 texts                                   |        67 ms | 10.0 ms |   6.7 |  2 %, 29 % |
-| `json_extract` over 100,000 texts                         |       125 ms |   32 ms |   3.8 |   5 %, 1 % |
-| Run the same text 20,000 times, without `prepare`         |       167 ms |  176 ms |   1.0 |   2 %, 3 % |
-| Run 2,000 different texts                                 |       177 ms |   18 ms |  10.0 |   6 %, 2 % |
+| What                                                      | This package | SQLite | Ratio |    Spread |
+| --------------------------------------------------------- | -----------: | -----: | ----: | --------: |
+| Open the file, run one query, close: 200 times            |        67 ms | 7.8 ms |   8.6 |  2 %, 4 % |
+| INSERT 100,000 rows in one transaction                    |       406 ms |  90 ms |   4.5 |  2 %, 9 % |
+| INSERT 1,000 rows, each in its own transaction            |       388 ms | 372 ms |   1.0 | 9 %, 13 % |
+| Find a row by its rowid, 100,000 times                    |       695 ms | 390 ms |   1.8 |  1 %, 2 % |
+| Find a row by an index, 100,000 times                     |       846 ms | 378 ms |   2.2 |  1 %, 2 % |
+| Filter 100,000 rows without an index                      |        49 ms | 5.1 ms |   9.8 |  1 %, 6 % |
+| Sort 100,000 rows and read them all                       |       191 ms |  54 ms |   3.5 |  2 %, 3 % |
+| Join 100,000 rows with another table by its index         |       325 ms |  64 ms |   5.0 |  1 %, 2 % |
+| Filter 100,000 rows by a query within an expression       |       332 ms |  87 ms |   3.8 |  1 %, 3 % |
+| UPDATE a row by an index, 10,000 times in one transaction |        76 ms |  19 ms |   3.9 | 2 %, 14 % |
+| DELETE a row by an index, 10,000 times in one transaction |        95 ms |  27 ms |   3.5 |  1 %, 1 % |
+| LIKE over 100,000 texts                                   |        57 ms | 8.3 ms |   6.9 |  5 %, 1 % |
+| `json_extract` over 100,000 texts                         |       109 ms |  29 ms |   3.7 |  5 %, 6 % |
+| Run the same text 20,000 times, without `prepare`         |       148 ms | 159 ms |   0.9 |  1 %, 9 % |
+| Run 2,000 different texts                                 |       145 ms |  19 ms |   7.4 |  5 %, 4 % |
 
 - **The times are medians** of 5 to 15 runs in turns, each on a file of its own with the default settings of either
   side. The spread is the width of the middle half of them, as a part of the median, first for this package and then for
@@ -800,8 +801,8 @@ against SQLite 3.54.1 in Node 24.24.0.
 - **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
 - **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
   of a build with the option `-O3` of `rattle build`.
-- A query within an expression, a compound such as UNION, a window, and a recursive query are common too, but are not
-  there yet, so nothing of them is measured.
+- A compound such as UNION, a window, and a recursive query are common too, but are not there yet, so nothing of them is
+  measured.
 
 `scripts/benchmark.sh` measures all this again on x86-64 Linux, in about three minutes with the build, and
 `scripts/benchmark.sh join` one case by its name in `scripts/benchmark/cases.mjs`.
@@ -813,8 +814,8 @@ What the planner refuses is `ErrorKind::Unsupported`, whose message names it. Th
 and every UPDATE and DELETE of one. So the full text search of [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and
 the R-tree and Geopoly of [`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) are there on each connection, with
 their functions, with CREATE, ALTER, and DROP of their tables, and with INSERT, but no row is found yet, also by
-`rtreecheck`, which fails. `json_each` gives none either. A query within an expression is on the list too, so the file
-behind ATTACH and `VACUUM INTO` cannot come from one.
+`rtreecheck`, which fails. `json_each` gives none either. A query within an expression is there in a SELECT alone, so the
+file behind ATTACH and `VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 
