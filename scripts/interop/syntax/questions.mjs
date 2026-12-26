@@ -16,6 +16,8 @@ export const encodeStatement = (text) =>
   return Buffer.from(text).toString('latin1');
 };
 
+export const encodeStatements = (texts) => texts.map(encodeStatement);
+
 export const decodeHex = (hex) =>
 {
   return Buffer.from(hex, 'hex').toString();

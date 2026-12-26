@@ -175,11 +175,21 @@ const conditions = [
   (column) => `${column} IS NOT NULL`,
 ];
 
+// A search could find the column in each of them, so SQLite looks at one the other way round where it stands so in a
+// statement: exchangeSides in conditions.mjs.
+const comparisons = [
+  (column) => `${column} = 1`,
+  (column) => `${column} > 1`,
+  (column) => `2 >= ${column}`,
+];
+
+const filterConditions = [...conditions, ...comparisons, (column) => `(${column} = 1 OR ${column} > 2)`];
+
 // One condition, or three of which two are nested to the left or to the right.
 const writeIndexFilter = (random, { columns }) =>
 {
   const [first, second, third] = Array.from({ length: 3 }, () =>
-    random.pickFrom(conditions)(random.pickFrom(columns).name));
+    random.pickFrom(filterConditions)(random.pickFrom(columns).name));
 
   return random.pickFrom([
     first,
@@ -192,6 +202,8 @@ const writeIndexFilter = (random, { columns }) =>
 // What an index holds beside them: what SQLite simplifies, what stands in a mark, a comparison of rows, and JSON.
 const indexExpressions = [
   ...generatedExpressions,
+  ...comparisons,
+  (column) => `${column} = 1 OR 2 < ${column}`,
   (column) => `${column} OR 1`,
   (column) => `0 OR likely(${column})`,
   (column) => `NOT (${column} AND 0)`,
@@ -236,6 +248,8 @@ export const buildConstrainedTable = (random, encoding) =>
   });
 };
 
+const noStatistics = { setup: [], analysis: [] };
+
 // The counts as ANALYZE writes them for an index, though of rows that nobody has: how many there are, and how many of
 // them are alike in the first columns of the key.
 const writeStatistics = (random, { name, values }) =>
@@ -244,19 +258,28 @@ const writeStatistics = (random, { name, values }) =>
     (known) => [...known, 1 + random.pickBelow(known.at(-1))],
     [random.pickFrom([1, 3, 20, 100, 2000, 1000000])],
   );
-  const words = random.pickFrom([[], [], [], ['unordered'], [`sz=${1 + random.pickBelow(400)}`]]);
+  const words = random.pickFrom([[], [], [], [], ['unordered'], ['noskipscan'], [`sz=${1 + random.pickBelow(400)}`]]);
 
   return `UPDATE sqlite_stat1 SET stat = '${[...counts, ...words].join(' ')}' WHERE idx = '${name}'`;
 };
 
+// What makes the statistics of a database: { setup, analysis }, where setup is for sqlite3 alone, and analysis for each
+// side over its own copy.
 const buildStatistics = (random, indexes) =>
 {
   const invented = indexes.filter(() => random.pickBelow(3) > 0).map((index) => writeStatistics(random, index));
+  const limit = `PRAGMA analysis_limit = ${random.pickFrom([1, 2, 5, 10])}`;
 
-  return random.pickFrom([[], ['ANALYZE'], ['ANALYZE', ...invented]]);
+  return random.pickFrom([
+    noStatistics,
+    { setup: ['ANALYZE', ...invented], analysis: [] },
+    { setup: [], analysis: ['ANALYZE'] },
+    // Without the invented ones, whose sz= the connection of sqlite3 would keep behind its own ANALYZE.
+    { setup: ['ANALYZE'], analysis: [limit, 'ANALYZE'] },
+  ]);
 };
 
-// The same with one to three indexes, more rows, and in two of three tables with statistics.
+// The same with one to three indexes, more rows, and in three of four tables with statistics.
 export const buildIndexedTable = (random, encoding) =>
 {
   return buildTable(random, encoding, {
@@ -289,7 +312,7 @@ const buildJoinedTable = (random, encoding, { name, sourceCount }) =>
   });
 };
 
-// Tables that are joined: { tables, sourceCount, setup }, with how many sources a join over them has at most.
+// Tables that are joined: { tables, sourceCount, setup, analysis }, with how many sources a join over them has at most.
 export const buildJoinedTables = (random, encoding) =>
 {
   const sourceCount = random.pickFrom([2, 2, 2, 3, 3, 3, 4, 4, 5, 6]);
@@ -300,7 +323,8 @@ export const buildJoinedTables = (random, encoding) =>
   return {
     tables: tables,
     sourceCount: sourceCount,
-    setup: [...tables.flatMap((table) => table.setup), ...statistics],
+    setup: [...tables.flatMap((table) => table.setup), ...statistics.setup],
+    analysis: statistics.analysis,
   };
 };
 
@@ -309,7 +333,7 @@ const plainParts = {
   mostRows: 12,
   constrain: (columns) => columns,
   buildIndexes: () => [],
-  buildStatistics: () => [],
+  buildStatistics: () => noStatistics,
 };
 
 export const buildTable = (random, encoding, parts = plainParts) =>
@@ -338,6 +362,7 @@ export const buildTable = (random, encoding, parts = plainParts) =>
     columns: addition.columns,
     indexes: indexes,
     isStrict: isStrict,
-    setup: [creation, ...indexes.map((index) => index.sql), ...inserts, ...addition.setup, ...statistics],
+    setup: [creation, ...indexes.map((index) => index.sql), ...inserts, ...addition.setup, ...statistics.setup],
+    analysis: statistics.analysis,
   };
 };

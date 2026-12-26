@@ -1,0 +1,250 @@
+//! An OR whose sides each find their rows by a search of their own, and one that SQLite makes a single comparison or a
+//! list of IN of. The answers are those of sqlite3.
+
+use sqlite_test_support::pages::ENCODINGS;
+use sqlite_vm_tests::support::integers;
+
+use super::support::{check, empty_connection, joined, FailureStage, PlannedConnection, FAILING};
+
+const BY_B: &str = "SEARCH t USING INDEX tb (b=?)";
+const BY_C: &str = "SEARCH t USING COVERING INDEX tc (c=?)";
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        let mut connection = filled(PlannedConnection::in_memory(encoding));
+        check_sides(&mut connection);
+        check_single_searches(&mut connection);
+        check_keys(&mut connection);
+        check_joins(&mut connection);
+        check_outer_columns(&mut connection);
+        check_collations(&mut connection);
+        check_failures(&mut connection);
+        check_named_indexes(&mut connection);
+        check_changes(&mut connection);
+    }
+    check_repeated_sides();
+    check_bounds(&mut filled(empty_connection()));
+}
+
+fn filled(mut connection: PlannedConnection) -> PlannedConnection {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, d)",
+        "CREATE INDEX tb ON t(b)",
+        "CREATE INDEX tc ON t(c, b)",
+        "CREATE TABLE u(x INTEGER PRIMARY KEY, y)",
+        "CREATE INDEX uy ON u(y)",
+        "CREATE TABLE keyed(k, b, c, PRIMARY KEY (k DESC, b)) WITHOUT ROWID",
+        "CREATE INDEX kb ON keyed(b)",
+        "CREATE INDEX kc ON keyed(c)",
+        "CREATE TABLE p(n INT, m)",
+        "CREATE TABLE q(a INT, c INT, k INTEGER PRIMARY KEY)",
+        "CREATE INDEX qa ON q(a)",
+        "CREATE TABLE r(a, b, c, k)",
+        "CREATE INDEX ra ON r(a)",
+        "CREATE INDEX rb ON r(b)",
+        "CREATE INDEX rc ON r(c)",
+    ]);
+    connection.rows("INSERT INTO t VALUES (1, 1, 1, 1), (2, 2, 1, 2), (3, 1, 2, 3), (4, 3, 3, 4), (5, NULL, 2, 5)");
+    connection.rows("INSERT INTO t VALUES (6, 4, 4, 6)");
+    connection.rows("INSERT INTO u VALUES (1, 3), (3, 1), (4, 1), (9, 2)");
+    connection.rows("INSERT INTO keyed VALUES (1, 1, 1), (2, 1, 2), (3, 2, 2), (4, 3, 3)");
+    connection.rows("INSERT INTO p VALUES (1, 1); INSERT INTO q VALUES (1, 2, 1), (1, 1, 2), (3, 2, 3)");
+    let write = |number| format!("({}, {}, {}, {})", number % 3, number % 5, number % 7, number);
+    let rows: Vec<String> = (0..24).map(write).collect();
+    connection.rows(&format!("INSERT INTO r VALUES {}", rows.join(", ")));
+    connection
+}
+
+/// The lines of an OR with these searches for its sides.
+fn plan_of_sides(searches: &[&str]) -> Vec<String> {
+    let sides = (1..).zip(searches);
+    let lines = sides.flat_map(|(number, search)| [format!("  INDEX {}", number), format!("    {}", search)]);
+    std::iter::once("MULTI-INDEX OR".to_string()).chain(lines).collect()
+}
+
+/// Holds a query to its rows and to a plan with a search for each side of its OR, and with these lines around that.
+fn check_with_sides(
+    connection: &mut PlannedConnection,
+    query: &str,
+    rows: &[i64],
+    (before, searches, behind): (&[&str], &[&str], &[&str]),
+) {
+    let sides = plan_of_sides(searches);
+    let sides: Vec<&str> = sides.iter().map(String::as_str).collect();
+    check(connection, query, rows, &[before, &sides, behind].concat());
+}
+
+/// A row for which several sides hold comes once, where the first one of them finds it.
+fn check_sides(connection: &mut PlannedConnection) {
+    for (filter, rows, searches) in [
+        ("b = 1 OR c = 2", &[1, 3, 5][..], &[BY_B, BY_C][..]),
+        ("a = 6 OR b = 1 OR c = 1", &[6, 1, 3, 2], &["SEARCH t USING INTEGER PRIMARY KEY (rowid=?)", BY_B, BY_C]),
+        ("b IS NULL OR c > 2", &[5, 4, 6], &[BY_B, "SEARCH t USING COVERING INDEX tc (c>?)"]),
+        // The conditions beside the OR help each side.
+        ("(b = 1 OR c = 2) AND a > 1", &[3, 5], &["SEARCH t USING INDEX tb (b=? AND rowid>?)", BY_C]),
+        ("(b = 1 OR c = 4) AND (c = 2 OR b = 4)", &[3, 6], &[BY_B, BY_C]),
+        // An OR in a side is a condition of it.
+        ("b = 1 OR (c = 2 AND (d = 5 OR a = 9))", &[1, 3, 5], &[BY_B, "SEARCH t USING INDEX tc (c=?)"]),
+        (
+            "(b = 1 AND c = 2) OR (c = 1 AND d > 1)",
+            &[3, 2],
+            &["SEARCH t USING INDEX tc (c=? AND b=?)", "SEARCH t USING INDEX tc (c=?)"],
+        ),
+    ] {
+        check_with_sides(connection, &format!("SELECT a FROM t WHERE {}", filter), rows, (&[], searches, &[]));
+    }
+    let sorted = "USE TEMP B-TREE FOR ORDER BY";
+    let query = "SELECT a FROM t WHERE b = 1 OR c = 2 ORDER BY a DESC";
+    check_with_sides(connection, query, &[5, 3, 1], (&[], &[BY_B, BY_C], &[sorted]));
+    // A side that no index serves asks for every row, and then none of the others is searched for.
+    check(connection, "SELECT a FROM t WHERE b = 1 OR d = 5", &[1, 3, 5], &["SCAN t"]);
+
+    connection.planner_settings().reverses_unordered_rows = true;
+    let query = "SELECT a FROM t WHERE b = 1 OR c = 1";
+    check_with_sides(connection, query, &[3, 1, 2], (&[], &[BY_B, BY_C], &[]));
+    connection.planner_settings().reverses_unordered_rows = false;
+}
+
+fn check_single_searches(connection: &mut PlannedConnection) {
+    for (filter, rows, plan) in [
+        ("b = 1 OR b = 3", &[1, 3, 4][..], "SEARCH t USING COVERING INDEX tb (b=?)"),
+        ("b = 3 OR b > 3", &[4, 6], "SEARCH t USING COVERING INDEX tb (b>?)"),
+        ("b < 2 OR (b = 2 AND c = 1)", &[1, 3, 2], "SEARCH t USING INDEX tb (b<?)"),
+    ] {
+        check(connection, &format!("SELECT a FROM t WHERE {}", filter), rows, &[plan]);
+    }
+}
+
+fn check_keys(connection: &mut PlannedConnection) {
+    let by_c = "SEARCH keyed USING COVERING INDEX kc (c=?)";
+    let query = "SELECT k FROM keyed WHERE b = 1 OR c = 2";
+    check_with_sides(connection, query, &[2, 1, 3], (&[], &["SEARCH keyed USING INDEX kb (b=?)", by_c], &[]));
+    let query = "SELECT k FROM keyed WHERE k = 4 OR c = 1";
+    check_with_sides(connection, query, &[4, 1], (&[], &["SEARCH keyed USING PRIMARY KEY (k=?)", by_c], &[]));
+}
+
+fn check_joins(connection: &mut PlannedConnection) {
+    let searches = ["SEARCH t USING INTEGER PRIMARY KEY (rowid=?)", "SEARCH t USING COVERING INDEX tb (b=?)"];
+    let query = "SELECT a * 10 + x FROM t, u WHERE a = x OR b = y";
+    check_with_sides(connection, query, &[11, 41, 33, 13, 44, 14, 34, 29], (&["SCAN u"], &searches, &[]));
+    // A row that has no match for any side comes once with NULL.
+    let searches = [
+        "SEARCH u USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+        "SEARCH u USING COVERING INDEX uy (y=? AND rowid>?) LEFT-JOIN",
+    ];
+    let query = "SELECT a * 10 + coalesce(x, 0) FROM t LEFT JOIN u ON (x = a OR y = b) AND x > 3";
+    let around = ["SCAN t USING COVERING INDEX tb"];
+    check_with_sides(connection, query, &[50, 14, 34, 29, 44, 60], (&around, &searches, &[]));
+}
+
+/// The sides compare columns with those of a loop around them.
+fn check_outer_columns(connection: &mut PlannedConnection) {
+    let [equal, above] = ["SEARCH q USING INDEX qa (a=?)", "SEARCH q USING INDEX qa (a>?)"];
+    // Two columns that stand in for each other are never joined to one comparison, and those of two types are.
+    let query = "SELECT k FROM p CROSS JOIN q WHERE (a = n AND c = 1) OR (a = n AND c = 2)";
+    check_with_sides(connection, query, &[2, 1], (&["SCAN p"], &[equal, equal], &[]));
+    let query = "SELECT k FROM p CROSS JOIN q WHERE (a = n AND c = 1) OR (a > n AND c = 2)";
+    check_with_sides(connection, query, &[2, 3], (&["SCAN p"], &[equal, above], &[]));
+    let query = "SELECT k FROM p CROSS JOIN q WHERE (a = m AND c = 1) OR (a = m AND c = 2)";
+    check(connection, query, &[1, 2], &["SCAN p", equal]);
+    let query = "SELECT k FROM p CROSS JOIN q WHERE (a = m AND c = 1) OR (a > m AND c = 2)";
+    check(connection, query, &[2, 3], &["SCAN p", above]);
+
+    // A comparison with an outer column is one side and its copy the other way round another one, behind all others.
+    let plan = [
+        "SCAN p",
+        "MULTI-INDEX OR",
+        "  INDEX 1",
+        "    MULTI-INDEX OR",
+        "      INDEX 2",
+        "        SEARCH r USING INDEX rb (b=?)",
+        "      INDEX 3",
+        "        SEARCH r USING INDEX ra (a=?)",
+        "  INDEX 2",
+        "    SEARCH r USING INDEX rc (c=?)",
+    ];
+    let query = "SELECT k FROM p CROSS JOIN r WHERE (r.c > 0 AND (p.m = r.a OR r.b = 1)) OR r.c = 5";
+    check(connection, query, &[1, 6, 11, 16, 4, 10, 13, 19, 22, 5, 12], &plan);
+    // What holds for the outer column holds for the one that is equal to it.
+    let query = "SELECT k FROM p CROSS JOIN r WHERE (p.m = r.b AND p.m BETWEEN 1 AND 1) OR r.c = 5";
+    let searches = ["SEARCH r USING INDEX rb (b=?)", "SEARCH r USING INDEX rc (c=?)"];
+    check_with_sides(connection, query, &[1, 6, 11, 16, 21, 5, 12, 19], (&["SCAN p"], &searches, &[]));
+}
+
+/// An OR with a COLLATE in it is not taken apart, but one beside an alias that holds the COLLATE is.
+fn check_collations(connection: &mut PlannedConnection) {
+    let value = "c COLLATE nocase = 3";
+    let query = |side: &str| format!("SELECT {} AS n FROM r WHERE (b = 2 AND {}) OR a = 1 LIMIT 2", value, side);
+    let searches = ["SEARCH r USING INDEX rb (b=?)", "SEARCH r USING INDEX ra (a=?)"];
+    check_with_sides(connection, &query("n"), &[1, 0], (&[], &searches, &[]));
+    check(connection, &query(value), &[0, 0], &["SCAN r"]);
+}
+
+/// A side runs for each row of the loops around it, so that the scan costs less than a search which finds most rows.
+fn check_repeated_sides() {
+    let mut connection = empty_connection();
+    connection.create(&[
+        "CREATE TABLE o(x INT)",
+        "CREATE TABLE w(a INT, b REAL, c TEXT, d INT, k INTEGER, PRIMARY KEY (a, b, k)) WITHOUT ROWID",
+        "CREATE INDEX wb ON w(b, d)",
+    ]);
+    let numbers: Vec<String> = (1..=30).map(|number| format!("({})", number)).collect();
+    connection.rows(&format!("INSERT INTO o VALUES {}", numbers.join(", ")));
+    connection.rows("INSERT INTO w VALUES (1, 2, 5, 9, 5), (2, 2, 5, 1, 1), (3, 1, 7, 2, 7); ANALYZE");
+    let query = "SELECT w.k FROM w CROSS JOIN o WHERE (w.a = 0 AND w.c = 2) OR (w.b = 2 AND w.c > 0) ORDER BY w.c";
+    let searches = ["SEARCH w USING PRIMARY KEY (a=?)", "SCAN w"];
+    let behind = ["SCAN o", "USE TEMP B-TREE FOR ORDER BY"];
+    check_with_sides(&mut connection, query, &[[5; 30], [1; 30]].concat(), (&[], &searches, &behind));
+}
+
+/// A condition of a side is computed for the rows alone that its search finds, and a constant one before that.
+fn check_failures(connection: &mut PlannedConnection) {
+    let fails_for_first = "abs(a - 9223372036854775807 - 2)";
+    let query = format!("SELECT a FROM t WHERE b = 9 OR (c = 2 AND {})", fails_for_first);
+    check_with_sides(connection, &query, &[5, 3], (&[], &[BY_B, BY_C], &[]));
+    for side in [format!("c = 1 AND {}", fails_for_first), format!("c = 9 AND {}", FAILING)] {
+        let failure = connection.failure(&format!("SELECT a FROM t WHERE b = 9 OR ({})", side));
+        assert_eq!(failure, (FailureStage::Running, "integer overflow".to_string()), "{}", side);
+    }
+}
+
+fn check_named_indexes(connection: &mut PlannedConnection) {
+    let query = "SELECT a FROM t INDEXED BY tb WHERE b = 1 OR b > 3 AND c = 4";
+    check_with_sides(connection, query, &[1, 3, 6], (&[], &[BY_B, "SEARCH t USING INDEX tb (b>?)"], &[]));
+    check(connection, "SELECT a FROM t NOT INDEXED WHERE b = 1 OR c = 4", &[1, 3, 6], &["SCAN t"]);
+}
+
+/// A change moves the entries that later sides go over, and yet each row is changed once.
+fn check_changes(connection: &mut PlannedConnection) {
+    connection.rows("UPDATE t SET b = b + 1 WHERE b = 1 OR (b = 2 AND c > 0) OR c = 2");
+    let rows = "SELECT a * 10 + coalesce(b, 0) FROM t NOT INDEXED";
+    check(connection, rows, &[12, 23, 32, 43, 50, 64], &["SCAN t"]);
+    connection.rows("DELETE FROM t WHERE b = 2 OR c = 2");
+    check(connection, "SELECT a FROM t NOT INDEXED", &[2, 4, 6], &["SCAN t"]);
+    connection.rows("DELETE FROM keyed WHERE b = 1 OR c = 2");
+    check(connection, "SELECT k FROM keyed NOT INDEXED", &[4], &["SCAN keyed"]);
+}
+
+/// Statements that are long, or that nest, take their rows in a plan of some kind, also past the bounds of the search.
+fn check_bounds(connection: &mut PlannedConnection) {
+    let sides = |count: usize| joined(count, "OR", |number| format!("{} = {}", ["b", "c"][number % 2], number));
+    let conditions = |count: usize| joined(count, "AND", |number| format!("d > -{}", number));
+    let nested = |depth: usize| {
+        (0..depth).fold("c = 7".to_string(), |inner, number| format!("(c = {0} OR (b = {0} AND {1}))", number, inner))
+    };
+    for (filter, rows, line_count) in [
+        (sides(1_000), &[1, 2, 4, 6][..], 2_001),
+        // The ways that are looked at come to an end first.
+        (sides(20_000), &[1, 2, 4, 6], 1),
+        // The sides are searched with 1,000,000 looks at a term at most, and take four for each one around them.
+        (format!("{} AND {}", sides(200), conditions(1_200)), &[1, 2, 4, 6], 401),
+        (format!("{} AND {}", sides(500), conditions(1_200)), &[1, 2, 4, 6], 1),
+        (nested(99), &[], 5),
+        (nested(101), &[], 5),
+        (nested(330), &[], 5),
+    ] {
+        let query = format!("SELECT a FROM t WHERE {}", filter);
+        assert_eq!(connection.plan_of(&query).len(), line_count);
+        assert_eq!(connection.rows(&query), integers(rows.iter().copied()));
+    }
+}

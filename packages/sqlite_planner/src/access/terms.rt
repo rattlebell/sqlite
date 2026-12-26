@@ -2,34 +2,62 @@
 
 //! What the terms of WHERE and of each ON offer. `whereexpr.c`, with the search for a term from `where.c`.
 
-mod alternatives;
+pub(crate) mod alternatives;
 pub(crate) mod analysis;
+mod pattern;
 pub(crate) mod scan;
+pub(crate) mod tree;
 
+use std::cell::Cell;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__sqlite_functions::Stability;
-use rattlebell__sqlite_schema::{BoundComparison, BoundExpression, BoundExpressionKind, RowField, RowReference};
+use rattlebell__sqlite_schema::{BoundComparison, BoundExpression, BoundExpressionKind, RowField, SourceId};
 
+use crate::access::terms::alternatives::{Alternatives, Side};
 use crate::access::StoredSource;
 use crate::cost::estimate::LogEstimate;
+use crate::expression::parameters::BoundParameters;
 use crate::expression::sources::SourceSet;
 
-/// The conditions that hold together for a row, and what follows from them. No term changes once they stand.
-/// `WhereClause` in `whereInt.h`.
-pub(crate) struct Terms<'q> {
-    /// The condition of WHERE.
-    filter: Option<&'q BoundExpression>,
-    /// The sources of the FROM they are over.
-    sources: &'q [StoredSource<'q>],
-    /// Those of the statement in their order, and behind them those that follow from one of them.
-    pub(crate) all: Vec<Term>,
+/// Where a condition stands in the statement, and with it each term that follows from it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ConditionOrigin {
+    /// The place of the source that is joined by the ON which holds the condition. `iJoin` in `sqliteInt.h`.
+    pub(crate) join: Option<usize>,
+    /// Whether HAVING holds it, where a column of a source that a LEFT JOIN joined can be NULL.
+    pub(crate) is_of_groups: bool,
 }
 
-impl Terms<'_> {
-    /// How many sources the FROM has.
-    pub(crate) fn source_count(&self) -> usize {
-        self.sources.len()
+impl ConditionOrigin {
+    /// The place of the source that a LEFT JOIN joins by a part of the condition. An alias in its ON brings a condition
+    /// of WHERE along, which is no such part.
+    fn outer_join_of(self, part: &BoundExpression) -> Option<usize> {
+        self.join.filter(|_| part.is_of_outer_join())
+    }
+}
+
+/// A condition as the statement has it.
+pub(crate) type StatedCondition<'q> = (&'q BoundExpression, ConditionOrigin);
+
+/// What the terms of a FROM speak of.
+#[derive(Clone, Copy)]
+pub(crate) struct TermContext<'q> {
+    /// The sources, by whose places the terms know them.
+    pub(crate) sources: &'q [StoredSource<'q>],
+    pub(crate) parameters: &'q BoundParameters<'q>,
+    /// How many more terms are looked at for the sides of ORs.
+    pub(crate) room_for_sides: &'q Cell<usize>,
+    /// How many ORs are around the terms.
+    pub(crate) side_depth: usize,
+}
+
+impl TermContext<'_> {
+    /// Takes the room to look at some terms for the side of an OR, and says whether there was as much.
+    pub(crate) fn take_room(&self, term_count: usize) -> bool {
+        let left = self.room_for_sides.get().checked_sub(term_count);
+        self.room_for_sides.set(left.unwrap_or(0));
+        left.is_some()
     }
 
     /// The sources that an expression reads.
@@ -37,11 +65,60 @@ impl Terms<'_> {
         SourceSet::read_by(expression, self.sources.iter().map(|source| source.id))
     }
 
-    /// The source and the column that an expression is by itself.
-    pub(crate) fn column_of(&self, expression: &BoundExpression) -> Option<(usize, RowField)> {
-        let BoundExpressionKind::Column(column) = &expression.kind else { return None };
-        let place = self.sources.iter().position(|source| column.row == RowReference::Source(source.id))?;
-        Some((place, column.field))
+    /// One source as a set, which is empty for a source of a query around. `sqlite3WhereGetMask` in `where.c`.
+    pub(crate) fn set_of(&self, source: SourceId) -> SourceSet {
+        let place = self.sources.iter().position(|own| own.id == source);
+        place.map(SourceSet::of).unwrap_or_default()
+    }
+}
+
+/// The conditions that hold together for a row, and what follows from them. No term changes once they stand.
+/// `WhereClause` in `whereInt.h`.
+#[derive(Clone, Copy)]
+pub(crate) struct Terms<'q> {
+    pub(crate) context: TermContext<'q>,
+    /// The conditions that hold together, once their terms are known. SQLite has one tree for the statement and its terms,
+    /// so that whoever reads the conditions later finds in them what the search for terms changed: `Term::in_tree`.
+    /// `pWhere` in `sqliteInt.h`.
+    pub(crate) conditions: &'q [BoundExpression],
+    /// Those of the statement in their order, and behind them those that follow from one of them. Of the side of an OR
+    /// they are its own ones.
+    pub(crate) own: &'q [Term],
+    /// Those that the OR stands among, which hold beside its side. `pOuter`.
+    around: Option<&'q Terms<'q>>,
+    /// The place of the first own one. Those around have the places before it, so that each keeps its own place.
+    first_place: usize,
+}
+
+impl<'q> Terms<'q> {
+    pub(crate) fn new(context: TermContext<'q>, conditions: &'q [BoundExpression], own: &'q [Term]) -> Terms<'q> {
+        Terms { context, conditions, own, around: None, first_place: 0 }
+    }
+
+    /// The terms of one side of an OR that is a term here, with all of these around them.
+    pub(crate) fn of_side(&'q self, side: &'q Side) -> Terms<'q> {
+        Terms { own: &side.terms, around: Some(self), first_place: self.count(), ..*self }
+    }
+
+    /// How many terms there are, with those around the own ones.
+    pub(crate) fn count(&self) -> usize {
+        self.first_place + self.own.len()
+    }
+
+    /// The own terms with their places.
+    pub(crate) fn own_places(self) -> impl Iterator<Item = (usize, &'q Term)> {
+        (self.first_place..).zip(self.own)
+    }
+
+    /// The term at a place.
+    pub(crate) fn get(&self, place: usize) -> Option<&'q Term> {
+        let terms = self.outward().find(|terms| terms.first_place <= place)?;
+        terms.own.get(place - terms.first_place)
+    }
+
+    /// These, then those around them, up to those of the whole statement.
+    fn outward(&self) -> impl Iterator<Item = Terms<'q>> {
+        std::iter::successors(Some(*self), |terms| terms.around.copied())
     }
 }
 
@@ -51,17 +128,21 @@ pub(crate) struct Term {
     /// What is left to compute of it, without the marks around it and without what a constant or a vain NULL test
     /// decides. `Terms::conditions` still has all of that.
     pub(crate) expression: BoundExpression,
-    /// The same with the vain NULL tests, where it has some. See `form_in_tree`.
-    with_vain_tests: Option<BoundExpression>,
+    /// What the search for terms put in its place in the tree of the statement, where it changed something there: it
+    /// exchanged the sides of a comparison, or marked a vain NULL test, also in a side of an OR. See `form_in_tree`.
+    in_tree: Option<BoundExpression>,
     /// The sources it reads, and the one that a LEFT JOIN with this condition joins.
     pub(crate) reads: SourceSet,
-    /// The place of the source that is joined by a LEFT JOIN whose ON holds the term. It decides only whether a row of
-    /// that source matches, and holds nothing of the row that has no match. `EP_OuterON` with `iJoin`.
-    pub(crate) outer_join: Option<usize>,
+    /// The sources that have to have a row before a search can rest on it, whatever it compares with: those on the left
+    /// of a LEFT JOIN, since the match is asked for each row of all of them together. It is enough that an OR of the ON
+    /// stands around it that a constant decided, also where an alias brings the term itself along. `extraRight`.
+    extra_needs: SourceSet,
+    pub(crate) origin: ConditionOrigin,
     /// Whether a query in it reads a row of the queries around it, so that it is checked behind all others.
     /// `TERM_VARSELECT`.
     pub(crate) has_correlated_query: bool,
-    /// The term it follows from. Once every term that follows from one holds, that one does.
+    /// The term it follows from, by its place among those that hold together with it, from 0 on also in the side of an
+    /// OR. Once every term that follows from one holds, that one does.
     pub(crate) parent: Option<usize>,
     /// How many terms follow from it.
     pub(crate) child_count: usize,
@@ -69,21 +150,31 @@ pub(crate) struct Term {
     pub(crate) is_checked: bool,
     /// Whether it is the `x > NULL` that stands for `x IS NOT NULL`. `TERM_VNULL`.
     pub(crate) is_not_null: bool,
+    /// Whether it is one of the two bounds of a pattern of LIKE or GLOB, of which a search takes both or none. The
+    /// upper one stands right behind the lower one. `TERM_LIKEOPT`.
+    pub(crate) is_pattern_bound: bool,
+    /// Whether it is a LIKE that takes a for A, so that a search between its bounds settles it for texts alone.
+    /// `TERM_LIKE`.
+    pub(crate) is_open_for_blobs: bool,
+    /// Whether it compares one pair of values of two rows that are compared as a whole. `TERM_SLICE`.
+    pub(crate) is_of_rows: bool,
     /// How likely it is, where the statement says so.
     pub(crate) probability: Option<LogEstimate>,
     pub(crate) constraint: Option<Constraint>,
+    /// What an OR is taken apart into. `WO_OR` and `WO_AND`.
+    pub(crate) alternatives: Option<Alternatives>,
 }
 
 /// What a term says of one column, whose values stand on its left side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Constraint {
-    /// The place of the source.
-    pub(crate) place: usize,
+    /// The source, which can be one of a query around.
+    pub(crate) source: SourceId,
     /// What of its row the term speaks of, or `None` for an expression that an index of the table holds.
     pub(crate) target: Option<RowField>,
     /// How it compares, or `None` where the other side reads the same source, so that no search can rest on it.
     pub(crate) operator: Option<Operator>,
-    /// The sources that the other side reads.
+    /// The sources that the other side reads, and those of `Term::extra_needs`. `prereqRight`.
     pub(crate) needs: SourceSet,
     /// Whether the other side is a column that can stand in for this one everywhere. `WO_EQUIV`.
     pub(crate) is_equivalence: bool,
@@ -113,12 +204,13 @@ impl Term {
     /// The expression by which SQLite tells whether the entries of an index hold what the term reads. It makes a vain
     /// NULL test false, but leaves in its tree what the test asks. `exprAnalyze`.
     pub(crate) fn form_in_tree(&self) -> &BoundExpression {
-        self.with_vain_tests.as_ref().unwrap_or(&self.expression)
+        self.in_tree.as_ref().unwrap_or(&self.expression)
     }
 
-    /// Takes the expression in which the vain NULL tests are false.
-    fn settle(&mut self, settled: BoundExpression) {
-        self.with_vain_tests = Some(std::mem::replace(&mut self.expression, settled));
+    /// The place of the source that a LEFT JOIN joins by this term. It decides only whether a row of that source
+    /// matches, and holds nothing of the row that has no match. `EP_OuterON` in `sqliteInt.h`.
+    pub(crate) fn outer_join(&self) -> Option<usize> {
+        self.origin.outer_join_of(&self.expression)
     }
 
     pub(crate) fn operator(&self) -> Option<Operator> {

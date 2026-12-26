@@ -398,8 +398,19 @@ const equivalences = {
     'CREATE TABLE f(p INT, q INT, r)',
     'CREATE INDEX fp ON f(p)',
     'INSERT INTO f VALUES (1, 1, 1), (2, 2, 2), (3, 2, 3), (NULL, 2, 4)',
+    'CREATE TABLE g(s TEXT, t TEXT COLLATE nocase)',
+    "INSERT INTO g VALUES ('x', 'x'), ('X', 'X'), ('q', 'Q')",
+    'CREATE TABLE h(s TEXT, t TEXT COLLATE nocase)',
+    "INSERT INTO h VALUES ('x', 'X'), ('X', 'x')",
   ],
   statements: [
+    // What follows compares by the collation of its own column, and by that of the value where the value came first.
+    ...["n = 'X'", "'X' = n", "n IS 'X'", "n IN ('X', 'q')", "(n = 'X' OR n = 'q')", "+n = 'X'"].map((condition) =>
+      `SELECT h.s COLLATE nocase AS n, g.s FROM g CROSS JOIN h WHERE g.s = h.s AND ${condition}`),
+    ...['h.s = a.t', 'a.t = h.s', 'h.s = a.s', 'h.s IN (a.t)', 'a.t IS h.s'].map((condition) =>
+      `SELECT * FROM h AS a CROSS JOIN g CROSS JOIN h WHERE g.s = h.s AND ${condition}`),
+    ...['h.t = a.s', 'a.s = h.t', 'h.t IN (a.s)'].map((condition) =>
+      `SELECT * FROM h AS a CROSS JOIN g CROSS JOIN h WHERE h.t = g.t AND ${condition}`),
     'SELECT * FROM e, f WHERE e.p = f.p AND f.p = 2',
     'SELECT * FROM e, f WHERE e.p = f.p AND e.p = 2',
     'SELECT * FROM e CROSS JOIN f WHERE e.p = f.p AND f.p = 2',
@@ -661,15 +672,18 @@ const overflow = 'abs(-9223372036854775808)';
 
 // The value that an alias brings into the ON of a LEFT JOIN is no part of that ON to SQLite. A condition that is one
 // alone holds the rows without a match too, as WHERE does, and can name a source to its right. Its numbers decide an
-// AND or an OR. resolveAlias in resolve.c.
+// AND or an OR. But no search of a source to the left rests on one that is left of an OR of the ON. resolveAlias in
+// resolve.c and exprAnalyze in whereexpr.c.
 const aliases = {
   name: 'an alias in the ON of a LEFT JOIN',
   setup: [
     'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)',
+    'CREATE INDEX tb ON t(b)',
     'CREATE TABLE u(x, y)',
     'CREATE INDEX ux ON u(x)',
     'CREATE INDEX ue ON u((y + 1), x)',
     'CREATE INDEX uo ON u((x OR 1), y)',
+    'CREATE INDEX uf ON u(x) WHERE y > 10',
     'CREATE TABLE v(p INTEGER PRIMARY KEY, q NOT NULL)',
     'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, NULL, 0)',
     'INSERT INTO u VALUES (1, 10), (2, 20), (0, 30)',
@@ -699,6 +713,14 @@ const aliases = {
     ...['n', 'v.p = n', 'v.p = t.a AND n'].flatMap((condition) => ['LEFT JOIN', 'JOIN'].map((join) => (
       `SELECT u.x AS n, u.x, v.q FROM t LEFT JOIN u ON u.x = t.a ${join} v ON ${condition}`))),
     'SELECT v.p AS n FROM t LEFT JOIN u ON n AND 1 LEFT JOIN v ON v.p = t.a',
+    ...['t.b > 1', 't.b = 2', '2 = t.b', 't.b BETWEEN 2 AND 3', 't.b IS NOT NULL', 't.b IN (2, 1)', 't.b = t.c'].flatMap(
+      (value) => ['n', 'likely(n)', 'n OR m', 'likely(n OR m)', 'n OR (m AND u.x)', '(m OR n) AND u.x'].map(
+        (condition) => `SELECT ${value} AS n, 0 AS m, t.a FROM t LEFT JOIN u ON ${condition} LIMIT 1`)),
+    ...['x', 'y'].map((column) => (
+      `SELECT v.p IS NOT NULL AND t.b LIKE '1%' AS n, t.a, u.${column} FROM t LEFT JOIN u ON 1 LEFT JOIN v ON 1 WHERE n`)),
+    "SELECT u.y > 10 AND t.b LIKE '1%' AS n, t.a FROM t LEFT JOIN u ON 1 WHERE n",
+    'SELECT t.b = u.x AS n, 0 AS m, t.a, u.x FROM t LEFT JOIN u ON n OR m',
+    'SELECT v.p = t.b AS n, 0 AS m, t.a, v.p FROM t LEFT JOIN u ON u.x = t.a LEFT JOIN v ON n OR m',
   ],
 };
 
@@ -794,10 +816,41 @@ const endedJoins = {
   ])),
 };
 
+// Of the bounds that an inner loop has, SQLite passes over the mark of the rowid alone that the loop starts from, so an
+// index that holds the value with its mark gives every other one. sqlite3WhereCodeOneLoopStart in wherecode.c.
+const markedBounds = {
+  name: 'bounds with a mark that an index holds',
+  setup: [
+    'CREATE TABLE a(x, y)',
+    'CREATE INDEX plain ON a(y, (abs(x)))',
+    'CREATE INDEX marked ON a(y, (likely(x)))',
+    'CREATE INDEX collated ON a(y, (x COLLATE nocase))',
+    'INSERT INTO a VALUES (-1, 1), (2, 2), (4, 3), (NULL, 4)',
+    'CREATE TABLE b(id INTEGER PRIMARY KEY, z)',
+    'CREATE INDEX bz ON b(z)',
+    'INSERT INTO b VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)',
+  ],
+  statements: ['OFF', 'ON'].flatMap((isReversed) => [
+    `PRAGMA reverse_unordered_selects = ${isReversed}`,
+    ...[
+      ['plain', 'abs(a.x)'], ['plain', 'likely(abs(a.x))'], ['plain', 'abs(a.x) COLLATE nocase'],
+      ['marked', 'a.x'], ['marked', 'likely(a.x)'], ['marked', 'unlikely(likely(a.x))'],
+      ['collated', 'a.x COLLATE nocase'], ['collated', 'likely(a.x COLLATE nocase)'],
+    ].flatMap(([index, value]) => [
+      ...['>', '>=', '<', '<=', '=', 'IS', 'IN'].flatMap((operator) => ['b.id', 'b.z'].map((column) =>
+        `${column} ${operator} ${operator === 'IN' ? `(${value}, 9)` : value}`)),
+      `b.id >= ${value} AND b.id < 5`,
+      `b.id > 1 AND b.id <= ${value}`,
+      `(b.id, b.z) >= (${value}, 2)`,
+      `(b.id, b.z) <= (${value}, 2)`,
+    ].map((condition) => `SELECT b.id FROM a INDEXED BY ${index} CROSS JOIN b WHERE ${condition}`)),
+  ]),
+};
+
 const topics = [
   innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, orders, rowValues, selfJoins, keyed,
   specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances, simplifiedEntries,
-  wholeEntries, formerLists, aliases, constantsOfJoins, wholeConditions, settledTests, endedJoins,
+  wholeEntries, formerLists, aliases, constantsOfJoins, wholeConditions, settledTests, endedJoins, markedBounds,
 ];
 
 export const plannerJoinCases = createPlannerCases(83700, topics);

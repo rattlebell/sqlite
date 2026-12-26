@@ -10,7 +10,7 @@ mod modules;
 mod tasks;
 mod vacuum;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::{Arc, MutexGuard};
 
@@ -20,7 +20,7 @@ use rattlebell__sqlite_planner::{
     CompiledStatement, PlanError, PlanErrorKind, PlanLine, PlannerSettings, StatementPlan,
 };
 use rattlebell__sqlite_schema::{BoundStatement, PreparedStatement, SchemaError};
-use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, SharedVfs};
+use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, OpenMode, SharedVfs};
 use rattlebell__sqlite_vm::{
     CallError, ConflictResolution, Counters, DatabaseId, Machine, MachineSettings, Program, ProgramBuilder,
     RoutineBuilder, Step, TransactionAction, VirtualChange, VirtualTable, VmError,
@@ -31,7 +31,7 @@ use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::{define_change, integers, put_behind, run_each, Rows, TakeRow};
 
-use compiler::{CompileFailure, Compiler, Run};
+use compiler::{analyzed_databases, CompileFailure, Compiler, Run};
 pub use modules::{ConnectedModules, SharedModule};
 use vacuum::DatabaseFile;
 
@@ -142,6 +142,8 @@ struct ReadyStatement {
 struct Effects {
     /// Whether it reads or writes a database.
     uses_databases: bool,
+    /// The databases whose statistics it writes.
+    analyzed_databases: BTreeSet<DatabaseId>,
     /// Whether it is an ALTER TABLE of a table of the main database.
     alters_main: bool,
     /// Whether it takes back changes of the transaction, which can be some of the schema.
@@ -163,8 +165,8 @@ pub struct PlannedConnection {
 impl PlannedConnection {
     /// Over a file of Linux, with the settings of the shell of SQLite.
     pub fn open(path: &str) -> Result<PlannedConnection, Failure> {
-        let connection =
-            PlannedConnection::over(Arc::new(LinuxVfs), path, NewDatabase::default(), MachineSettings::default())?;
+        let (vfs, new_database, settings) = (Arc::new(LinuxVfs), NewDatabase::default(), MachineSettings::default());
+        let connection = PlannedConnection::over(vfs, path, new_database, OpenMode::ReadWriteCreate, settings)?;
         connection.schema().environment.settings.is_defensive = true;
         Ok(connection)
     }
@@ -186,13 +188,24 @@ impl PlannedConnection {
     }
 
     fn in_memory_with(new_database: NewDatabase, settings: MachineSettings) -> PlannedConnection {
-        PlannedConnection::over(Arc::new(MemoryVfs::new(1, 0)), MAIN_PATH, new_database, settings).unwrap()
+        let vfs = Arc::new(MemoryVfs::new(1, 0));
+        PlannedConnection::over(vfs, MAIN_PATH, new_database, OpenMode::ReadWriteCreate, settings).unwrap()
     }
 
     /// A further connection, over the file at `path` where those of this connection stand: `MAIN_PATH` is the main
     /// database of `in_memory`, and any other path one that a statement can attach. `encoding` is that of an empty one.
     pub fn open_beside(&self, path: &str, encoding: TextEncoding) -> PlannedConnection {
-        PlannedConnection::over(Arc::clone(&self.vfs), path, new_in(encoding), MachineSettings::default()).unwrap()
+        self.open_beside_as(path, encoding, OpenMode::ReadWriteCreate)
+    }
+
+    /// The same for one that may only read the file, which has an encoding.
+    pub fn open_beside_to_read(&self, path: &str) -> PlannedConnection {
+        self.open_beside_as(path, self.encoding(), OpenMode::ReadOnly)
+    }
+
+    fn open_beside_as(&self, path: &str, encoding: TextEncoding, access: OpenMode) -> PlannedConnection {
+        let (vfs, settings) = (Arc::clone(&self.vfs), MachineSettings::default());
+        PlannedConnection::over(vfs, path, new_in(encoding), access, settings).unwrap()
     }
 
     /// The bytes of a file that stands where those of this connection do.
@@ -210,9 +223,10 @@ impl PlannedConnection {
         vfs: SharedVfs,
         path: &str,
         new_database: NewDatabase,
+        access: OpenMode,
         settings: MachineSettings,
     ) -> Result<PlannedConnection, Failure> {
-        let mut main = open_trees(&vfs, path, new_database)?;
+        let mut main = open_trees(&vfs, path, new_database, access)?;
         let encoding = stored_encoding(&mut main).map_err(VmError::Btree)?.unwrap_or(new_database.encoding);
         let main_file = DatabaseFile { vfs: Arc::clone(&vfs), path: path.to_string() };
         let compiler = Arc::new(Compiler::new(encoding));
@@ -292,6 +306,24 @@ impl PlannedConnection {
         answer
     }
 
+    /// Runs a statement that has to be taken once for each of these values of its parameters, and keeps its plan as
+    /// long as it fits them. Gives for each run whether it needed a new plan, and its rows.
+    pub fn run_kept(&mut self, statement: &str, runs: &[Vec<Value>]) -> Vec<(bool, Rows)> {
+        let statement = self.schema().prepared(statement);
+        let mut kept: Option<StatementPlan> = None;
+        let mut answers = Vec::new();
+        for parameters in runs {
+            let fitting = kept.take().filter(|planned| planned.read_parameters().fit(parameters));
+            let is_planned_anew = fitting.is_none();
+            let planned = fitting.unwrap_or_else(|| self.compiler.plan(&statement, parameters).unwrap());
+            let mut rows = Vec::new();
+            self.carry_out(ready_statement(&statement, &planned).unwrap(), parameters, &mut rows).unwrap();
+            answers.push((is_planned_anew, rows));
+            kept = Some(planned);
+        }
+        answers
+    }
+
     /// The rows of statements that have to be taken.
     pub fn rows(&mut self, text: &str) -> Rows {
         let answer = self.run(text);
@@ -310,15 +342,29 @@ impl PlannedConnection {
     /// What EXPLAIN QUERY PLAN says of the first statement of a text, or `None` for blanks alone, and where the next
     /// one begins.
     pub fn describe(&mut self, text: impl AsRef<[u8]>) -> Result<(Option<Vec<PlanLine>>, usize), Failure> {
+        self.describe_with(text, &[])
+    }
+
+    /// The same, where the parameters have these values, as in `run_with`.
+    pub fn describe_with(
+        &mut self,
+        text: impl AsRef<[u8]>,
+        parameters: &[Value],
+    ) -> Result<(Option<Vec<PlanLine>>, usize), Failure> {
         let (statement, tail) = self.prepare(text.as_ref())?;
         let Some(statement) = statement else { return Ok((None, tail)) };
-        Ok((Some(self.compiler.plan(&statement)?.describe()?), tail))
+        Ok((Some(self.compiler.plan(&statement, parameters)?.describe()?), tail))
     }
 
     /// The plan of a statement that has to be taken.
     pub fn planned(&self, statement: &str) -> StatementPlan {
+        self.planned_with(statement, &[])
+    }
+
+    /// The same, where the parameters have these values, as in `run_with`.
+    pub fn planned_with(&self, statement: &str, parameters: &[Value]) -> StatementPlan {
         let prepared = self.schema().prepared(statement);
-        self.compiler.plan(&prepared).unwrap()
+        self.compiler.plan(&prepared, parameters).unwrap()
     }
 
     /// The program of a statement that has to have one.
@@ -344,7 +390,7 @@ impl PlannedConnection {
 
     /// Runs a prepared statement that no text has, such as one that a test puts together, and that needs no parameter.
     pub fn run_prepared(&mut self, statement: &PreparedStatement) -> Result<Rows, Failure> {
-        let ready = self.make_ready(statement)?;
+        let ready = self.make_ready(statement, &[])?;
         let mut rows = Vec::new();
         self.carry_out(ready, &[], &mut rows)?;
         Ok(rows)
@@ -392,7 +438,7 @@ impl PlannedConnection {
         for _ in 0..MAX_SCHEMA_RETRIES {
             let (statement, tail) = self.prepare(text)?;
             let Some(statement) = statement else { return Ok(tail) };
-            let ready = self.make_ready(&statement)?;
+            let ready = self.make_ready(&statement, parameters)?;
             match self.carry_out(ready, parameters, rows) {
                 Err(failure) if failure.is_outdated() => {}
                 Err(failure) => return Err(failure),
@@ -408,20 +454,8 @@ impl PlannedConnection {
         Ok((prepared.statement, prepared.tail))
     }
 
-    fn make_ready(&self, statement: &PreparedStatement) -> Result<ReadyStatement, Failure> {
-        let effects = Effects {
-            uses_databases: !statement.databases.is_empty(),
-            // Only ALTER TABLE changes a row of the schema table that is there.
-            alters_main: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
-                .databases
-                .iter()
-                .any(|change| change.database == DatabaseId::MAIN && !change.changed_rows.is_empty())),
-            rolls_back: matches!(
-                statement.kind,
-                BoundStatement::Transaction(TransactionAction::Rollback | TransactionAction::RollbackTo(_))
-            ),
-        };
-        Ok(ReadyStatement { compiled: self.compiler.plan(statement)?.compile()?, effects })
+    fn make_ready(&self, statement: &PreparedStatement, parameters: &[Value]) -> Result<ReadyStatement, Failure> {
+        ready_statement(statement, &self.compiler.plan(statement, parameters)?)
     }
 
     fn carry_out(&mut self, ready: ReadyStatement, parameters: &[Value], rows: &mut Rows) -> Result<(), Failure> {
@@ -451,6 +485,7 @@ impl PlannedConnection {
             self.schema().environment.settings.defers_foreign_keys = false;
         }
         if done.is_ok() && !effects.rolls_back {
+            self.compiler.read_statistics_again(effects.analyzed_databases);
             // `OP_ParseSchema` in `vdbe.c`: the statement reads what it changed while it runs.
             return self.within_statement(|connection| connection.read_changed_schemas(done, effects.alters_main));
         }
@@ -517,6 +552,24 @@ impl PlannedConnection {
     }
 }
 
+/// A statement with the program of its plan, ready to run.
+fn ready_statement(statement: &PreparedStatement, planned: &StatementPlan) -> Result<ReadyStatement, Failure> {
+    let effects = Effects {
+        uses_databases: !statement.databases.is_empty(),
+        analyzed_databases: analyzed_databases(&statement.kind),
+        // Only ALTER TABLE changes a row of the schema table that is there.
+        alters_main: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
+            .databases
+            .iter()
+            .any(|change| change.database == DatabaseId::MAIN && !change.changed_rows.is_empty())),
+        rolls_back: matches!(
+            statement.kind,
+            BoundStatement::Transaction(TransactionAction::Rollback | TransactionAction::RollbackTo(_))
+        ),
+    };
+    Ok(ReadyStatement { compiled: planned.compile()?, effects })
+}
+
 /// An empty database in memory, in UTF-8.
 pub fn empty_connection() -> PlannedConnection {
     PlannedConnection::in_memory(TextEncoding::Utf8)
@@ -524,13 +577,27 @@ pub fn empty_connection() -> PlannedConnection {
 
 /// Holds a query that gives one integer in each row to its rows and to its plan.
 pub fn check(connection: &mut PlannedConnection, query: &str, rows: &[i64], plan: &[&str]) {
-    assert_eq!(connection.rows(query), integers(rows.iter().copied()), "{}", query);
+    check_rows(connection, query, integers(rows.iter().copied()), plan);
+}
+
+/// Holds a query to its rows and to its plan.
+pub fn check_rows(connection: &mut PlannedConnection, query: &str, rows: Rows, plan: &[&str]) {
+    assert_eq!(connection.rows(query), rows, "{}", query);
     assert_eq!(connection.plan_of(query), plan, "{}", query);
 }
 
 /// The names of as many columns: `c0`, `c1`, and so on.
 pub fn column_names(count: usize) -> Vec<String> {
     (0..count).map(|number| format!("c{}", number)).collect()
+}
+
+/// As many conditions as `write` gives, joined by an operator so that they do not nest deep.
+pub fn joined(count: usize, operator: &str, write: impl Fn(usize) -> String) -> String {
+    let mut parts: Vec<String> = (0..count).map(write).collect();
+    while parts.len() > 1 {
+        parts = parts.chunks(2).map(|pair| format!("({})", pair.join(&format!(" {} ", operator)))).collect();
+    }
+    parts.concat()
 }
 
 /// Rows whose texts are in UTF-8, with the texts in an encoding.
@@ -545,8 +612,13 @@ fn new_in(encoding: TextEncoding) -> NewDatabase {
 }
 
 /// The trees of a file, which becomes `new_database` where it is empty.
-fn open_trees(vfs: &SharedVfs, path: &str, new_database: NewDatabase) -> Result<Btree, VmError> {
-    try_open_btree(Arc::clone(vfs), path, new_database).map_err(|error| VmError::Btree(error.into()))
+fn open_trees(
+    vfs: &SharedVfs,
+    path: &str,
+    new_database: NewDatabase,
+    access: OpenMode,
+) -> Result<Btree, VmError> {
+    try_open_btree(Arc::clone(vfs), path, new_database, access).map_err(|error| VmError::Btree(error.into()))
 }
 
 /// The header of a database, or `None` for an empty one.

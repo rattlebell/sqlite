@@ -11,6 +11,7 @@ import {
   buildRunQuestion,
   decodeStatement,
   encodeStatement,
+  encodeStatements,
   joinLinesBehindSemicolon,
   normalizeLineEnds,
   statementToHex,
@@ -214,7 +215,7 @@ const checkModuleRefusals = async (bench) =>
   for (const { creations, statement } of moduleRefusals)
   {
     session.restartSteps(...creations);
-    await setSchema(session, creations.map(encodeStatement));
+    await setSchema(session, encodeStatements(creations));
     const { verdict, lines } = await judgeChange(session, await loadDatabases(session), encodeStatement(statement));
     judgements.push({ verdict: verdict, text: [...creations, statement, ...lines].join('\n') });
   }

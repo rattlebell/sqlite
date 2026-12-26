@@ -1,6 +1,7 @@
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { findDamage, findDifferences, openPlannerSession, startDatabase } from '../../planner/sessions.mjs';
+import { statisticsOf } from '../../planner/sql-parts.mjs';
 
 // Statements that meet the lock of another connection, and once more behind it. The other one is a sqlite3 that has
 // both databases open and holds the same lock on each.
@@ -22,7 +23,7 @@ const compareBehindLocks = async (bench) =>
 
   // BEGIN IMMEDIATE takes the lock of every database that is attached.
   await expectAnswer(holder, 'BEGIN IMMEDIATE;', '');
-  const changes = ['INSERT INTO t VALUES (4, 4)', 'UPDATE t SET b = b + 10', 'DELETE FROM t'];
+  const changes = ['INSERT INTO t VALUES (4, 4)', 'UPDATE t SET b = b + 10', 'DELETE FROM t', 'ANALYZE'];
   await compareAll([...changes, 'BEGIN IMMEDIATE', 'SELECT * FROM t', ...changes]);
   await expectAnswer(holder, 'COMMIT;', '');
   await compareAll(['INSERT INTO t VALUES (4, 4)', 'SELECT * FROM t']);
@@ -33,6 +34,12 @@ const compareBehindLocks = async (bench) =>
   await compareAll(['COMMIT', 'COMMIT', 'INSERT INTO t VALUES (5, 5)', 'SELECT * FROM t']);
   await expectAnswer(holder, 'COMMIT;', '');
   await compareAll(['COMMIT', 'SELECT * FROM t']);
+
+  // Behind a reader ANALYZE writes its rows, but cannot commit them.
+  await expectAnswer(holder, 'BEGIN; SELECT count(*) FROM main.t; SELECT count(*) FROM package.t;', '3\n3');
+  await compareAll(['ANALYZE', statisticsOf()]);
+  await expectAnswer(holder, 'COMMIT;', '');
+  await compareAll(['ANALYZE', statisticsOf()]);
 
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };

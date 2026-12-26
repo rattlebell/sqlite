@@ -10,15 +10,15 @@ use rattlebell__sqlite_vm::{
 };
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::loops::{can_be_null, IndexPath, KeyBound, KeyValue, LevelPlan};
+use crate::plan::loops::{can_be_null, IndexPath, KeyBound, KeyValue, LevelPlan, SecondPassOver};
 use crate::plan::select::SelectPlan;
-use crate::write::expression::Jump;
 use crate::write::key::tree_of_entries;
-use crate::write::loops::scan::{LoopStep, OpenLevel, SecondPass};
+use crate::write::loops::scan::{LoopStep, OpenLevel, OpenSkip, SecondPass};
 use crate::write::loops::seek_bound;
+use crate::write::record::register_of;
 use crate::write::routine::RoutineWriter;
 use crate::write::row_key::RowKeyValues;
-use crate::write::scope::{ComputedEntry, EntryRow, RecordPlace, RowPlace, TableRow};
+use crate::write::scope::{ComputedEntry, ComputedPlace, EntryRow, RecordPlace, RowPlace, TableRow};
 
 /// Where a loop over entries begins and ends, in the direction it goes.
 struct EntryRange<'p> {
@@ -28,12 +28,15 @@ struct EntryRange<'p> {
     begins_past_null: bool,
     /// Whether it has to end in front of them.
     ends_at_null: bool,
+    /// Whether the values of the bounded column go down on the way.
+    is_falling: bool,
 }
 
-/// The registers of a key: the values of the equalities, and behind them those of a bound.
+/// The registers of a key: the values that are fixed in a search, and behind them those of a bound.
 struct KeyRegisters {
     values: RegisterRange,
-    equality_count: usize,
+    /// `IndexPath::fixed_count`.
+    fixed_count: usize,
     /// How many columns the entries are in order by. A row of values can bound more, since SQLite orders the rows of a
     /// table WITHOUT ROWID by all of their columns. No two of them have one key, so that changes nothing, and what a
     /// row bounds is checked again for each entry.
@@ -45,9 +48,9 @@ impl KeyRegisters {
         Ok(self.values.part(0, count.min(self.ordered_count)).ok_or(PlanErrorKind::Inconsistent)?)
     }
 
-    /// The register at a place behind those of the equalities.
+    /// The register at a place behind those of the fixed values.
     fn of_bound(&self, place: usize) -> Result<Register, PlanError> {
-        Ok(self.values.get(self.equality_count + place).ok_or(PlanErrorKind::Inconsistent)?)
+        register_of(self.values, self.fixed_count + place)
     }
 }
 
@@ -61,16 +64,17 @@ struct LastKey {
 
 impl<'p> EntryRange<'p> {
     fn of(path: &'p IndexPath<SelectPlan>, table: &Table, terms: &[&IndexTerm], is_backward: bool) -> EntryRange<'p> {
-        let bounded = terms.get(path.equalities.len());
+        let bounded = terms.get(path.fixed_count());
         let is_nullable = bounded.is_some_and(|term| can_be_null(table, &term.value));
         let has_open_start = path.lower.is_none() && path.upper.is_some() && is_nullable;
-        let begins_past_null = has_open_start || path.has_nulls_apart;
+        let begins_past_null = has_open_start || path.second_pass == Some(SecondPassOver::Nulls);
         let (lower, upper) = (path.lower.as_ref(), path.upper.as_ref());
         let is_falling = bounded.is_some_and(|term| (term.direction == KeyDirection::Ascending) == is_backward);
         if is_falling {
-            EntryRange { start: upper, end: lower, begins_past_null: false, ends_at_null: begins_past_null }
+            let ends_at_null = begins_past_null;
+            EntryRange { start: upper, end: lower, begins_past_null: false, ends_at_null, is_falling }
         } else {
-            EntryRange { start: lower, end: upper, begins_past_null, ends_at_null: false }
+            EntryRange { start: lower, end: upper, begins_past_null, ends_at_null: false, is_falling }
         }
     }
 }
@@ -91,7 +95,7 @@ impl RoutineWriter<'_> {
                 let (source, column_count) = tree_of_entries(table, bound)?;
                 self.code.index_cursor(source, column_count)
             }
-            None => match self.cursor_on(table)? {
+            None => match self.rows_of(level, open)? {
                 TreeCursor::Index(rows) => rows,
                 TreeCursor::Table(_) => return Err(PlanErrorKind::Inconsistent.into()),
             },
@@ -110,18 +114,17 @@ impl RoutineWriter<'_> {
             self.scope.put_source(level.source, TableRow::at(table, entry.into())?);
             return Ok(());
         }
-        let rows = if path.reads_row { Some(self.cursor_on(table)?) } else { None };
+        let rows = if path.reads_row { Some(self.rows_of(level, open)?) } else { None };
         let fixed_columns = path.fixed_columns.clone();
         let row = rows.map(|cursor| RecordPlace::at(table, cursor)).transpose()?;
         let can_lack_row = level.left_join.is_some();
         let place = RowPlace::Entry(EntryRow { entry, index: path.index, row, fixed_columns, can_lack_row }.into());
         self.scope.put_source(level.source, TableRow { table: table.clone(), place });
         if let Some(computed) = &path.entry {
-            self.scope.put_entry(computed.source, ComputedEntry { cursor: entry, source: level.source });
+            let entry = ComputedEntry { cursor: entry, source: level.source };
+            self.scope.put_computed(computed.source, ComputedPlace::Entry(entry));
         }
-        for check in &path.entry_checks {
-            self.jump(check, Jump::unless_true(open.next_row))?;
-        }
+        self.hold_to(&path.entry_checks, open)?;
         if let Some(rows) = rows {
             let key = self.read_key_of_entry(table, bound, entry)?;
             match (rows, key) {
@@ -144,33 +147,45 @@ impl RoutineWriter<'_> {
         open: &mut OpenLevel,
     ) -> Result<(), PlanError> {
         let count_of = |bound: Option<&KeyBound<SelectPlan>>| bound.map_or(1, |bound| bound.values.len());
-        let equality_count = path.equalities.len();
-        let registers = self.code.registers(equality_count + count_of(range.start).max(count_of(range.end)));
-        let key = KeyRegisters { values: registers, equality_count, ordered_count: terms.len() };
+        let fixed_count = path.fixed_count();
+        let registers = self.code.registers(fixed_count + count_of(range.start).max(count_of(range.end)));
+        let key = KeyRegisters { values: registers, fixed_count, ordered_count: terms.len() };
+        if path.skipped_count > 0 {
+            open.skip = Some(self.begin_skip(entry, path.skipped_count, &key, open.direction)?);
+        }
         self.write_equalities(path, terms, &key, open)?;
 
-        let second_pass = path.has_nulls_apart.then(|| SecondPass {
+        let second_pass = path.second_pass.map(|over| SecondPass {
+            over,
+            is_falling: range.is_falling,
             passes_left: self.code.register(),
             next_pass: self.code.label(),
             start: self.code.label(),
         });
+        open.second_pass = second_pass;
         let missed = second_pass.map_or(open.next_value, |pass| pass.next_pass);
+        let second_pass_over = |over: SecondPassOver| second_pass.filter(|pass| pass.over == over);
+        if let Some(SecondPass { passes_left, start, .. }) = second_pass_over(SecondPassOver::Blobs) {
+            self.code.push(Instruction::Load { value: Value::Integer(1), into: passes_left.into() });
+            self.code.place(start);
+        }
+        let second_pass_over_nulls = second_pass_over(SecondPassOver::Nulls);
         let mut is_included = range.start.is_none_or(|bound| !bound.is_strict);
-        let mut start_count = equality_count;
+        let mut start_count = fixed_count;
         if let Some(bound) = range.start {
-            start_count += self.write_bound(bound, &key, missed)?;
-        } else if range.begins_past_null || second_pass.is_some() {
+            start_count += self.write_bound(bound, &key, missed, second_pass)?;
+        } else if range.begins_past_null || second_pass_over_nulls.is_some() {
             self.code.push(Instruction::Load { value: Value::Null, into: key.of_bound(0)?.into() });
             start_count += 1;
             is_included = !range.begins_past_null;
         }
-        if let Some(SecondPass { passes_left, .. }) = second_pass {
+        if let Some(SecondPass { passes_left, .. }) = second_pass_over_nulls {
             self.code.push(Instruction::Load { value: Value::Integer(1), into: passes_left.into() });
         }
         let if_none = open.outer_next_row.unwrap_or(missed);
         self.seek_first(entry, key.first(start_count)?, is_included, open.direction, if_none);
         let (each_row, body) = (self.code.label(), self.code.label());
-        if let Some(SecondPass { start, .. }) = second_pass {
+        if let Some(SecondPass { start, .. }) = second_pass_over_nulls {
             // The entries with NULL where the first pass had the others, or the other way round.
             let first = self.code.label();
             self.code.push(Instruction::Jump { to: first });
@@ -180,18 +195,18 @@ impl RoutineWriter<'_> {
             self.code.place(first);
         }
 
-        let mut last = LastKey { key: key.first(equality_count)?, is_included: true };
+        let mut last = LastKey { key: key.first(fixed_count)?, is_included: true };
         if let Some(bound) = range.end {
-            let count = equality_count + self.write_bound(bound, &key, missed)?;
+            let count = fixed_count + self.write_bound(bound, &key, missed, second_pass)?;
             last = LastKey { key: key.first(count)?, is_included: !bound.is_strict };
         } else if range.ends_at_null {
-            if second_pass.is_none() {
+            if second_pass_over_nulls.is_none() {
                 self.code.push(Instruction::Load { value: Value::Null, into: key.of_bound(0)?.into() });
             }
-            last = LastKey { key: key.first(equality_count + 1)?, is_included: second_pass.is_some() };
+            last = LastKey { key: key.first(fixed_count + 1)?, is_included: second_pass_over_nulls.is_some() };
         }
         self.code.place(each_row);
-        if let Some(SecondPass { passes_left, .. }) = second_pass {
+        if let Some(SecondPass { passes_left, .. }) = second_pass_over_nulls {
             let of_second = self.code.label();
             let condition = Condition::IsFalse { register: passes_left, if_null: false };
             self.code.push(Instruction::JumpIf { condition, to: of_second });
@@ -199,17 +214,37 @@ impl RoutineWriter<'_> {
             self.code.push(Instruction::Jump { to: body });
             self.code.place(of_second);
             let is_included = range.begins_past_null;
-            let last = LastKey { key: key.first(equality_count + 1)?, is_included };
+            let last = LastKey { key: key.first(fixed_count + 1)?, is_included };
             self.end_behind(entry, last, open.direction, missed);
         } else {
             self.end_behind(entry, last, open.direction, missed);
         }
         self.code.place(body);
-        open.step = Some(LoopStep { cursor: entry.into(), each_row, second_pass });
+        open.step = Some(LoopStep { cursor: entry.into(), each_row });
         Ok(())
     }
 
-    /// Computes what the first columns of the key are equal to, with a loop for each list among it.
+    /// Goes to the first entry, reads the columns of the key that no condition speaks of, and lets a search for their
+    /// values follow. Behind that it goes on with the first entry that has others. `codeAllEqualityTerms` in
+    /// `wherecode.c`.
+    fn begin_skip(
+        &mut self,
+        entry: IndexCursor,
+        skipped_count: usize,
+        key: &KeyRegisters,
+        direction: Direction,
+    ) -> Result<OpenSkip, PlanError> {
+        let (each_values, next_values, done) = (self.code.label(), self.code.label(), self.code.label());
+        self.code.push(Instruction::Rewind { cursor: entry.into(), direction, if_empty: done });
+        self.code.push(Instruction::Jump { to: each_values });
+        self.code.place(next_values);
+        self.seek_first(entry, key.first(skipped_count)?, false, direction, done);
+        self.code.place(each_values);
+        self.read_columns_into(entry.into(), 0..skipped_count, key.values)?;
+        Ok(OpenSkip { next_values, done })
+    }
+
+    /// Computes what the columns behind the skipped ones are equal to, with a loop for each list among it.
     fn write_equalities(
         &mut self,
         path: &IndexPath<SelectPlan>,
@@ -217,8 +252,9 @@ impl RoutineWriter<'_> {
         key: &KeyRegisters,
         open: &mut OpenLevel,
     ) -> Result<(), PlanError> {
-        for (place, (value, term)) in path.equalities.iter().zip(terms).enumerate() {
-            let into = key.values.get(place).ok_or(PlanErrorKind::Inconsistent)?;
+        for (place, value) in (path.skipped_count..).zip(&path.equalities) {
+            let term = terms.get(place).ok_or(PlanErrorKind::Inconsistent)?;
+            let into = register_of(key.values, place)?;
             let direction = match (term.direction, open.direction) {
                 (KeyDirection::Ascending, direction) => direction,
                 (KeyDirection::Descending, Direction::Forwards) => Direction::Backwards,
@@ -237,15 +273,22 @@ impl RoutineWriter<'_> {
     }
 
     /// Computes the values of a bound behind the equalities, and says how many there are. No entry is behind NULL, so
-    /// that it goes to `if_null` then.
+    /// that it goes to `if_null` then. The bound of a pattern becomes a BLOB in the pass over BLOBs.
     fn write_bound(
         &mut self,
         bound: &KeyBound<SelectPlan>,
         key: &KeyRegisters,
         if_null: Label,
+        second_pass: Option<SecondPass>,
     ) -> Result<usize, PlanError> {
         for (place, (value, _)) in bound.values.iter().enumerate() {
             self.write_value(value, key.of_bound(place)?)?;
+        }
+        if let Some(is_over_texts) = second_pass.and_then(SecondPass::is_over_texts) {
+            let bounded = self.code.label();
+            self.code.push(Instruction::JumpIf { condition: is_over_texts, to: bounded });
+            self.code.push(Instruction::Cast { register: key.of_bound(0)?, affinity: Affinity::Blob });
+            self.code.place(bounded);
         }
         if !bound.is_null {
             self.jump_if_null(key.of_bound(0)?, if_null);

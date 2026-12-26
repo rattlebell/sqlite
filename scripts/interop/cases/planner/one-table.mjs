@@ -281,6 +281,16 @@ const coverings = {
     'SELECT 1 FROM t',
     'SELECT a FROM t',
     'SELECT a FROM t WHERE c = 2 OR b = 3',
+    // What the filter of an index says spares the look at one term, but not at the copies of it that an alias brings.
+    ...['b = 2', 'b = 2 AND d', 'likely(b = 2)', 'b = 2 AND likely(d > 1)'].flatMap((value) => [
+      'n', 'n OR 0', 'likely(n)', 'NOT n AND n', 'n AND NOT n', 'n AND (d OR n)', 'b = 2 AND n', 'b = 2 AND (n OR d)',
+      'b = 2 AND d > 1 GROUP BY n', 'b = 2 AND d > 1 ORDER BY n', 'n LIMIT 1',
+    ].flatMap((where) => [
+      `SELECT ${value} AS n FROM t WHERE ${where}`,
+      `SELECT d, ${value} AS n FROM t INDEXED BY td WHERE ${where}`,
+    ])),
+    ...['b = 2 AND n', 'n AND b = 2', '(0 AND n) OR n', 'b = 2 AND ((0 AND n) OR n)', 'b = 2 OR (0 AND d)'].map(
+      (where) => `SELECT d, d > 1 AS n FROM t WHERE ${where}`),
     // The parser or the resolver answers each of these tests for NULL. That number is the one of the partial index.
     'SELECT c FROM never_null WHERE b = (b IS NOT NULL)',
     'SELECT c FROM never_null WHERE b = (b IS NOT NULL) AND c > 1',
@@ -717,9 +727,34 @@ const rowidsBehindKeys = {
   ],
 };
 
+// Of a condition SQLite tests the operands, so it does not find the condition itself in an entry. Behind a mark it
+// takes the value of the condition, which it finds. default_expr in sqlite3ExprIfTrue in expr.c.
+const testedConditions = [
+  'b > 1', 'b IS NULL', 'b IN (1, 3)', 'b BETWEEN 1 AND 2', 'NOT b', 'b AND c', '(b, c) > (1, 2)',
+];
+
+const markedConditions = {
+  name: 'a condition behind a mark in an index',
+  setup: [
+    'CREATE TABLE t(a, b, c)',
+    ...testedConditions.map((condition, i) => `CREATE INDEX t${i} ON t(a, (${condition}))`),
+    'INSERT INTO t VALUES (1, 1, 1), (2, 2, 0), (3, NULL, 3), (4, 0, 4), (5, 3, NULL)',
+  ],
+  statements: testedConditions.flatMap((condition, i) => [
+    `(${condition})`, `likely(${condition})`, `NOT (${condition})`, `NOT likely(${condition})`,
+    `NOT unlikely(likely(${condition}))`, `NOT (${condition}) COLLATE nocase`, `likely(${condition}) IS NOT TRUE`,
+    `NOT likely(NOT (${condition}))`, `a > 1 AND NOT likely(${condition})`, `NOT likely(${condition}) OR a = 2`,
+    `iif(likely(${condition}), 0, 1)`, `CASE WHEN likely(${condition}) THEN 0 ELSE 1 END`,
+  ].flatMap((where) => [
+    `SELECT a FROM t INDEXED BY t${i} WHERE ${where}`,
+    `SELECT a FROM t INDEXED BY t${i} GROUP BY a HAVING ${where}`,
+  ])),
+};
+
 const topics = [
   rowids, indexed, ranges, orders, coverings, expressions, marks, keyed, ...statistics, impossible, failing,
   convertedTwice, nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, untrue, rowidsBehindKeys,
+  markedConditions,
 ];
 
 export const plannerOneTableCases = createPlannerCases(83600, topics);

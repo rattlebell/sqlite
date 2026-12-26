@@ -12,16 +12,19 @@ use rattlebell__sqlite_schema::{
 };
 use rattlebell__sqlite_vm::Affinity;
 
+use crate::access::candidates::alternatives::CostSet;
 use crate::access::candidates::coverage::{coverage_of, is_covered, Coverage};
 use crate::access::candidates::partial::serves;
 use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
-use crate::access::candidates::{Bound, Candidate, Candidates, SearchLimitReached, MORE_FOR_EACH_SOURCE};
+use crate::access::candidates::{
+    Approach, Bound, Candidate, Candidates, SearchLimitReached, MORE_FOR_EACH_SOURCE,
+};
 use crate::access::terms::scan::FoundTerm;
-use crate::access::terms::{Operator, Term, Terms};
+use crate::access::terms::{Operator, Term, TermContext, Terms};
 use crate::access::{LoopPurpose, StoredSource, WantedTerm};
 use crate::cost::estimate::LogEstimate;
 use crate::cost::table::TableEstimate;
-use crate::expression::constant::literal_integer;
+use crate::expression::definition::column_of;
 use crate::expression::sources::SourceSet;
 
 const EQUALITIES: [Operator; 4] = [Operator::Equal, Operator::Is, Operator::In, Operator::IsNull];
@@ -32,22 +35,34 @@ const RANGES: [Operator; 4] =
 /// tree.
 const LOOKUP: i16 = 16;
 
-/// What the ways to one source rest on.
-struct SourceSearch<'q> {
-    source: &'q StoredSource<'q>,
-    place: usize,
+/// The logarithm of how many entries have to have the same value before a search passes over them: 18.
+const FEWEST_SKIPPED_ROWS: i16 = 42;
+
+/// How much the logarithm of the cost to search anew for each value of a column is raised, since the count of them is
+/// uncertain.
+const COST_OF_SKIP: i16 = 5;
+
+/// What the ways to one source rest on. `WhereLoopBuilder` in `whereInt.h`.
+pub(crate) struct SourceSearch<'q> {
+    pub(crate) source: &'q StoredSource<'q>,
+    trees: &'q [SearchedTree<'q>],
+    pub(crate) place: usize,
     /// The sources that every way to this one has to stand behind.
     needs: SourceSet,
-    terms: &'q Terms<'q>,
+    pub(crate) terms: Terms<'q>,
     purpose: &'q LoopPurpose<'q>,
     estimate: &'q TableEstimate,
     candidates: &'q mut Candidates,
+    /// How many further ways are looked at. `iPlanLimit`.
+    room: usize,
+    /// What the ways for one side of an OR cost, where only that is looked for. `pOrSet`.
+    pub(crate) side_costs: Option<CostSet>,
 }
 
 /// A way that further columns of the key can narrow, with the terms for the next one.
 struct OpenWay {
     way: Candidate,
-    /// How many values the lists of IN in it have together.
+    /// How many searches it takes: how many values the lists of IN in it have together, and the columns that it skips.
     list_length: LogEstimate,
     /// About how many rows it gives as far as its terms tell.
     row_count: LogEstimate,
@@ -64,15 +79,33 @@ impl Candidates {
         terms: &'q Terms<'q>,
         purpose: &'q LoopPurpose<'q>,
     ) {
-        self.room += MORE_FOR_EACH_SOURCE;
         let SearchedSource { source, trees, estimate } = searched;
-        let mut search = SourceSearch { source, place, needs, terms, purpose, estimate, candidates: self };
-        for (sort_index, tree) in (1..).zip(trees.iter().filter(|tree| source.may_use(tree))) {
-            let serves = tree.filter.is_none_or(|filter| serves(filter, terms, (place, source)));
-            if serves && search.add_tree(tree, sort_index).is_err() {
-                return;
-            }
+        let coverages_for = |is_for_side: bool| -> Vec<Coverage> {
+            let coverages = trees.iter().map(|tree| match tree.choice {
+                TreeChoice::Index(_) => coverage_of(tree, source, terms.conditions, purpose, is_for_side),
+                TreeChoice::Rowids => Coverage::Rows,
+            });
+            coverages.collect()
+        };
+        let room = self.room + MORE_FOR_EACH_SOURCE;
+        let mut search = SourceSearch {
+            source,
+            trees,
+            place,
+            needs,
+            terms: *terms,
+            purpose,
+            estimate,
+            candidates: self,
+            room,
+            side_costs: None,
+        };
+        // What the limit cuts off is left out without a word.
+        if search.add_trees(&coverages_for(false)).is_ok() && terms.own.iter().any(|term| term.alternatives.is_some()) {
+            let _is_cut_off = search.add_alternatives(&coverages_for(true)).is_err();
         }
+        let room = search.room;
+        self.room = room;
     }
 }
 
@@ -80,8 +113,8 @@ impl StoredSource<'_> {
     /// Whether INDEXED BY and NOT INDEXED leave a tree to it.
     fn may_use(&self, tree: &SearchedTree<'_>) -> bool {
         let bound = match tree.choice {
-            TreeChoice::Rowids => None,
             TreeChoice::Index(place) => self.table.indexes.get(place),
+            TreeChoice::Rowids => None,
         };
         match self.index {
             IndexChoice::Any => true,
@@ -92,29 +125,66 @@ impl StoredSource<'_> {
 }
 
 impl SourceSearch<'_> {
+    /// The same search for the ways of the sides of an OR, which looks for their costs alone.
+    pub(crate) fn for_side(&mut self) -> SourceSearch<'_> {
+        SourceSearch {
+            source: self.source,
+            trees: self.trees,
+            place: self.place,
+            needs: self.needs,
+            terms: self.terms,
+            purpose: self.purpose,
+            estimate: self.estimate,
+            candidates: &mut *self.candidates,
+            room: self.room,
+            side_costs: None,
+        }
+    }
+
+    /// The ways over each tree of the source that the terms allow, with how far each one covers the source.
+    pub(crate) fn add_trees(&mut self, coverages: &[Coverage]) -> Result<(), SearchLimitReached> {
+        let (source, trees, terms) = (self.source, self.trees, self.terms);
+        let usable = trees.iter().zip(coverages).filter(|(tree, _)| source.may_use(tree));
+        for (sort_index, (tree, coverage)) in (1..).zip(usable) {
+            if tree.filter.is_none_or(|filter| serves(filter, &terms, (self.place, source))) {
+                self.add_tree(tree, sort_index, *coverage)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a way in, or its cost alone where it is one for the side of an OR and a term holds its rows.
+    /// `whereLoopInsert`.
+    pub(crate) fn insert(&mut self, mut added: Candidate) -> Result<(), SearchLimitReached> {
+        let Some(room) = self.room.checked_sub(1) else {
+            self.side_costs.iter_mut().for_each(CostSet::clear);
+            return Err(SearchLimitReached);
+        };
+        self.room = room;
+        self.candidates.adjust_cost(&mut added);
+        match &mut self.side_costs {
+            None => self.candidates.insert(added),
+            Some(_) if added.terms().next().is_none() => {}
+            Some(costs) => costs.add_way(&added),
+        }
+        Ok(())
+    }
+
     /// The ways over one tree.
-    fn add_tree(&mut self, tree: &SearchedTree<'_>, sort_index: usize) -> Result<(), SearchLimitReached> {
+    fn add_tree(
+        &mut self,
+        tree: &SearchedTree<'_>,
+        sort_index: usize,
+        coverage: Coverage,
+    ) -> Result<(), SearchLimitReached> {
         let rows = tree.estimate.rows_alike(0);
         let can_order = self.can_help_order(tree);
         let is_over_rowids = tree.choice == TreeChoice::Rowids;
-        let coverage = match tree.choice {
-            TreeChoice::Rowids => Coverage::Rows,
-            TreeChoice::Index(_) => coverage_of(tree, self.source, self.terms, self.purpose),
-        };
+        let approach = Approach::Tree(tree.choice);
         let mut whole = Candidate {
-            place: self.place,
-            tree: tree.choice,
             sort_index: if can_order { sort_index } else { 0 },
-            needs: self.needs,
-            run_cost: rows.scaled(LOOKUP),
-            row_count: rows,
-            equalities: Vec::new(),
-            lower: None,
-            upper: None,
-            is_one_row: false,
-            is_transitive: false,
             coverage,
-            has_nulls_apart: false,
+            ..Candidate::whole(self.place, approach, self.needs, rows.scaled(LOOKUP), rows)
         };
         // A way over the whole index has to be of use beside the one over the whole table.
         let is_narrower = coverage != Coverage::Rows
@@ -128,12 +198,13 @@ impl SourceSearch<'_> {
             || matches!(self.source.index, IndexChoice::Only(_))
             || is_narrower;
         if is_offered {
-            if !is_over_rowids {
+            // For the side of an OR such a way only counts against the limit.
+            if !is_over_rowids && self.side_costs.is_none() {
                 whole.run_cost = self.cost_of_all_entries(tree, rows, coverage);
             }
             let mut offered = whole.clone();
             self.adjust_row_count(&mut offered, rows);
-            self.candidates.insert(offered)?;
+            self.insert(offered)?;
         }
         self.add_searches(tree, whole)
     }
@@ -145,7 +216,7 @@ impl SourceSearch<'_> {
         if coverage != Coverage::Rows {
             return own_cost;
         }
-        let covered = self.terms.all.iter().take_while(|term| is_covered(term.form_in_tree(), tree, self.source));
+        let covered = self.terms.own.iter().take_while(|term| is_covered(term.form_in_tree(), tree, self.source));
         let lookups = covered.fold(rows.scaled(LOOKUP), |lookups, term| match term.probability {
             Some(probability) => lookups.times(probability),
             None if term.operator().is_some_and(Operator::is_equality) => lookups.scaled(-20),
@@ -157,10 +228,9 @@ impl SourceSearch<'_> {
     /// Whether a term of the wanted order is a column of the key. `indexMightHelpWithOrderBy`.
     fn can_help_order(&self, tree: &SearchedTree<'_>) -> bool {
         let is_of_key = |term: &WantedTerm<'_>| {
-            let rowid = Some((self.place, RowField::Rowid));
             let mut key = tree.columns.iter().take(tree.key_count);
-            self.terms.column_of(term.value.without_marks()) == rowid
-                || key.any(|column| column.holds_value(term.value, (self.place, self.source.id), self.terms))
+            column_of(term.value.without_marks()) == Some((self.source.id, RowField::Rowid))
+                || key.any(|column| column.holds_value(term.value, self.source.id))
         };
         !tree.estimate.is_unordered && self.purpose.order_by().iter().any(is_of_key)
     }
@@ -171,17 +241,18 @@ impl SourceSearch<'_> {
         let mut open = vec![self.open_way(tree, whole, LogEstimate::ONE, row_count)];
         while let Some(around) = open.last_mut() {
             let Some(found) = around.found.next() else {
-                open.pop();
+                let behind_skip = open.pop().and_then(|around| self.skip_column(tree, around));
+                open.extend(behind_skip);
                 continue;
             };
             let narrowed = self.narrow(tree, around, found);
             let Some(NarrowedWay { way, list_length, row_count }) = narrowed else { continue };
-            let equality_count = way.equalities.len();
+            let fixed_count = way.fixed_count();
             let can_go_on = way.upper.is_none()
-                && equality_count < tree.columns.len()
-                && (equality_count < tree.key_count || !tree.is_primary_key());
+                && fixed_count < tree.columns.len()
+                && (fixed_count < tree.key_count || !tree.is_primary_key());
             let further = can_go_on.then(|| self.open_way(tree, way.clone(), list_length, row_count));
-            self.candidates.insert(way)?;
+            self.insert(way)?;
             open.extend(further);
         }
         Ok(())
@@ -202,22 +273,42 @@ impl SourceSearch<'_> {
             let is_wanted = |operator: &Operator| way.lower.is_none() || !is_lower_bound(*operator);
             operators.extend(RANGES.into_iter().filter(is_wanted));
         }
-        let column = tree.scanned(way.equalities.len(), self.place);
+        let column = tree.scanned(way.fixed_count(), self.source.id);
         let found = column.map(|column| self.terms.scan(&column, &operators)).unwrap_or_default();
         OpenWay { way, list_length, row_count, found: found.into_iter() }
     }
 
+    /// The way that searches anew for each value of the next column, or `None` where a term holds a column before it or
+    /// too few entries have the same value.
+    fn skip_column(&self, tree: &SearchedTree<'_>, around: OpenWay) -> Option<OpenWay> {
+        let OpenWay { mut way, list_length, row_count, .. } = around;
+        let column = way.fixed_count();
+        let estimate = &tree.estimate;
+        let rows_alike = estimate.rows_alike(column + 1);
+        let is_worth_it =
+            estimate.allows_skip && column + 1 < tree.key_count && rows_alike.log() >= FEWEST_SKIPPED_ROWS;
+        if way.is_constrained() || !is_worth_it {
+            return None;
+        }
+        way.skipped_count += 1;
+        let value_count = estimate.rows_alike(column).over(rows_alike);
+        let searches = value_count.scaled(COST_OF_SKIP);
+        Some(self.open_way(tree, way, list_length.times(searches), row_count.over(value_count)))
+    }
+
     /// The way with one term more, or `None` where that is of no use.
     fn narrow(&self, tree: &SearchedTree<'_>, around: &OpenWay, found: FoundTerm) -> Option<NarrowedWay> {
-        let term = self.terms.all.get(found.term)?;
+        let term = self.terms.get(found.term)?;
         let operator = term.operator()?;
         let own = SourceSet::of(self.place);
-        let position = around.way.equalities.len();
+        let position = around.way.fixed_count();
         let column = tree.columns.get(position)?;
         // Only the ON of a LEFT JOIN decides which rows of its source match. `constraintCompatibleWithOuterJoin`.
-        let is_of_another_join = self.source.can_lack_row() && term.outer_join != Some(self.place);
+        let is_of_another_join = self.source.can_lack_row() && term.outer_join() != Some(self.place);
         let finds_nothing = (operator == Operator::IsNull || term.is_not_null) && !column.is_nullable;
-        if finds_nothing || is_of_another_join || term.needs().overlaps(own) {
+        // The upper bound of a pattern comes with the lower one.
+        let is_half_pattern = term.is_pattern_bound && !is_lower_bound(operator);
+        if finds_nothing || is_half_pattern || is_of_another_join || term.needs().overlaps(own) {
             return None;
         }
         let mut way = around.way.clone();
@@ -234,10 +325,12 @@ impl SourceSearch<'_> {
             let bound = Bound { term: found.term, columns: self.compared_columns(tree, position, term) };
             if is_lower_bound(operator) {
                 way.lower = Some(bound);
+                // The two bounds of a pattern compare one value each.
+                way.upper = term.is_pattern_bound.then(|| Bound { term: found.term + 1, ..bound });
             } else {
                 way.upper = Some(bound);
             }
-            let bounds = [way.lower, way.upper].map(|bound| self.terms.all.get(bound?.term));
+            let bounds = [way.lower, way.upper].map(|bound| self.terms.get(bound?.term));
             row_count = rows_in_range(row_count, bounds);
         } else {
             way.equalities.push(found.term);
@@ -292,7 +385,7 @@ impl SourceSearch<'_> {
         if !tree.estimate.has_statistics || steps.log() < 10 {
             return true;
         }
-        let rows_alike = tree.estimate.rows_alike(around.way.equalities.len());
+        let rows_alike = tree.estimate.rows_alike(around.way.fixed_count());
         let gain = rows_alike.times(list_length.search_steps()).scaled(10).over(list_length.times(steps));
         gain.log() >= 0 || around.list_length.log() < 2
     }
@@ -311,9 +404,9 @@ impl SourceSearch<'_> {
         let further = left.iter().zip(right).zip(&comparison.rules).zip(columns).skip(1);
         let bounded = further.take_while(|(((value, bound), rule), column)| {
             // Another name of the rowid is none of its columns here.
-            let field = self.terms.column_of(value).filter(|(place, _)| *place == self.place).map(|(_, field)| field);
-            let is_own = field.is_some_and(|field| {
-                column.target == Some(field) && (field == RowField::Rowid) != column.column.is_some()
+            let is_own = column_of(value).is_some_and(|(source, field)| {
+                let is_of_column = source == self.source.id && column.target == Some(field);
+                is_of_column && (field == RowField::Rowid) != column.column.is_some()
             });
             let (affinity, collation) = match column.order {
                 Some(order) => (order.affinity, order.collation),
@@ -334,15 +427,17 @@ impl SourceSearch<'_> {
 
     /// Lowers the count of rows of a way by what the terms say that it does not rest on. `whereLoopOutputAdjust`.
     fn adjust_row_count(&self, way: &mut Candidate, rows: LogEstimate) {
-        if self.terms.source_count() <= 1 && self.purpose.order_by().is_empty() {
+        let TermContext { sources, parameters, .. } = self.terms.context;
+        if sources.len() <= 1 && self.purpose.order_by().is_empty() {
             return;
         }
         let own = SourceSet::of(self.place);
         let mut reduction = 0;
-        for (place, term) in self.terms.all.iter().enumerate() {
+        for (index, (place, term)) in self.terms.own_places().enumerate() {
+            // For the side of an OR, SQLite takes the parent of a term around it for one of the own ones.
             let is_used = || {
-                let mut used = way.terms().filter_map(|used| Some((used, self.terms.all.get(used)?)));
-                used.any(|(used, follower)| used == place || follower.parent == Some(place))
+                let mut used = way.terms().filter_map(|used| Some((used, self.terms.get(used)?)));
+                used.any(|(used, follower)| used == place || follower.parent == Some(index))
             };
             let is_ready = term.reads.is_within(way.needs.with(own)) && term.reads.overlaps(own);
             if !is_ready || !term.is_checked || is_used() {
@@ -354,11 +449,13 @@ impl SourceSearch<'_> {
             }
             way.row_count = way.row_count.scaled(-1);
             if term.operator().is_some_and(Operator::is_equality) {
-                let value = term.comparison().and_then(|comparison| literal_integer(&comparison.right));
-                let is_common = value.is_some_and(|value| (-1..=1).contains(&value));
+                let comparison = term.comparison();
+                let is_common = comparison.is_some_and(|comparison| parameters.is_common_number(&comparison.right));
                 reduction = reduction.max(if is_common { 10 } else { 20 });
             } else {
-                way.row_count = way.row_count.scaled(length_of_pattern(&term.expression).saturating_mul(-2));
+                // A pattern of many thousands of bytes goes round the 16 bits of an estimate, as in SQLite.
+                let log = i64::from(way.row_count.log()) - 2 * length_of_pattern(&term.expression);
+                way.row_count = LogEstimate::from_log(log as i16);
             }
         }
         way.row_count = way.row_count.min(rows.scaled(-reduction));
@@ -400,7 +497,7 @@ fn rows_in_range(rows: LogEstimate, bounds: [Option<&Term>; 2]) -> LogEstimate {
 /// How many bytes of the pattern in `x LIKE pattern` and its kin stand for themselves, in the longest text of the
 /// pattern. A row that has them all is rare. The same as a call, `like(pattern, x)`, says nothing to SQLite.
 /// `estLikePatternLength`.
-fn length_of_pattern(expression: &BoundExpression) -> i16 {
+fn length_of_pattern(expression: &BoundExpression) -> i64 {
     let BoundExpressionKind::Call(call) = &expression.kind else { return 0 };
     let Some(pattern) = call.arguments.first().filter(|_| call.is_infix) else { return 0 };
     let Some(shape) = shape_of_pattern(call) else { return 0 };
@@ -410,14 +507,14 @@ fn length_of_pattern(expression: &BoundExpression) -> i16 {
     });
     let lengths = texts.map(|text| {
         let mut bytes = text.iter().copied().peekable();
-        let mut length: i16 = 0;
+        let mut length: i64 = 0;
         while let Some(byte) = bytes.next() {
             if shape.set == Some(byte) {
                 // The bracket behind the members of the set counts, as SQLite has it.
                 bytes.next();
                 while bytes.next_if(|member| *member != b']').is_some() {}
             } else if byte != shape.any_text && byte != shape.any_character {
-                length = length.saturating_add(1);
+                length += 1;
             }
         }
         length

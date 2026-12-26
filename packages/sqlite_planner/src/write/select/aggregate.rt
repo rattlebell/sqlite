@@ -1,0 +1,343 @@
+#![dialect(Rust)]
+
+//! The functions over the rows of a group, and the columns beside them. `resetAccumulator`, `updateAccumulator`, and
+//! `finalizeAggFunctions` in `select.c`.
+
+use rattlebell__sqlite_format::{Collation, KeyColumn, SortDirection, Value};
+use rattlebell__sqlite_functions::Implementation;
+use rattlebell__sqlite_schema::SortTerm;
+use rattlebell__sqlite_vm::{
+    AccumulatorId, Condition, IndexCursor, IndexSource, Instruction, Label, Register, RegisterRange,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::aggregate::{AggregateCall, AggregatePlan, CountPlan, StepOrder};
+use crate::plan::loops::RowDistinction;
+use crate::plan::select::SelectPlan;
+use crate::write::expression::Jump;
+use crate::write::key::tree_of_entries;
+use crate::write::loops::LoopLabels;
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::ComputedPlace;
+use crate::write::select::distinct::DistinctFilter;
+use crate::write::select::sort_key::SortKey;
+
+/// A group whose rows are taken in one by one.
+pub(crate) struct OpenGroup<'p> {
+    plan: &'p AggregatePlan,
+    calls: Vec<OpenCall<'p>>,
+    bare_columns: RegisterRange,
+    /// What each function gives for the group.
+    values: RegisterRange,
+    /// Is true while the group has no row yet. There is none where nobody asks for it.
+    is_empty: Option<Register>,
+    /// Is true if the bare columns are to come from the row at hand, as `min()` or `max()` decides it. A row that
+    /// DISTINCT keeps from that function leaves it as it was, as SQLite does. `regHit` in `select.c`.
+    is_kept: Option<Register>,
+}
+
+/// A function whose rows are taken in.
+struct OpenCall<'p> {
+    plan: &'p AggregateCall,
+    accumulator: AccumulatorId,
+    distinct: Option<DistinctFilter>,
+    order: Option<OpenOrder<'p>>,
+}
+
+/// The rows of a function until all of them are there and go to it in their order.
+struct OpenOrder<'p> {
+    cursor: IndexCursor,
+    terms: Vec<&'p SortTerm<SelectPlan>>,
+    key: SortKey,
+    /// Counts the rows, so that equal ones stay in their order. There is none where the last of equal ones is to take
+    /// the place of the others.
+    row_count: Option<Register>,
+    /// The column with the first argument.
+    first_argument: usize,
+    /// The column with the subtype of the first argument, where the function asks for it.
+    first_subtype: Option<usize>,
+    column_count: usize,
+}
+
+impl AggregatePlan {
+    /// Whether a function over the rows decides which row the bare columns come from, for whichever one reaches it.
+    fn has_choice(&self) -> bool {
+        self.functions.values.iter().any(|call| chooses_row(call) && call.filter.is_none())
+    }
+}
+
+/// Whether it is `min()` or `max()`. `SQLITE_FUNC_NEEDCOLL` in `sqliteInt.h`.
+fn chooses_row(call: &AggregateCall) -> bool {
+    call.function.properties().uses_collation
+}
+
+impl<'p> OpenOrder<'p> {
+    fn open(writer: &mut RoutineWriter<'_>, call: &AggregateCall, order: &'p StepOrder) -> Result<Self, PlanError> {
+        let (terms, is_distinct) = match order {
+            StepOrder::ByArgument { term, is_distinct } => (vec![term], *is_distinct),
+            StepOrder::ByTerms(terms) => (terms.iter().collect(), false),
+        };
+        let mut key = SortKey::of(terms.iter().map(|term| &term.order))?;
+        let row_count = (!is_distinct).then(|| writer.code.register());
+        if row_count.is_some() {
+            key.add_count();
+        }
+        let mut column_count = key.columns.len();
+        let first_argument = match (order, &key.terms[..]) {
+            (StepOrder::ByArgument { .. }, [term]) => term.column,
+            _ => {
+                column_count += call.arguments.len();
+                key.columns.len()
+            }
+        };
+        let first_subtype = call.function.properties().reads_subtype.then_some(column_count);
+        if first_subtype.is_some() {
+            column_count += call.arguments.len();
+        }
+        let mut columns = key.columns.clone();
+        if row_count.is_none() {
+            // Values with another subtype are not equal then.
+            let binary = KeyColumn { collation: Collation::Binary, direction: SortDirection::Ascending };
+            columns.resize(column_count, binary);
+        }
+        let index = writer.code.ephemeral_index(columns);
+        let cursor = writer.code.index_cursor(IndexSource::Ephemeral(index), column_count);
+        Ok(OpenOrder { cursor, terms, key, row_count, first_argument, first_subtype, column_count })
+    }
+}
+
+impl<'p> RoutineWriter<'_> {
+    /// Makes room for a group. `is_empty` is to be true while it has no row, and is there where somebody asks for it.
+    pub(crate) fn open_group(
+        &mut self,
+        plan: &'p AggregatePlan,
+        is_empty: Option<Register>,
+    ) -> Result<OpenGroup<'p>, PlanError> {
+        let mut calls = Vec::with_capacity(plan.functions.values.len());
+        for call in &plan.functions.values {
+            let Implementation::Aggregate { function, .. } = call.function.implementation() else {
+                return Err(PlanErrorKind::Inconsistent.into());
+            };
+            let collation = match &call.collation {
+                Some(collation) => collation.require()?.clone(),
+                None => Collation::Binary,
+            };
+            let name = call.function.name();
+            calls.push(OpenCall {
+                plan: call,
+                accumulator: self.code.accumulator(name, function.clone(), collation),
+                distinct: call.distinct.as_ref().map(|distinct| self.distinct_filter(distinct)).transpose()?,
+                order: call.order.as_ref().map(|order| OpenOrder::open(self, call, order)).transpose()?,
+            });
+        }
+        let has_bare_columns = !plan.bare_columns.values.is_empty();
+        let has_choice = has_bare_columns && plan.functions.values.iter().any(chooses_row);
+        let group = OpenGroup {
+            plan,
+            calls,
+            bare_columns: self.code.registers(plan.bare_columns.values.len()),
+            values: self.code.registers(plan.functions.values.len()),
+            is_empty,
+            is_kept: has_choice.then(|| self.code.register()),
+        };
+        if let Some(is_kept) = group.is_kept {
+            self.push_truth(true, is_kept);
+        }
+        self.scope.put_computed(plan.bare_columns.source, ComputedPlace::Registers(group.bare_columns));
+        self.scope.put_computed(plan.functions.source, ComputedPlace::Registers(group.values));
+        Ok(group)
+    }
+
+    /// Begins a group without a row.
+    pub(crate) fn reset_group(&mut self, group: &OpenGroup<'_>) -> Result<(), PlanError> {
+        if !group.plan.bare_columns.values.is_empty() {
+            self.code.push(Instruction::Load { value: Value::Null, into: group.bare_columns });
+        }
+        for call in &group.calls {
+            let name = call.plan.function.name().as_bytes();
+            if let Some(filter) = call.distinct {
+                self.reset_distinct(filter);
+            }
+            if call.plan.distinct.as_ref().is_some_and(|plan| plan.distinction == RowDistinction::Unknown) {
+                self.statement.lines.note(&[b"USE TEMP B-TREE FOR ", name, b"(DISTINCT)"])?;
+            }
+            if let Some(order) = &call.order {
+                self.code.push(Instruction::Clear { cursor: order.cursor.into() });
+                if let Some(row_count) = order.row_count {
+                    self.code.push(Instruction::Load { value: Value::Integer(0), into: row_count.into() });
+                }
+                self.statement.lines.note(&[b"USE TEMP B-TREE FOR ", name, b"(ORDER BY)"])?;
+            }
+        }
+        if let Some(is_empty) = group.is_empty {
+            self.push_truth(true, is_empty);
+        }
+        Ok(())
+    }
+
+    /// Takes the row at hand into the group.
+    pub(crate) fn take_into_group(&mut self, group: &OpenGroup<'_>) -> Result<(), PlanError> {
+        for call in &group.calls {
+            self.take_into_call(group, call)?;
+        }
+        let bare_columns = &group.plan.bare_columns.values;
+        if !bare_columns.is_empty() {
+            let done = self.code.label();
+            if let Some(register) = group.is_kept.or(group.is_empty) {
+                let condition = Condition::IsFalse { register, if_null: false };
+                self.code.push(Instruction::JumpIf { condition, to: done });
+            }
+            self.write_values(bare_columns, group.bare_columns)?;
+            self.code.place(done);
+        }
+        if let Some(is_empty) = group.is_empty {
+            self.push_truth(false, is_empty);
+        }
+        Ok(())
+    }
+
+    fn take_into_call(&mut self, group: &OpenGroup<'_>, call: &OpenCall<'_>) -> Result<(), PlanError> {
+        let (plan, passed_over) = (call.plan, self.code.label());
+        let is_kept = group.is_kept.filter(|_| chooses_row(plan));
+        if let Some(filter) = &plan.filter {
+            if let (Some(is_kept), Some(is_empty)) = (is_kept, group.is_empty) {
+                // The first row counts for the bare columns also if no function takes one in.
+                self.code.push(Instruction::Copy { from: is_empty.into(), into: is_kept.into() });
+            }
+            self.jump(filter, Jump::unless_true(passed_over))?;
+        }
+        match &call.order {
+            None => {
+                let arguments = self.code.registers(plan.arguments.len());
+                self.write_values(&plan.arguments, arguments)?;
+                if let Some(filter) = call.distinct {
+                    self.filter_distinct(filter, arguments, passed_over);
+                }
+                self.code.push(Instruction::StepAccumulator { accumulator: call.accumulator, arguments, is_kept });
+            }
+            Some(order) => self.take_into_order(call, order, passed_over)?,
+        }
+        self.code.place(passed_over);
+        Ok(())
+    }
+
+    fn take_into_order(
+        &mut self,
+        call: &OpenCall<'_>,
+        order: &OpenOrder<'_>,
+        passed_over: Label,
+    ) -> Result<(), PlanError> {
+        let record = self.code.registers(order.column_count);
+        for (term, place) in order.terms.iter().zip(&order.key.terms) {
+            self.write_sorted_term(&term.expression, *place, record)?;
+        }
+        if let Some(row_count) = order.row_count {
+            let column = order.key.columns.len().checked_sub(1).ok_or(PlanErrorKind::Inconsistent)?;
+            self.code.push(Instruction::Copy { from: row_count.into(), into: register_of(record, column)?.into() });
+            self.code.push(Instruction::AddTo { register: row_count, amount: 1 });
+        }
+        let argument_count = call.plan.arguments.len();
+        let arguments = record.part(order.first_argument, argument_count).ok_or(PlanErrorKind::Inconsistent)?;
+        if let Some(StepOrder::ByTerms(_)) = call.plan.order {
+            self.write_values(&call.plan.arguments, arguments)?;
+        }
+        if let Some(first) = order.first_subtype {
+            for place in 0..argument_count {
+                let (from, into) = (register_of(arguments, place)?, register_of(record, first + place)?);
+                self.code.push(Instruction::ReadSubtype { from, into });
+            }
+        }
+        if let Some(filter) = call.distinct {
+            self.filter_distinct(filter, arguments, passed_over);
+        }
+        self.put_entry(order.cursor, record, None);
+        Ok(())
+    }
+
+    /// Computes what the functions give for the group.
+    pub(crate) fn finish_group(&mut self, group: &OpenGroup<'_>) -> Result<(), PlanError> {
+        for (place, call) in group.calls.iter().enumerate() {
+            if let Some(order) = &call.order {
+                self.step_in_order(call, order)?;
+            }
+            let into = register_of(group.values, place)?;
+            self.code.push(Instruction::FinishAccumulator { accumulator: call.accumulator, into });
+        }
+        Ok(())
+    }
+
+    fn step_in_order(&mut self, call: &OpenCall<'_>, order: &OpenOrder<'_>) -> Result<(), PlanError> {
+        let &OpenOrder { cursor, first_argument, first_subtype, .. } = order;
+        let argument_count = call.plan.arguments.len();
+        self.walk(cursor.into(), |writer, _| {
+            let arguments = writer.read_columns(cursor.into(), first_argument..first_argument + argument_count)?;
+            if let Some(first_subtype) = first_subtype {
+                let subtypes = writer.read_columns(cursor.into(), first_subtype..first_subtype + argument_count)?;
+                for place in 0..argument_count {
+                    let (subtype, register) = (register_of(subtypes, place)?, register_of(arguments, place)?);
+                    writer.code.push(Instruction::WriteSubtype { subtype, register });
+                }
+            }
+            let accumulator = call.accumulator;
+            writer.code.push(Instruction::StepAccumulator { accumulator, arguments, is_kept: None });
+            Ok(())
+        })
+    }
+
+    /// Writes the one row that is left of all rows, with `give_row` for what becomes of it. `tag-select-0822`.
+    pub(crate) fn write_aggregate(
+        &mut self,
+        plan: &'p AggregatePlan,
+        give_row: impl FnOnce(&mut Self, LoopLabels) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let needs_first_row = !plan.bare_columns.values.is_empty() && !plan.has_choice();
+        let is_empty = needs_first_row.then(|| self.code.register());
+        let group = self.open_group(plan, is_empty)?;
+        self.reset_group(&group)?;
+        self.note_constant_row(&plan.loops)?;
+        self.write_loops(&plan.loops, |writer, labels| {
+            writer.take_into_group(&group)?;
+            // `sqlite3WhereMinMaxOptEarlyOut` in `where.c`.
+            let order = plan.loops.order;
+            if order.is_for_first_row && order.begins_anew && order.term_count > 0 {
+                writer.code.push(Instruction::Jump { to: labels.next_list_value });
+            }
+            Ok(())
+        })?;
+        self.finish_group(&group)?;
+        let done = self.code.label();
+        if let Some(having) = &plan.having {
+            self.jump(having, Jump::unless_true(done))?;
+        }
+        give_row(self, LoopLabels::of_row(done, done))?;
+        self.code.place(done);
+        Ok(())
+    }
+
+    /// Writes the row with the number of rows of a table. `tag-select-0821`.
+    pub(crate) fn write_count(
+        &mut self,
+        plan: &CountPlan,
+        give_row: impl FnOnce(&mut Self, LoopLabels) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let table = &*plan.table;
+        let place = plan.index.map(|place| table.indexes.get(place).ok_or(PlanErrorKind::Inconsistent)).transpose()?;
+        let side_index = place.filter(|bound| !table.table.is_own_tree(&bound.index));
+        let cursor = match side_index {
+            Some(bound) => {
+                let (source, column_count) = tree_of_entries(table, bound)?;
+                self.code.index_cursor(source, column_count).into()
+            }
+            None => self.cursor_on(table)?,
+        };
+        let count = self.code.registers(1);
+        self.code.push(Instruction::Count { cursor, into: register_of(count, 0)? });
+        self.note_count(table, side_index)?;
+        self.scope.put_computed(plan.source, ComputedPlace::Registers(count));
+        let done = self.code.label();
+        give_row(self, LoopLabels::of_row(done, done))?;
+        self.code.place(done);
+        Ok(())
+    }
+}

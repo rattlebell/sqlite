@@ -2,20 +2,35 @@
 
 //! Which terms each loop checks, and which nobody has to check any more.
 
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
-use rattlebell__sqlite_schema::{BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, SourceId};
+use rattlebell__sqlite_schema::{
+    BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, BoundSelect, SourceId,
+};
 
 use crate::access::terms::scan::ScannedColumn;
-use crate::access::terms::{Operator, Term, Terms};
+use crate::access::terms::tree::is_exchanged;
+use crate::access::terms::{Operator, Term, TermContext, Terms};
 use crate::error::{PlanError, PlanErrorKind};
-use crate::expression::definition::{filter_parts, has_collate, is_defined_as};
+use crate::expression::definition::{filter_parts, has_collate, holds_query, is_defined_as, rule_between};
 use crate::expression::sources::SourceSet;
+use crate::plan::loops::RowCheck;
 
-/// The terms while the loops are placed from the outside in. `TERM_CODED` in `whereInt.h`.
+/// What is left to do for a term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TermState {
+    Open,
+    /// The way sees to it for texts, and a BLOB is still held to it. `TERM_LIKECOND` in `whereInt.h`.
+    OpenForBlobs,
+    /// `TERM_CODED` in `whereInt.h`.
+    Settled,
+}
+
+/// The terms while the loops are placed from the outside in.
 pub(crate) struct SettledTerms<'q> {
     terms: &'q Terms<'q>,
-    is_settled: Vec<bool>,
+    states: Vec<TermState>,
     /// How many of the terms that follow from each one are left.
     children: Vec<usize>,
     /// The sources that have a row in the loop at hand, its own one among them.
@@ -27,14 +42,49 @@ pub(crate) struct SettledTerms<'q> {
 impl<'q> SettledTerms<'q> {
     /// Those that are checked before the first loop are settled already, and so are those of the joins nobody reads.
     pub(crate) fn of(terms: &'q Terms<'q>, unread: SourceSet) -> SettledTerms<'q> {
-        let is_unread = |term: &Term| term.outer_join.is_some_and(|place| SourceSet::of(place).overlaps(unread));
+        let is_unread = |term: &Term| term.outer_join().is_some_and(|place| SourceSet::of(place).overlaps(unread));
+        let state_of =
+            |term: &Term| if term.is_constant() || is_unread(term) { TermState::Settled } else { TermState::Open };
         SettledTerms {
             terms,
-            is_settled: terms.all.iter().map(|term| term.is_constant() || is_unread(term)).collect(),
-            children: terms.all.iter().map(|term| term.child_count).collect(),
+            states: terms.own.iter().map(state_of).collect(),
+            children: terms.own.iter().map(|term| term.child_count).collect(),
             ready: SourceSet::default(),
             left_join: None,
         }
+    }
+
+    pub(crate) fn context(&self) -> TermContext<'q> {
+        self.terms.context
+    }
+
+    /// What is checked once before the first loop.
+    pub(crate) fn constant_checks(&self) -> impl Iterator<Item = &'q BoundExpression> {
+        self.terms.own.iter().filter(|term| term.is_constant()).map(|term| &term.expression)
+    }
+
+    /// The terms that hold the source at hand beside an OR and can help the search for its sides. A pair of values of
+    /// two rows does not, and neither does a condition with a query, since its rows would be those of one side alone.
+    pub(crate) fn terms_beside(&self, place: usize) -> impl Iterator<Item = &'q Term> {
+        let (ready, is_left_join) = (self.ready, self.left_join.is_some());
+        let others = self.terms.own.iter().zip(&self.states).enumerate().filter(move |(other, _)| *other != place);
+        others.map(|(_, (term, state))| (term, *state)).filter_map(move |(term, state)| {
+            let says_something = term.alternatives.is_some()
+                || term.constraint.is_some_and(|found| found.operator.is_some() || found.is_equivalence);
+            // What WHERE asks for is no matter of the match of a LEFT JOIN.
+            let is_ripe =
+                !is_left_join || term.outer_join().is_some_and(|join| SourceSet::of(join).is_within(ready));
+            let is_open = term.is_checked && state != TermState::Settled;
+            let is_whole = !term.is_of_rows && !holds_query(&term.expression);
+            (is_open && says_something && is_ripe && is_whole).then_some(term)
+        })
+    }
+
+    /// Whether a term is left that reads a source of a loop further inside. `untestedTerms` in `whereInt.h`.
+    pub(crate) fn waits_for_sources(&self) -> bool {
+        self.terms.own.iter().zip(&self.states).any(|(term, state)| {
+            term.is_checked && *state != TermState::Settled && !term.reads.is_within(self.ready)
+        })
     }
 
     /// Goes on with the loop over a source inside of those before.
@@ -44,19 +94,22 @@ impl<'q> SettledTerms<'q> {
     }
 
     pub(crate) fn term(&self, place: usize) -> Result<&'q Term, PlanError> {
-        Ok(self.terms.all.get(place).ok_or(PlanErrorKind::Inconsistent)?)
+        Ok(self.terms.own.get(place).ok_or(PlanErrorKind::Inconsistent)?)
     }
 
-    /// Settles a term that the way sees to, and with the last one that follows from a term that one too. A term of
-    /// WHERE stays, though, where the way finds the matches of a LEFT JOIN alone. `disableTerm`.
+    /// Settles a term that the way sees to, and with the last one that follows from a term that one too, but for a
+    /// LIKE, whose bounds say nothing of the case of a BLOB. A term of WHERE stays, though, where the way finds the
+    /// matches of a LEFT JOIN alone. `disableTerm`.
     pub(crate) fn settle(&mut self, place: usize) {
         let mut next = Some(place);
         while let Some(place) = next.take() {
-            let Some(term) = self.terms.all.get(place) else { return };
-            let is_held = self.left_join.is_none() || term.outer_join.is_some();
+            let Some(term) = self.terms.own.get(place) else { return };
+            let is_held = self.left_join.is_none() || term.expression.is_of_outer_join();
             let is_seen_to = is_held && term.reads.is_within(self.ready);
-            match self.is_settled.get_mut(place) {
-                Some(is_settled) if is_seen_to && !*is_settled => *is_settled = true,
+            match self.states.get_mut(place) {
+                Some(state) if is_seen_to && *state != TermState::Settled => {
+                    *state = if term.is_open_for_blobs { TermState::OpenForBlobs } else { TermState::Settled };
+                }
                 _ => return,
             }
             next = term.parent.filter(|parent| {
@@ -71,8 +124,10 @@ impl<'q> SettledTerms<'q> {
     /// Settles what each row of a partial index fulfills. `whereApplyPartialIndexConstraints`.
     pub(crate) fn settle_filter(&mut self, filter: &BoundExpression, source: SourceId) {
         let parts = filter_parts(filter);
-        for (term, is_settled) in self.terms.all.iter().zip(&mut self.is_settled) {
-            *is_settled |= parts.iter().any(|part| is_defined_as(&term.expression, part, source));
+        for (term, state) in self.terms.own.iter().zip(&mut self.states) {
+            if parts.iter().any(|part| is_defined_as(&term.expression, part, source)) {
+                *state = TermState::Settled;
+            }
         }
     }
 
@@ -80,7 +135,7 @@ impl<'q> SettledTerms<'q> {
     pub(crate) fn take_checks_of_entry(
         &mut self,
         is_covered: impl Fn(&BoundExpression) -> bool,
-    ) -> Vec<&'q BoundExpression> {
+    ) -> Vec<RowCheck<BoundSelect>> {
         let left_join = self.left_join;
         self.take(|term| {
             is_checked_in(term, left_join) && !term.has_correlated_query && is_covered(term.form_in_tree())
@@ -89,7 +144,7 @@ impl<'q> SettledTerms<'q> {
 
     /// Takes the terms that the loop at hand checks, in the order it does: those with a query that reads a row around
     /// it come last.
-    pub(crate) fn take_checks(&mut self) -> Vec<&'q BoundExpression> {
+    pub(crate) fn take_checks(&mut self) -> Vec<RowCheck<BoundSelect>> {
         let left_join = self.left_join;
         let mut checks = self.take(|term| is_checked_in(term, left_join) && !term.has_correlated_query);
         checks.extend(self.take(|term| is_checked_in(term, left_join)));
@@ -97,16 +152,18 @@ impl<'q> SettledTerms<'q> {
     }
 
     /// Takes the terms that hold a row of a LEFT JOIN whether it has a match or not, in the order of the statement.
-    pub(crate) fn take_behind_match(&mut self) -> Vec<&'q BoundExpression> {
-        self.take(|_| true)
+    pub(crate) fn take_behind_match(&mut self) -> Vec<BoundExpression> {
+        self.take(|_| true).into_iter().map(|check| check.condition).collect()
     }
 
-    fn take(&mut self, is_taken: impl Fn(&Term) -> bool) -> Vec<&'q BoundExpression> {
+    fn take(&mut self, is_taken: impl Fn(&Term) -> bool) -> Vec<RowCheck<BoundSelect>> {
         let mut taken = Vec::new();
-        for (term, is_settled) in self.terms.all.iter().zip(&mut self.is_settled) {
-            if term.is_checked && !*is_settled && term.reads.is_within(self.ready) && is_taken(term) {
-                *is_settled = true;
-                taken.push(&term.expression);
+        for (term, state) in self.terms.own.iter().zip(&mut self.states) {
+            let is_open = term.is_checked && *state != TermState::Settled;
+            if is_open && term.reads.is_within(self.ready) && is_taken(term) {
+                let is_for_blobs = *state == TermState::OpenForBlobs;
+                taken.push(RowCheck { condition: term.expression.clone(), is_for_blobs });
+                *state = TermState::Settled;
             }
         }
         taken
@@ -114,55 +171,63 @@ impl<'q> SettledTerms<'q> {
 
     /// What follows for the source at a place from its equality with a column of an inner loop and from what holds that
     /// one: of `a = b AND b IN (1, 2)` that is `a IN (1, 2)`, which then stands for the condition it comes from.
-    pub(crate) fn take_transitive(&mut self, place: usize) -> Result<Vec<BoundExpression>, PlanError> {
+    pub(crate) fn take_transitive(&mut self, place: usize) -> Result<Vec<RowCheck<BoundSelect>>, PlanError> {
         let mut checks = Vec::new();
         if self.left_join.is_some() {
             return Ok(checks);
         }
+        let source = self.terms.context.sources.get(place).ok_or(PlanErrorKind::Inconsistent)?.id;
         let around = self.ready.without(SourceSet::of(place));
-        for (term, base) in self.terms.all.iter().enumerate() {
+        for (term, base) in self.terms.own.iter().enumerate() {
             let constraint = base.constraint.filter(|constraint| {
                 let is_equality = constraint.operator.is_some_and(Operator::is_equality);
-                base.is_checked && constraint.is_equivalence && is_equality && constraint.place == place
+                base.is_checked && constraint.is_equivalence && is_equality && constraint.source == source
             });
             let (Some(constraint), Some(equality)) = (constraint, base.comparison()) else { continue };
             if self.is_settled(term) {
                 continue;
             }
-            let column = ScannedColumn { place, target: constraint.target, definition: None, order: None };
+            let column = ScannedColumn { source, target: constraint.target, definition: None, order: None };
             let operators = [Operator::Equal, Operator::In, Operator::Is];
             let Some((found, known)) = self.terms.find(&column, &operators, around) else { continue };
             if self.is_settled(found) || has_collate(&known.expression) {
                 continue;
             }
-            checks.push(with_left_side(&known.expression, &equality.left)?);
-            if let Some(is_settled) = self.is_settled.get_mut(found) {
-                *is_settled = true;
+            let condition = with_left_side(&known.expression, &equality.left)?;
+            checks.push(RowCheck { condition, is_for_blobs: false });
+            if let Some(state) = self.states.get_mut(found) {
+                *state = TermState::Settled;
             }
         }
         Ok(checks)
     }
 
     fn is_settled(&self, term: usize) -> bool {
-        self.is_settled.get(term).copied().unwrap_or(true)
+        self.states.get(term).is_none_or(|state| *state == TermState::Settled)
     }
 }
 
 /// Whether a loop holds a row to a term before it takes the row: the one of a LEFT JOIN only to those of its ON.
 fn is_checked_in(term: &Term, left_join: Option<usize>) -> bool {
-    left_join.is_none() || term.outer_join == left_join
+    left_join.is_none() || term.outer_join() == left_join
 }
 
-/// The same comparison of another value.
+/// The same comparison of another value, which brings its own collation to it. `sEAlt` in `wherecode.c`.
 fn with_left_side(condition: &BoundExpression, left: &BoundExpression) -> Result<BoundExpression, PlanError> {
     match &condition.kind {
         BoundExpressionKind::Comparison(comparison) => {
-            let BoundComparison { operator, right, rules, .. } = &**comparison;
-            Ok(BoundExpression::compared(*operator, left.clone(), right.clone(), rules.clone()))
+            let BoundComparison { operator, right, .. } = &**comparison;
+            let (first, second) = if is_exchanged(condition) { (right, left) } else { (left, right) };
+            let rules = vec![rule_between(first, Some(second))];
+            Ok(BoundExpression::compared(*operator, left.clone(), right.clone(), rules))
         }
         BoundExpressionKind::In(membership) => {
-            let BoundIn { set, is_negated, rules, .. } = &**membership;
-            let (operand, set, rules) = (left.clone(), set.clone(), rules.clone());
+            let BoundIn { set, is_negated, .. } = &**membership;
+            let result = match set {
+                BoundInSet::List(_) => None,
+                BoundInSet::Query(subquery) => subquery.query.last_result(0),
+            };
+            let (operand, set, rules) = (left.clone(), set.clone(), vec![rule_between(left, result)]);
             let membership = BoundIn { operand, set, is_negated: *is_negated, rules };
             Ok(BoundExpression::plain(BoundExpressionKind::In(Arc::new(membership))))
         }

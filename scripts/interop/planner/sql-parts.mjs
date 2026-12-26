@@ -11,6 +11,9 @@ export const MANY_ROWS = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i +
 // A literal of length characters, a multiple of 5.
 export const buildLongText = (length) => `'${'long '.repeat(length / 5)}'`;
 
+// Reads the figures of ANALYZE with their rowids.
+export const statisticsOf = (database = 'main') => `SELECT rowid, * FROM ${database}.sqlite_stat1`;
+
 // The statements that put these figures in the place of those of ANALYZE, and none for no rows. A row is
 // [table, index, stat], whose index is null for the figures of a table alone.
 export const writeStatistics = (rows) =>

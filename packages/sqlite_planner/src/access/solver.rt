@@ -10,14 +10,16 @@ use rattlebell__sqlite_schema::IndexChoice;
 
 use crate::access::candidates::coverage::{covers_named_columns, Coverage};
 use crate::access::candidates::tree::{SearchedSource, TreeChoice};
-use crate::access::candidates::{Candidate, Candidates};
+use crate::access::candidates::{Approach, Candidate, Candidates};
+use crate::access::distinct::skipped_columns;
+use crate::access::solver::order::OrderQuestion;
 use crate::access::solver::paths::{Path, PathSearch};
 use crate::access::terms::{Operator, Terms};
-use crate::access::{LoopPurpose, LoopQuestion, MOST_WEIGHED_TERMS};
+use crate::access::{LoopPurpose, OrderUse};
 use crate::cost::estimate::LogEstimate;
-use crate::expression::constant::literal_integer;
+use crate::expression::parameters::BoundParameters;
 use crate::expression::sources::SourceSet;
-use crate::plan::loops::LoopOrder;
+use crate::plan::loops::{LoopOrder, RowDistinction};
 
 /// The most columns that the key of an index has for the shortcut. `aLTermSpace` in `whereInt.h`.
 const MOST_SHORTCUT_COLUMNS: usize = 3;
@@ -31,10 +33,31 @@ const PATHS_OF_TWO: usize = 5;
 const PATHS_OF_MORE: usize = 12;
 const PATHS_OF_STAR: usize = 18;
 
+/// The logarithm of the most rows around a loop that its costs are reckoned with. `wherePathSolver` in `where.c`.
+const MOST_ROWS_AROUND_LOG: i16 = 48;
+
+/// How much the logarithm of the count of rows goes down by a DISTINCT. `sqlite3WhereBegin` in `where.c`.
+const ROWS_OF_DISTINCT: i16 = -30;
+
+/// What the loops are chosen for.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopSearch<'q> {
+    /// The side of an OR has one source here, whatever its terms know.
+    pub(crate) sources: &'q [SearchedSource<'q>],
+    pub(crate) terms: &'q Terms<'q>,
+    pub(crate) purpose: &'q LoopPurpose<'q>,
+    /// As in `PlannerSettings`.
+    pub(crate) reverses_unordered_rows: bool,
+    /// About how often the loops around these begin them. `nQueryLoop` in `sqliteInt.h`.
+    pub(crate) rows_around: LogEstimate,
+}
+
 /// The ways that are taken.
 pub(crate) struct Solution {
     /// One for each source, from the outside in, without those of `unread`.
     pub(crate) ways: Vec<Candidate>,
+    /// About how many rows they give, which SQLite reckons with those around them in it. `nRowOut` in `whereInt.h`.
+    pub(crate) row_count: LogEstimate,
     /// The sources whose loops go from the last row to the first. `revMask` in `whereInt.h`.
     pub(crate) backward: SourceSet,
     /// What they do for the wanted order.
@@ -44,30 +67,29 @@ pub(crate) struct Solution {
 }
 
 /// The ways that cost least together, or `None` where the index that the statement asks for does not serve it.
-pub(crate) fn solve(
-    question: &LoopQuestion<'_>,
-    sources: &[SearchedSource<'_>],
-    terms: &Terms<'_>,
-) -> Option<Solution> {
-    let purpose = &question.purpose;
+pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
+    let LoopSearch { sources, terms, purpose, reverses_unordered_rows, rows_around } = *search;
+    let (purpose, distinction) = purpose.with_distinct_settled(sources, terms);
+    let purpose = &purpose;
+    let is_distinct = matches!(purpose, LoopPurpose::Query { distinct: Some(_), .. });
     let term_count = purpose.order_by().len();
-    let is_reversed = question.environment.settings.reverses_unordered_rows && term_count == 0;
-    let reversed = if is_reversed { SourceSet::ALL } else { SourceSet::default() };
+    let reversed = if reverses_unordered_rows && term_count == 0 { SourceSet::ALL } else { SourceSet::default() };
     let shortcut = match sources {
-        [source] => shortcut(source, terms),
+        [source] if !matches!(purpose, LoopPurpose::Side) => shortcut(source, terms),
         _ => None,
     };
     if let Some(way) = shortcut {
-        return Some(Solution {
-            ways: vec![way],
-            backward: reversed,
-            order: LoopOrder { term_count, begins_anew: false },
-            unread: SourceSet::default(),
-        });
+        let distinction = if is_distinct { RowDistinction::Unique } else { RowDistinction::Unknown };
+        let is_for_first_row = purpose.order_use() == OrderUse::FirstRow;
+        let order = LoopOrder { term_count, is_for_first_row, distinction, ..LoopOrder::NONE };
+        let row_count = way.row_count;
+        let (ways, unread) = (vec![way], SourceSet::default());
+        return Some(Solution { ways, row_count, backward: reversed, order, unread });
     }
     let ways = Candidates::of(sources, terms, purpose).all;
-    let mut search =
-        PathSearch { sources, terms, purpose, limit: known_limit(purpose), ways, kept_paths: PATHS_OF_MORE };
+    let limit = known_limit(purpose, terms.context.parameters);
+    let rows_around = rows_around.min(LogEstimate::from_log(MOST_ROWS_AROUND_LOG));
+    let mut search = PathSearch { sources, terms, purpose, limit, rows_around, ways, kept_paths: PATHS_OF_MORE };
     let is_star = search.raise_cost_of_dimensions();
     search.kept_paths = match sources.len() {
         0 | 1 => PATHS_OF_ONE,
@@ -82,9 +104,13 @@ pub(crate) fn solve(
         let sorted_rows = if row_count.log() < 0 { LogEstimate::from_log(1) } else { row_count.scaled(1) };
         path = search.cheapest(Some(sorted_rows))?;
     }
-    let mut solution = search.solution(path)?;
+    let mut solution = search.solution(path, distinction)?;
+    if is_distinct {
+        solution.row_count = solution.row_count.scaled(ROWS_OF_DISTINCT);
+    }
     solution.backward = solution.backward.with(reversed);
     solution.pass_over_unread_joins(sources, terms, purpose);
+    solution.order.skipped_columns = skipped_columns(&solution, sources);
     Some(solution)
 }
 
@@ -107,35 +133,30 @@ fn shortcut(searched: &SearchedSource<'_>, terms: &Terms<'_>) -> Option<Candidat
         let mut is_transitive = false;
         let mut found = Vec::with_capacity(tree.key_count);
         for column in 0..tree.key_count {
-            let scanned = terms.scan(&tree.scanned(column, 0)?, operators);
-            let is_ready = |term: usize| terms.all.get(term).is_some_and(|term| term.needs().is_empty());
+            let scanned = terms.scan(&tree.scanned(column, source.id)?, operators);
+            let is_ready = |term: usize| terms.get(term).is_some_and(|term| term.needs().is_empty());
             let first = scanned.into_iter().find(|found| is_ready(found.term))?;
             is_transitive = first.is_transitive;
             found.push(first.term);
         }
         let covers = !is_over_rowids && covers_named_columns(tree, source);
+        let run_cost = LogEstimate::from_log(if is_over_rowids { 33 } else { 39 });
+        let (approach, one_row) = (Approach::Tree(tree.choice), LogEstimate::from_log(1));
         Some(Candidate {
-            place: 0,
-            tree: tree.choice,
-            sort_index: 0,
-            needs: SourceSet::default(),
-            run_cost: LogEstimate::from_log(if is_over_rowids { 33 } else { 39 }),
-            row_count: LogEstimate::from_log(1),
             equalities: found,
-            lower: None,
-            upper: None,
             is_one_row: true,
             is_transitive,
             coverage: if covers { Coverage::Entries } else { Coverage::Rows },
-            has_nulls_apart: false,
+            ..Candidate::whole(0, approach, SourceSet::default(), run_cost, one_row)
         })
     })
 }
 
 /// The LIMIT where it is a number that SQLite reckons with. `computeLimitRegisters` in `select.c`.
-fn known_limit(purpose: &LoopPurpose<'_>) -> Option<LogEstimate> {
+fn known_limit(purpose: &LoopPurpose<'_>, parameters: &BoundParameters<'_>) -> Option<LogEstimate> {
     let LoopPurpose::Query { limit: Some(limit), .. } = purpose else { return None };
-    let count = u64::try_from(literal_integer(&limit.count)?).ok().filter(|count| *count > 0)?;
+    let count = parameters.integer(&limit.count)?;
+    let count = u64::try_from(count).ok().filter(|count| *count > 0)?;
     Some(LogEstimate::of(count)).filter(|limit| limit.log() < ASSUMED_RESULT_LOG)
 }
 
@@ -150,52 +171,96 @@ impl PathSearch<'_> {
     }
 
     /// The solution that a path over all sources is. A sorter can use an order that begins anew with each row around
-    /// the innermost loop, too.
-    fn solution(&mut self, path: Path) -> Option<Solution> {
-        let mut backward = path.backward;
+    /// the innermost loop, too. Equal rows that come together say nothing of the directions of the loops, so of these
+    /// it is asked again where the whole order helps.
+    fn solution(&mut self, path: Path, distinction: RowDistinction) -> Option<Solution> {
+        let distinction = self.settled_distinction(&path, distinction);
+        let question = self.order_question();
+        let sorting = OrderQuestion { order_use: OrderUse::Sorting, ..question };
+        let is_distinction = question.order_use == OrderUse::Distinction;
+        let mut backward = if is_distinction { SourceSet::default() } else { path.backward };
         let ordered_terms = path.ordered_terms.unwrap_or(0);
-        let term_count = self.purpose.order_by().len();
+        let term_count = question.order_by.len();
         let last = self.ways.get(*path.ways.last()?)?;
-        let is_rowid_list = last.tree == TreeChoice::Rowids && !last.equalities.is_empty();
-        let mut begins_anew = false;
-        if term_count > 0 && ordered_terms == 0 && !last.is_one_row && !is_rowid_list {
-            let anew = self.ordering_of(&path.ways, true);
+        let is_over_rowids = last.approach == Approach::Tree(TreeChoice::Rowids);
+        let is_rowid_list = is_over_rowids && !last.equalities.is_empty();
+        let can_begin_anew = !is_distinction && term_count > 0 && !last.is_one_row && !is_rowid_list;
+        let mut begins_anew = question.order_use == OrderUse::FirstRow && ordered_terms == 1;
+        if ordered_terms == 0 && can_begin_anew {
+            let anew = self.ordering_of(&path.ways, OrderQuestion { begins_anew: true, ..sorting });
             if anew.term_count == Some(term_count) {
                 begins_anew = true;
                 backward = anew.backward;
             }
         }
+        let mut is_sorted = false;
+        if self.purpose.wants_sorted() && term_count > 0 && ordered_terms == term_count {
+            let whole = self.ordering_of(&path.ways, sorting);
+            if whole.term_count == Some(term_count) {
+                is_sorted = true;
+                backward = whole.backward;
+            }
+        }
         let ways = path.ways.iter().map(|way| self.ways.get(*way).cloned()).collect::<Option<Vec<_>>>()?;
-        let order = LoopOrder { term_count: ordered_terms, begins_anew };
-        Some(Solution { ways, backward, order, unread: SourceSet::default() })
+        let order = LoopOrder {
+            term_count: ordered_terms,
+            begins_anew,
+            is_sorted,
+            is_for_first_row: question.order_use == OrderUse::FirstRow,
+            distinction,
+            // Which loop is the last one stands only once the joins that nobody reads are gone.
+            skipped_columns: None,
+        };
+        Some(Solution { ways, row_count: path.row_count, backward, order, unread: SourceSet::default() })
+    }
+
+    /// What the path does for a DISTINCT, from what was known before. Beside another order, the path is asked for its
+    /// values on its own.
+    fn settled_distinction(&mut self, path: &Path, known: RowDistinction) -> RowDistinction {
+        let question = self.order_question();
+        let purpose = self.purpose;
+        let is_together = match purpose {
+            LoopPurpose::Query { order_use: OrderUse::Distinction, .. } => {
+                path.ordered_terms == Some(question.order_by.len())
+            }
+            LoopPurpose::Query { distinct: Some(values), .. } if known == RowDistinction::Unknown => {
+                let order_use = OrderUse::Distinction;
+                let ordering = self.ordering_of(&path.ways, OrderQuestion { order_by: values, order_use, ..question });
+                ordering.term_count == Some(values.len())
+            }
+            _ => false,
+        };
+        if is_together { RowDistinction::Together } else { known }
     }
 }
 
 impl Solution {
-    /// Gives up each loop over a source of a LEFT JOIN that gives one row at most and that nothing but its own ON
-    /// reads. `whereOmitNoopJoin`.
+    /// Gives up each loop over a source of a LEFT JOIN that gives no row more and that nothing but its own ON reads.
+    /// `whereOmitNoopJoin`.
     fn pass_over_unread_joins(
         &mut self,
         sources: &[SearchedSource<'_>],
         terms: &Terms<'_>,
         purpose: &LoopPurpose<'_>,
     ) {
-        let LoopPurpose::Query { results, order_by, .. } = purpose else { return };
-        if order_by.len() > MOST_WEIGHED_TERMS {
+        let LoopPurpose::Query { results, order_by, distinct, gathered: None, .. } = purpose else { return };
+        if purpose.order_by().len() < order_by.len() {
             return;
         }
-        let read = results.iter().chain(order_by.iter().map(|term| term.value)).map(|value| terms.read_by(value));
-        let read = SourceSet::union(read);
+        let values = results.iter().chain(order_by.iter().map(|term| term.value));
+        let read = SourceSet::union(values.map(|value| terms.context.read_by(value)));
         for level in (1..self.ways.len()).rev() {
             let Some(way) = self.ways.get(level) else { continue };
             let own = SourceSet::of(way.place);
             let is_joined = sources.get(way.place).is_some_and(|searched| searched.source.can_lack_row());
             let is_read = read.overlaps(own)
-                || terms.all.iter().any(|term| {
-                    let is_left = term.outer_join.is_none_or(|join| !SourceSet::of(join).overlaps(self.unread));
-                    is_left && term.reads.overlaps(own) && term.outer_join != Some(way.place)
+                || terms.own.iter().any(|term| {
+                    let outer_join = term.outer_join();
+                    let is_left = outer_join.is_none_or(|join| !SourceSet::of(join).overlaps(self.unread));
+                    is_left && term.reads.overlaps(own) && outer_join != Some(way.place)
                 });
-            if is_joined && way.is_one_row && !is_read {
+            // DISTINCT leaves no second row of what stands around the source.
+            if is_joined && (way.is_one_row || distinct.is_some()) && !is_read {
                 self.ways.remove(level);
                 self.unread = self.unread.with(own);
             }
