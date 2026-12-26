@@ -9,11 +9,12 @@ import {
 import { buildTakenStatement } from '../planner/schema-change-sessions.mjs';
 import { buildSessionStatement } from '../planner/schema-statements.mjs';
 import {
-  askSqlite, compareStatement, findAnswerDifferences, isInTransaction, openSession, openSessionFiles,
-  openSqliteFile, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase, startSessionSqlite, toSessionPath,
+  askSqlite, compareStatement, findAnswerDifferences, isInTransaction, openSessionFiles, openSqliteFile,
+  PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase, startSessionSqlite, toSessionPath,
 } from '../planner/sessions.mjs';
 import { createStatementTrail, shortenStatement } from '../planner/shown-statements.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
+import { openVacuumingSession } from './sessions.mjs';
 
 // One file on which the package and a sqlite3 work in turns, each going on with what the other one left. That sqlite3
 // is called the guest here.
@@ -25,8 +26,8 @@ import { encodeStatement } from '../syntax/questions.mjs';
 //   package.db    the package              the guest
 //   test.db       its partner              its partner
 //
-// The session of the package is one of openSession, and that of the guest { bench, sqlite, guest }, where sqlite is the
-// partner in both.
+// The session of the package is one of openVacuumingSession, and that of the guest { bench, sqlite, guest }, where
+// sqlite is the partner in both.
 
 const buildForeignKeysPragma = (isOn) => `PRAGMA foreign_keys = ${isOn};`;
 
@@ -118,7 +119,7 @@ const takePackageTurn = (session, { random, statementCount }, turn) =>
   });
 };
 
-// The statements can hold what the package does not do yet, such as VACUUM, since it only has to read what they leave.
+// The statements can hold what the package does not do yet, such as a join, since it only has to read what they leave.
 const takeGuestTurn = (session, { random, statementCount }, turn) =>
 {
   return takeTurn(session, {
@@ -133,7 +134,7 @@ const takeGuestTurn = (session, { random, statementCount }, turn) =>
 // that it keeps in memory. settings are { layout, random, turnCount, statementCount, enforcesKeys }.
 export const takeTurnsWhileOpen = async (bench, settings) =>
 {
-  const packageSession = await openSession(bench, 'connection');
+  const packageSession = await openVacuumingSession(bench, 'connection');
   await startDatabase(packageSession, settings.layout);
   await enterPackage(packageSession, settings);
   const guestSession = await openGuestSession(bench, settings);
@@ -162,7 +163,7 @@ const killWithLogs = async (bench, programs) =>
 // turn ends with a kill, so that the next one begins with the log of the other side.
 export const takeTurnsOverLogs = async (bench, settings) =>
 {
-  let packageSession = await openSession(bench, 'connection');
+  let packageSession = await openVacuumingSession(bench, 'connection');
   await startDatabase(packageSession, { ...settings.layout, isWalMode: true });
   await enterPackage(packageSession, settings);
 
@@ -177,7 +178,7 @@ export const takeTurnsOverLogs = async (bench, settings) =>
     await takeGuestTurn(guestSession, settings, i);
     await killWithLogs(bench, [guestSession.sqlite, guestSession.guest]);
 
-    packageSession = await openSession(bench, 'connection');
+    packageSession = await openVacuumingSession(bench, 'connection');
     await enterPackage(packageSession, settings);
     expectNoDifferences(await findDatabaseDifferences(packageSession, 'main'));
   }

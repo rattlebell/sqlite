@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::NewDatabase;
-use rattlebell__sqlite_vfs::SharedVfs;
+use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageSize, TextEncoding};
+use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedVfs, Vfs};
 use rattlebell__sqlite_vm::{DatabaseId, Machine, TemporaryStorage, VmError};
 
 use crate::core::pragma_values::TemporaryStore;
@@ -26,6 +26,10 @@ pub(crate) struct ConnectedDatabases {
     pub(crate) temporary_store: TemporaryStore,
     /// Whether each database is looked through before the first statement that uses it.
     pub(crate) checks_databases: bool,
+    /// Whether a name in a statement may be a URI.
+    pub(crate) attaches_uris: bool,
+    /// What a new database is made of, but for its encoding, which is that of the main one.
+    new_database: NewDatabase,
     vfs: SharedVfs,
 }
 
@@ -35,8 +39,20 @@ pub(crate) struct ConnectedDatabase {
     pub(crate) place: DatabasePlace,
     /// How it is used.
     pub(crate) settings: DatabaseSettings,
+    /// What a PRAGMA asked of its next VACUUM.
+    pub(crate) asked: AskedForm,
     /// Whether it needs no look any more, since it was looked through or lies in no file.
     is_checked: bool,
+}
+
+/// What a PRAGMA asked for a database that a VACUUM alone can give it once it has pages. SQLite has one for all of
+/// them: `nextPagesize` and `nextAutovac` in `sqliteInt.h`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AskedForm {
+    /// `PRAGMA page_size`, or `None` also behind a number that is no size of a page.
+    pub(crate) page_size: Option<PageSize>,
+    /// `PRAGMA auto_vacuum`
+    pub(crate) auto_vacuum: Option<AutoVacuum>,
 }
 
 /// Where the machine puts what is temporary, which goes into files by default.
@@ -58,6 +74,8 @@ impl ConnectedDatabases {
                 TemporaryStorage::Memory => TemporaryStore::Memory,
             },
             checks_databases: settings.checks_database,
+            attaches_uris: settings.attaches_uris,
+            new_database: settings.new_database,
             vfs: Arc::clone(&settings.vfs),
         }
     }
@@ -68,11 +86,74 @@ impl ConnectedDatabases {
         open_database(&self.vfs, place, new_database, &self.settings_of_new())
     }
 
-    /// Takes note of a database that `open` gave and that the machine has by now.
+    /// The same for a database that ATTACH names, which gets this encoding where it is new. SQLite has one without a
+    /// file too that is only read, which so stays empty.
+    pub(crate) fn open_attached(
+        &self,
+        place: &DatabasePlace,
+        access: OpenMode,
+        encoding: TextEncoding,
+    ) -> Result<OpenedDatabase, Error> {
+        let (place, new_database) = (self.settle_place(place), NewDatabase { encoding, ..self.new_database });
+        if access != OpenMode::ReadOnly || matches!(place, DatabasePlace::File { .. }) {
+            return self.open(&place, new_database);
+        }
+        // The pager knows none of that kind, so an empty file in memory stands for it.
+        let path = "/empty";
+        let vfs: SharedVfs = Arc::new(MemoryVfs::new(0, 0));
+        vfs.open(path, OpenMode::ReadWriteCreate).map_err(VmError::Vfs)?;
+        let empty = DatabasePlace::File { path: String::from(path), access };
+        let opened = open_database(&vfs, &empty, new_database, &self.settings_of_new())?;
+        Ok(OpenedDatabase { trees: opened.trees, place })
+    }
+
+    /// Opens the database that a VACUUM fills, with settings of its own.
+    pub(crate) fn open_copy(
+        &self,
+        place: &DatabasePlace,
+        settings: &DatabaseSettings,
+    ) -> Result<OpenedDatabase, Error> {
+        open_database(&self.vfs, &self.settle_place(place), self.new_database, settings)
+    }
+
+    /// Where a database without a name lies, which goes by `PRAGMA temp_store`. `sqlite3BtreeOpen` in `btree.c`
+    fn settle_place(&self, place: &DatabasePlace) -> DatabasePlace {
+        match (place, temporary_storage_of(self.temporary_store)) {
+            (DatabasePlace::Temporary, TemporaryStorage::Memory) => DatabasePlace::Memory,
+            (place, _) => place.clone(),
+        }
+    }
+
+    /// Whether a database lies in memory, where it keeps the size of its pages.
+    pub(crate) fn is_in_memory(&self, database: DatabaseId) -> bool {
+        matches!(self.databases.get(&database), Some(ConnectedDatabase { place: DatabasePlace::Memory, .. }))
+    }
+
+    /// What the connection may do with a file, which is what the program allowed for the main database.
+    pub(crate) fn access(&self) -> OpenMode {
+        match self.databases.get(&DatabaseId::MAIN).map(|main| &main.place) {
+            Some(DatabasePlace::File { access, .. }) => *access,
+            _ => OpenMode::ReadWriteCreate,
+        }
+    }
+
+    /// Takes note of a database that `open` or `open_attached` gave and that the machine has by now.
     pub(crate) fn add(&mut self, database: DatabaseId, place: DatabasePlace) {
         let is_checked = !matches!(place, DatabasePlace::File { .. });
-        let settings = self.settings_of_new();
-        self.databases.insert(database, ConnectedDatabase { place, settings, is_checked });
+        let (settings, asked) = (self.settings_of_new(), AskedForm::default());
+        self.databases.insert(database, ConnectedDatabase { place, settings, asked, is_checked });
+    }
+
+    /// Forgets a database that the machine has no more.
+    pub(crate) fn remove(&mut self, database: DatabaseId) {
+        self.databases.remove(&database);
+    }
+
+    /// Takes note of what a PRAGMA asked of the next VACUUM of a database.
+    pub(crate) fn note_asked(&mut self, database: DatabaseId, note: impl FnOnce(&mut AskedForm)) {
+        if let Some(connected) = self.databases.get_mut(&database) {
+            note(&mut connected.asked);
+        }
     }
 
     /// The defaults, with what becomes of deleted bytes as in the main database, as `attachFunc` in `attach.c` has it.
@@ -148,11 +229,8 @@ impl ConnectedDatabases {
         let mut settings = DatabaseSettings { spills: self.defaults.spills, ..DatabaseSettings::default() };
         settings.pager.auto_checkpoint_frames = self.defaults.pager.auto_checkpoint_frames;
         if settings.apply(machine, DatabaseId::TEMPORARY).is_ok() {
-            let place = match temporary_storage_of(self.temporary_store) {
-                TemporaryStorage::File => DatabasePlace::Temporary,
-                TemporaryStorage::Memory => DatabasePlace::Memory,
-            };
-            let temporary = ConnectedDatabase { place, settings, is_checked: true };
+            let (place, asked) = (self.settle_place(&DatabasePlace::Temporary), AskedForm::default());
+            let temporary = ConnectedDatabase { place, settings, asked, is_checked: true };
             self.databases.insert(DatabaseId::TEMPORARY, temporary);
         }
     }
