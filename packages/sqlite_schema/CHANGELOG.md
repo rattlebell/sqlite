@@ -258,6 +258,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - An UPDATE that names the rowid more than once keeps it where the authorizer ignores the last of these names.
   - A foreign key over so many columns that the condition for it is higher than the limit on expressions is refused, as
     in SQLite.
+- find the last fault in the clauses of an aggregate (#71)
+  - Behind a fault, the ORDER BY and the FILTER of a function over several rows are looked at too, each on its own, and
+    no aggregate stands in the arguments of another one there either. So the message is the one that SQLite shows:
+    `SELECT abs(x) + sum(a) FILTER (WHERE y) FROM t` is `no such column: y`. It was `no such column: x`.
 
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
   - In a WHERE, `x IS NULL` of a column that is never NULL is a 0 and reads no row of a query around it.

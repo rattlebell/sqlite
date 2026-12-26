@@ -27,7 +27,7 @@ use crate::bound::expression::{
 };
 use crate::bound::QueryId;
 use crate::definition::names::known_text;
-use crate::depth::{AGGREGATE_LEVELS, WINDOW_LEVELS};
+use crate::depth::{AGGREGATE_LEVELS, OPERATION_LEVELS, WINDOW_LEVELS};
 use crate::error::name::{DefinitionPlace, FunctionClass, NameFault, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::protection::may_use;
@@ -64,8 +64,16 @@ enum Callee {
 /// Why a call reaches nothing.
 struct CallFault {
     error: Box<SchemaError>,
-    /// Whether SQLite still looks at the arguments, whose faults then go before this one.
-    looks_into_arguments: bool,
+    /// What SQLite still looks at, whose faults then go before this one.
+    looked_at: LookedAt,
+}
+
+/// Which operands of a call SQLite comes to.
+enum LookedAt {
+    Nothing,
+    Arguments,
+    /// The arguments, and the ORDER BY and the FILTER behind them. `is_agg` in `resolveExprStep`.
+    ArgumentsAndClauses,
 }
 
 /// What a function over several rows is called with.
@@ -141,6 +149,11 @@ impl<'a> WrittenCall<'a> {
 
     pub(crate) fn into_arguments(self) -> Vec<&'a Expression> {
         self.arguments
+    }
+
+    /// The terms of its ORDER BY.
+    fn ordered(&self) -> Vec<&'a Expression> {
+        self.order_by.iter().map(|term| &term.expression).collect()
     }
 
     /// Whether FILTER or OVER stands behind it, which SQLite holds as one for any function. `sqlite3WindowAttach` in
@@ -244,10 +257,7 @@ impl<'a> Binder<'a> {
             Ok(Callee::Function(function)) => self.bind_aggregate(call, function),
             Ok(Callee::Missing) => self.bind_call_of_row(call, None),
             Ok(Callee::Ignored) => Ok(without_affinity(BoundExpressionKind::Literal(Value::Null), None)),
-            Err(CallFault { error, looks_into_arguments: true }) => {
-                Err(self.last_fault_of(&call.arguments).unwrap_or(error))
-            }
-            Err(CallFault { error, .. }) => Err(error),
+            Err(CallFault { error, looked_at }) => Err(self.fault_of_operands(call, looked_at).unwrap_or(error)),
         };
         if bound.is_err() {
             // A call never ends the walk of SQLite: `WRC_Prune`.
@@ -258,11 +268,41 @@ impl<'a> Binder<'a> {
 
     /// The fault that SQLite shows for a call where it only looks for faults, behind one that it found before.
     pub(crate) fn fault_of_call(&mut self, call: &WrittenCall<'a>) -> Option<Box<SchemaError>> {
-        let own_fault = self.find_callee(call).err();
-        let looks_into_arguments = own_fault.as_ref().is_none_or(|fault| fault.looks_into_arguments);
-        let fault = if looks_into_arguments { self.last_fault_of(&call.arguments) } else { None };
+        let (own_fault, looked_at) = match self.find_callee(call) {
+            Ok(Callee::Function(function)) => (None, self.looked_at(Some(&function))),
+            Ok(Callee::Missing) => (None, self.looked_at(None)),
+            Ok(Callee::Ignored) => (None, LookedAt::Nothing),
+            Err(CallFault { error, looked_at }) => (Some(error), looked_at),
+        };
+        let fault = self.fault_of_operands(call, looked_at);
         self.looks_past_fault = true;
-        fault.or(own_fault.map(|fault| fault.error))
+        fault.or(own_fault)
+    }
+
+    /// What SQLite looks at of a call that reaches `function`, or none that is there.
+    fn looked_at(&self, function: Option<&FunctionDefinition>) -> LookedAt {
+        let is_over_rows = function.is_some_and(|function| !function.takes_one_row());
+        if is_over_rows || self.is_renaming() { LookedAt::ArgumentsAndClauses } else { LookedAt::Arguments }
+    }
+
+    /// The last fault in the operands of a call that are looked at behind another one.
+    fn fault_of_operands(&mut self, call: &WrittenCall<'a>, looked_at: LookedAt) -> Option<Box<SchemaError>> {
+        match looked_at {
+            LookedAt::Nothing => None,
+            LookedAt::Arguments => self.last_fault_of(&call.arguments),
+            LookedAt::ArgumentsAndClauses => self.fault_of_clauses(call),
+        }
+    }
+
+    /// The last fault in the arguments of a call and the clauses behind them. It stands apart, as `bind_every_operand`.
+    #[inline(never)]
+    fn fault_of_clauses(&mut self, call: &WrittenCall<'a>) -> Option<Box<SchemaError>> {
+        let lists = [&call.arguments[..], &call.ordered(), call.filter.as_slice()];
+        // The search for a fault counts no levels on its way down, so those of the call are counted here too.
+        let found = self.within_levels(OPERATION_LEVELS + AGGREGATE_LEVELS, |binder| {
+            Ok(binder.within_function_over_rows(call, |binder| binder.last_fault_of_lists(&lists)))
+        });
+        found.unwrap_or_else(Some)
     }
 
     /// The call of a function that takes the arguments of one row, or of one that is not there, whose arguments still have
@@ -319,12 +359,12 @@ impl<'a> Binder<'a> {
                 Ok(Permission::Granted) => {}
                 Ok(Permission::Ignored) => {
                     // The call is NULL from here on, and what is wrong with its probability stays.
-                    let kept = fault.map(|fault| CallFault { looks_into_arguments: false, ..fault });
+                    let kept = fault.map(|error| CallFault { error, looked_at: LookedAt::Nothing });
                     return kept.map_or(Ok(Callee::Ignored), Err);
                 }
                 Err(_) => {
-                    let refusal = self.call_fault(call, |function| NameFault::FunctionNotAuthorized { function });
-                    return Err(CallFault { looks_into_arguments: false, ..refusal });
+                    let error = self.call_fault(call, |function| NameFault::FunctionNotAuthorized { function });
+                    return Err(CallFault { error, looked_at: LookedAt::Nothing });
                 }
             }
             let is_constant = found.properties().stability == Stability::Constant;
@@ -344,7 +384,12 @@ impl<'a> Binder<'a> {
             fault = self.find_misuse(call, function, is_missing && !is_deferred, has_other_arguments).or(fault);
         }
         match (fault, function) {
-            (Some(fault), _) => Err(fault),
+            (Some(error), _) => {
+                // SQLite takes a function over rows that is misused for one of a single row from there on.
+                let is_misused = matches!(error.kind, SchemaErrorKind::Name(NameFault::MisusedFunction { .. }));
+                let looked_at = self.looked_at(function.filter(|_| !is_misused));
+                Err(CallFault { error, looked_at })
+            }
             (None, Some(function)) => Ok(Callee::Function(Arc::new(function.clone()))),
             (None, None) => Ok(Callee::Missing),
         }
@@ -358,8 +403,8 @@ impl<'a> Binder<'a> {
             return Callee::Missing;
         };
         if self.is_unsafe(function) {
-            let CallFault { error, .. } = self.call_fault(call, |function| NameFault::UnsafeFunction { function });
-            self.note_late_fault(*error);
+            let fault = self.call_fault(call, |function| NameFault::UnsafeFunction { function });
+            self.note_late_fault(*fault);
         }
         Callee::Function(Arc::new(function.clone()))
     }
@@ -371,7 +416,7 @@ impl<'a> Binder<'a> {
         function: Option<&FunctionDefinition>,
         is_missing: bool,
         has_other_arguments: bool,
-    ) -> Option<CallFault> {
+    ) -> Option<Box<SchemaError>> {
         let is_over_rows = function.is_some_and(|function| !function.takes_one_row());
         let needs_window = function.is_some_and(needs_window);
         let has_window = call.over.is_some();
@@ -411,11 +456,10 @@ impl<'a> Binder<'a> {
         &self,
         call: &WrittenCall<'a>,
         fault: impl FnOnce(Text) -> Fault,
-    ) -> CallFault {
+    ) -> Box<SchemaError> {
         let (name, offset) = call.written_name(self.text.bytes);
         let offset = offset.filter(|_| !self.is_stored_text() && !self.is_of_file());
-        let error = SchemaError { kind: fault(name).into(), offset };
-        CallFault { error: Box::new(error), looks_into_arguments: true }
+        Box::new(SchemaError { kind: fault(name).into(), offset })
     }
 
     /// Whether the text that is bound right now is one of a file: that of a view or a trigger, and that of any definition,
@@ -438,20 +482,10 @@ impl<'a> Binder<'a> {
         // What the arguments name from here on tells whose rows they are.
         let start = self.size();
         let innermost = self.scopes.len().saturating_sub(1);
-        let allowed = self.scopes.last().map(|scope| (scope.allows_aggregates, scope.allows_windows));
-        let is_renaming = self.is_renaming();
-        if let Some(scope) = self.scopes.last_mut().filter(|_| !is_renaming) {
-            scope.allows_windows = false;
-            // The argument of a window function may be an aggregate, but not the other way round.
-            scope.allows_aggregates = scope.allows_aggregates && call.over.is_some();
-        }
         let had_late_fault = self.has_late_fault();
-        let operands = self.bind_aggregate_operands(call, Some(&function));
-        if let (Some(scope), Some((allows_aggregates, allows_windows))) = (self.scopes.last_mut(), allowed) {
-            scope.allows_aggregates = allows_aggregates;
-            scope.allows_windows = allows_windows;
-        }
-        let AggregateOperands { arguments, order_by, window, filter } = *operands?;
+        let operands =
+            self.within_function_over_rows(call, |binder| binder.bind_aggregate_operands(call, Some(&function)))?;
+        let AggregateOperands { arguments, order_by, window, filter } = *operands;
         let own_collation = first_explicit_collation(arguments.iter().zip(call.arguments.iter().copied()));
         let collation = self.collation_of_arguments(&function, &arguments);
         let (text, offset) = call.written_name(self.text.bytes);
@@ -496,6 +530,27 @@ impl<'a> Binder<'a> {
         Ok(without_affinity(kind, own_collation))
     }
 
+    /// Goes on with the operands of a function over rows, in which no other one may stand but an aggregate in those of
+    /// a window function.
+    fn within_function_over_rows<T>(
+        &mut self,
+        call: &WrittenCall<'a>,
+        bind: impl FnOnce(&mut Binder<'a>) -> T,
+    ) -> T {
+        let allowed = self.scopes.last().map(|scope| (scope.allows_aggregates, scope.allows_windows));
+        let is_renaming = self.is_renaming();
+        if let Some(scope) = self.scopes.last_mut().filter(|_| !is_renaming) {
+            scope.allows_windows = false;
+            scope.allows_aggregates = scope.allows_aggregates && call.over.is_some();
+        }
+        let bound = bind(self);
+        if let (Some(scope), Some((allows_aggregates, allows_windows))) = (self.scopes.last_mut(), allowed) {
+            scope.allows_aggregates = allows_aggregates;
+            scope.allows_windows = allows_windows;
+        }
+        bound
+    }
+
     fn bind_aggregate_operands(
         &mut self,
         call: &WrittenCall<'a>,
@@ -510,22 +565,15 @@ impl<'a> Binder<'a> {
         call: &WrittenCall<'a>,
         function: Option<&FunctionDefinition>,
     ) -> Result<Box<AggregateOperands>, Box<SchemaError>> {
-        let ordered: Vec<&'a Expression> = call.order_by.iter().map(|term| &term.expression).collect();
+        let (ordered, filter) = (call.ordered(), call.filter.as_slice());
+        // Whatever is wrong with one of them, SQLite looks at those behind it.
         let arguments = match self.bind_values(&call.arguments) {
             Ok(arguments) => arguments,
-            Err(error) => {
-                // Whatever is wrong with the arguments, SQLite looks at the clauses behind them.
-                let mut behind = ordered;
-                behind.extend(call.filter);
-                return Err(self.last_fault_of(&behind).unwrap_or(error));
-            }
+            Err(error) => return Err(self.last_fault_of_lists(&[&ordered, filter]).unwrap_or(error)),
         };
         let ordered = match self.bind_values(&ordered) {
             Ok(ordered) => ordered,
-            Err(error) => {
-                let behind: Vec<&'a Expression> = call.filter.into_iter().collect();
-                return Err(self.last_fault_of(&behind).unwrap_or(error));
-            }
+            Err(error) => return Err(self.last_fault_of(filter).unwrap_or(error)),
         };
         let ordered = call.order_by.iter().zip(ordered);
         let order_by =
@@ -533,10 +581,7 @@ impl<'a> Binder<'a> {
         let window = match call.over {
             Some(over) => match self.bind_window(over, function, call.filter.is_some()) {
                 Ok(window) => Some(window),
-                Err(error) => {
-                    let behind: Vec<&'a Expression> = call.filter.into_iter().collect();
-                    return Err(self.last_fault_of(&behind).unwrap_or(Box::new(error)));
-                }
+                Err(error) => return Err(self.last_fault_of(filter).unwrap_or(Box::new(error))),
             },
             None => None,
         };
