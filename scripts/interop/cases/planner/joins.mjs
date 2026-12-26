@@ -1,22 +1,9 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { writeStatistics } from '../../planner/sql-parts.mjs';
+import { buildChainTables, conditionsOfOn, joinWords, smallTables } from '../../planner/joined-tables.mjs';
+import { FAILING, fillByPlace, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // Queries over several tables: in which order the planner takes them, how it finds the rows of each, and which rows it
 // gives in which order, on both sides.
-
-const smallTables = [
-  'CREATE TABLE a(id INTEGER PRIMARY KEY, x, y)',
-  'CREATE TABLE b(id INTEGER PRIMARY KEY, x, z)',
-  'CREATE INDEX bx ON b(x)',
-  'CREATE TABLE c(k TEXT PRIMARY KEY, x, w) WITHOUT ROWID',
-  'CREATE INDEX cx ON c(x, w)',
-  "INSERT INTO a VALUES (1, 1, 'p'), (2, 2, 'q'), (3, NULL, 'r'), (4, 2, NULL), (5, 9, 's')",
-  "INSERT INTO b VALUES (1, 1, 'p'), (2, 2, 'x'), (3, 2, 'y'), (4, NULL, 'r'), (5, 7, 's')",
-  "INSERT INTO c VALUES ('k1', 1, 10), ('k2', 2, 20), ('k3', 2, 30), ('k4', NULL, 40), ('k5', 5, 50)",
-  'CREATE TABLE empty(id INTEGER PRIMARY KEY, x)',
-];
-
-const joinWords = ['JOIN', 'CROSS JOIN', 'LEFT JOIN'];
 
 const innerJoins = {
   name: 'two and three tables',
@@ -85,14 +72,6 @@ const joinForms = {
     'SELECT * FROM b CROSS JOIN a WHERE b.x = 1 AND a.id = 1',
   ],
 };
-
-const conditionsOfOn = [
-  'a.x = b.x', 'a.id = b.id', 'a.id = b.x', '1', '0', 'NULL', '?', 'a.id > 2', 'a.x IS NULL', 'b.id > 3', 'b.x = 2',
-  'b.x IS NULL', 'b.x IS NOT NULL', 'a.x = b.x AND a.id > 1', 'a.x = b.x AND b.z > \'x\'', 'a.x < b.x', 'a.x IS b.x',
-  '+(a.x = b.x OR a.id = b.id)', 'b.x IN (1, a.id)', 'b.id IN (a.id, a.x)', 'b.id BETWEEN a.id AND a.id + 1',
-  '(b.x, b.id) = (a.x, a.id)', '(b.x, b.id) > (a.x, 2)', 'a.x + b.x = 4', 'b.x IN (1, 2) AND b.id = NULL',
-  'b.id = max(1, a.id)', 'b.x COLLATE nocase = a.x', 'a.id = 1 AND a.y = \'p\'',
-];
 
 const leftJoins = {
   name: 'the ON of a LEFT JOIN',
@@ -167,10 +146,7 @@ const chain = Array.from({ length: 6 }, (_, i) => i + 1);
 const chains = {
   name: 'chains of joins',
   setup: [
-    ...chain.flatMap((place) => [
-      `CREATE TABLE t${place}(a INTEGER PRIMARY KEY, b, c)`,
-      `INSERT INTO t${place} VALUES (1, ${place}, 2), (2, 1, ${place % 3}), (3, NULL, 1), (${place + 3}, 3, 3)`,
-    ]),
+    ...buildChainTables(chain.length),
     'CREATE INDEX i2 ON t2(b)',
     'CREATE INDEX i4 ON t4(b, c)',
     'CREATE UNIQUE INDEX i5 ON t5(b, a)',
@@ -202,8 +178,7 @@ const starSetup = [
   ]),
   'CREATE INDEX f1i ON fact(f1)',
   'CREATE INDEX f23i ON fact(f2, f3)',
-  `INSERT INTO fact VALUES ${Array.from({ length: 12 }, (_, i) =>
-    `(${i + 1}, ${dimensions.map((place) => 1 + (i * place) % 3).join(', ')}, ${i})`).join(', ')}`,
+  fillByPlace('fact', 12, (i) => [i + 1, ...dimensions.map((place) => 1 + (i * place) % 3), i]),
 ];
 
 const starStatements = [2, 4, 6, 8].flatMap((count) => {
@@ -546,8 +521,8 @@ const counted = [
     'CREATE TABLE q(a INTEGER PRIMARY KEY, b, c, d)',
     'CREATE INDEX qb ON q(b)',
     'CREATE INDEX qc ON q(c, d)',
-    `INSERT INTO p VALUES ${Array.from({ length: 20 }, (_, i) => `(${i}, ${i % 7}, ${i % 3})`).join(', ')}`,
-    `INSERT INTO q VALUES ${Array.from({ length: 30 }, (_, i) => `(${i}, ${i % 5}, ${i % 4}, ${i % 6})`).join(', ')}`,
+    fillByPlace('p', 20, (i) => [i, i % 7, i % 3]),
+    fillByPlace('q', 30, (i) => [i, i % 5, i % 4, i % 6]),
     ...writeStatistics(rows),
   ],
   statements: [
@@ -688,8 +663,6 @@ const formerLists = {
   ],
 };
 
-const overflow = 'abs(-9223372036854775808)';
-
 // The value that an alias brings into the ON of a LEFT JOIN is no part of that ON to SQLite. A condition that is one
 // alone holds the rows without a match too, as WHERE does, and can name a source to its right. Its numbers decide an
 // AND or an OR. But no search of a source to the left rests on one that is left of an OR of the ON. resolveAlias in
@@ -717,10 +690,10 @@ const aliases = {
       ['u.x IS NULL', 'u.x = t.a AND n'], ['u.x IN (t.a, 2)', 'n'], ['u.y + 1', 'n = 21'], ['u.y + 1 = 21', 'n'],
       ['t.a IS NULL', 'n OR u.x = t.a'],
       ...['0', '1'].flatMap((number) => [
-        'n', 'n AND u.x = t.a', 'n OR u.x = t.a', 'likely(n OR u.x = t.a)', 'n OR 0', `n AND ${overflow}`,
-        `NOT (n AND ${overflow})`,
+        'n', 'n AND u.x = t.a', 'n OR u.x = t.a', 'likely(n OR u.x = t.a)', 'n OR 0', `n AND ${FAILING}`,
+        `NOT (n AND ${FAILING})`,
       ].map((condition) => [number, condition])),
-      [`0 AND ${overflow}`, 'n IS 0'], [`0 AND ${overflow}`, `(0 AND ${overflow}) IS 0`],
+      [`0 AND ${FAILING}`, 'n IS 0'], [`0 AND ${FAILING}`, `(0 AND ${FAILING}) IS 0`],
     ].map(([value, condition]) => `SELECT ${value} AS n, t.a, u.x FROM t LEFT JOIN u ON ${condition}`),
     ...['n', 'n = t.a', 'n AND (u.x OR 1) = t.a'].map((condition) => (
       `SELECT u.x OR 1 AS n, t.a FROM t LEFT JOIN u INDEXED BY uo ON ${condition}`)),
@@ -751,9 +724,9 @@ const constantsOfJoins = {
   name: 'a constant that fails in the ON of a LEFT JOIN without a row',
   setup: ['CREATE TABLE t(a INTEGER PRIMARY KEY)', 'CREATE TABLE u(x)', 'INSERT INTO t VALUES (1)'],
   statements: [
-    `u.x IN (1, ${overflow} COLLATE nocase)`, `u.x BETWEEN 1 AND ${overflow} COLLATE nocase`,
-    `(u.x, 1) = (1, ${overflow} COLLATE nocase)`, `u.x = CASE t.a WHEN 1 THEN ${overflow} COLLATE nocase END`,
-    `u.x > ${overflow} COLLATE nocase`,
+    `u.x IN (1, ${FAILING} COLLATE nocase)`, `u.x BETWEEN 1 AND ${FAILING} COLLATE nocase`,
+    `(u.x, 1) = (1, ${FAILING} COLLATE nocase)`, `u.x = CASE t.a WHEN 1 THEN ${FAILING} COLLATE nocase END`,
+    `u.x > ${FAILING} COLLATE nocase`,
   ].flatMap((condition) => ['t.a > 5', 't.a > 5 AND u.x'].flatMap((filter) => ['LEFT JOIN', 'JOIN'].map((join) => (
     `SELECT t.a FROM t ${join} u ON ${condition} WHERE ${filter}`)))),
 };

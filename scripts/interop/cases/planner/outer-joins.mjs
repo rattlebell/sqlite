@@ -1,20 +1,9 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
+import { buildChainTables, conditionsOfOn, smallTables } from '../../planner/joined-tables.mjs';
+import { FAILING, fillByPlace, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // RIGHT and FULL JOIN: which rows without a match each of them gives, behind which others, and by which way the last
 // pass over the right side finds them.
-
-const smallTables = [
-  'CREATE TABLE a(id INTEGER PRIMARY KEY, x, y)',
-  'CREATE TABLE b(id INTEGER PRIMARY KEY, x, z)',
-  'CREATE INDEX bx ON b(x)',
-  'CREATE TABLE c(k TEXT PRIMARY KEY, x, w) WITHOUT ROWID',
-  'CREATE INDEX cx ON c(x, w)',
-  "INSERT INTO a VALUES (1, 1, 'p'), (2, 2, 'q'), (3, NULL, 'r'), (4, 2, NULL), (5, 9, 's')",
-  "INSERT INTO b VALUES (1, 1, 'p'), (2, 2, 'x'), (3, 2, 'y'), (4, NULL, 'r'), (5, 7, 's')",
-  "INSERT INTO c VALUES ('k1', 1, 10), ('k2', 2, 20), ('k3', 2, 30), ('k4', NULL, 40), ('k5', 5, 50)",
-  'CREATE TABLE empty(id INTEGER PRIMARY KEY, x)',
-];
 
 const rightWords = ['RIGHT JOIN', 'FULL JOIN'];
 const joinWords = ['JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN'];
@@ -23,12 +12,7 @@ const matches = {
   name: 'the ON of a RIGHT and a FULL JOIN',
   setup: smallTables,
   statements: rightWords.flatMap((join) => [
-    'a.x = b.x', 'a.id = b.id', 'a.id = b.x', '1', '0', 'NULL', '?', 'a.id > 2', 'a.x IS NULL', 'b.id > 3', 'b.x = 2',
-    'b.x IS NULL', 'b.x IS NOT NULL', 'a.x = b.x AND a.id > 1', 'a.x = b.x AND b.z > \'x\'', 'a.x < b.x',
-    'a.x IS b.x', '+(a.x = b.x OR a.id = b.id)', 'b.x IN (1, a.id)', 'b.id IN (a.id, a.x)', 'b.id IN (1, 2, 3)',
-    'b.id BETWEEN a.id AND a.id + 1', '(b.x, b.id) = (a.x, a.id)', '(b.x, b.id) > (a.x, 2)', 'a.x + b.x = 4',
-    'b.x IN (1, 2) AND b.id = NULL', 'b.id = max(1, a.id)', 'b.x COLLATE nocase = a.x', 'a.id = 1 AND a.y = \'p\'',
-    'b.z LIKE \'x%\' AND a.id = b.x', 'b.id = 9 AND a.x = b.x',
+    ...conditionsOfOn, 'b.id IN (1, 2, 3)', 'b.z LIKE \'x%\' AND a.id = b.x', 'b.id = 9 AND a.x = b.x',
   ].flatMap((condition) => [
     `SELECT * FROM a ${join} b ON ${condition}`,
     `SELECT a.id, b.id FROM a ${join} b ON ${condition} WHERE a.x > 1`,
@@ -62,12 +46,8 @@ const strengths = {
   ]),
 };
 
-const chain = [1, 2, 3, 4];
 const chainSetup = [
-  ...chain.flatMap((place) => [
-    `CREATE TABLE t${place}(a INTEGER PRIMARY KEY, b, c)`,
-    `INSERT INTO t${place} VALUES (1, ${place}, 2), (2, 1, ${place % 3}), (3, NULL, 1), (${place + 3}, 3, 3)`,
-  ]),
+  ...buildChainTables(4),
   'CREATE INDEX i2 ON t2(b)',
   'CREATE UNIQUE INDEX i4 ON t4(b, a)',
 ];
@@ -152,9 +132,8 @@ const lastPasses = {
     'CREATE INDEX te ON t(x + y)',
     'CREATE INDEX tn ON t(z COLLATE nocase)',
     "INSERT INTO l VALUES (1, 1, 1), (2, 1, 2), (3, 3, NULL), (7, 'k', 3)",
-    `INSERT INTO t VALUES ${Array.from({ length: 24 }, (_, i) =>
-      `(${i + 1}, ${i % 5 === 4 ? 'NULL' : i % 5}, ${i % 7}, ${['\'a\'', 'x\'61\'', '\'Ab\'', 'NULL'][i % 4]}, ${i})`)
-      .join(', ')}`,
+    fillByPlace('t', 24, (i) =>
+      [i + 1, i % 5 === 4 ? 'NULL' : i % 5, i % 7, ["'a'", "x'61'", "'Ab'", 'NULL'][i % 4], i]),
   ],
   statements: [
     't.id = 5', 't.id IN (5, 6, 1)', 't.id > 20', 't.id BETWEEN 3 AND 6', 't.x = 2', 't.x IN (2, 3)',
@@ -345,11 +324,10 @@ const statisticsSetup = [
   'CREATE INDEX sp ON side(p)',
   'CREATE TABLE plain(p, q)',
   'CREATE TABLE other(p, q)',
-  `INSERT INTO big VALUES ${Array.from({ length: 30 }, (_, i) => `(${i + 1}, ${i % 9}, ${i % 4})`).join(', ')}`,
-  `INSERT INTO side VALUES ${Array.from({ length: 20 }, (_, i) => `(${2 * i}, ${i % 13}, ${i % 3})`).join(', ')}`,
-  `INSERT INTO plain VALUES ${Array.from({ length: 15 }, (_, i) =>
-    `(${i}, ${i % 5 === 0 ? 'NULL' : i % 4})`).join(', ')}`,
-  `INSERT INTO other VALUES ${Array.from({ length: 12 }, (_, i) => `(${i % 6}, ${i})`).join(', ')}`,
+  fillByPlace('big', 30, (i) => [i + 1, i % 9, i % 4]),
+  fillByPlace('side', 20, (i) => [2 * i, i % 13, i % 3]),
+  fillByPlace('plain', 15, (i) => [i, i % 5 === 0 ? 'NULL' : i % 4]),
+  fillByPlace('other', 12, (i) => [i % 6, i]),
 ];
 
 const filled = [
