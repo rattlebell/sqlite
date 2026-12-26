@@ -219,7 +219,8 @@ row that `sqlite3_update_hook` hears of, for the hook of `Machine::set_update_ho
    `describe` are noted where the instructions they speak of are written, so they cannot drift from the program.
 
 An expression of a plan is the `BoundExpression` of `sqlite_schema`, with the plan of a query in the place of each bound
-one. So a query that nobody planned cannot get into a program.
+one. So a query that nobody planned cannot get into a program. The plan says which places ask for the same query. Its
+lines stand at the first one that `compile` comes to, and at each other one stands `REUSE SUBQUERY`.
 
 A statement over a damaged schema can have several faults, such as generated columns that name each other. SQLite goes
 on behind some of them, and the last one that it comes to counts. `compile` therefore writes the whole statement, and a

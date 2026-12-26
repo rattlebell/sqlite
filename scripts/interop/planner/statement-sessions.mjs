@@ -33,16 +33,6 @@ const adaptFailure = (sqliteFailure, packageFailure) =>
   return isOtherFault ? packageFailure : sqliteFailure;
 };
 
-// Where a query stands within an expression, sqlite3 stops at the first fault before it and else goes on to the last
-// one, and the package has another order for a few pairs of faults. Which one it reports is a matter of sqlite_schema.
-const adaptQueryFailure = (statement) => (sqliteFailure, packageFailure) =>
-{
-  const areBothBound = sqliteFailure.stage === 'preparing' && packageFailure?.stage === 'preparing';
-  const canHaveTwo = areBothBound && statement.includes('(SELECT');
-
-  return canHaveTwo ? packageFailure : adaptFailure(sqliteFailure, packageFailure);
-};
-
 // sqlite3 looks for a set that it has written already only if the last one that it wrote can be the same, of which it
 // keeps the number modulo 8. The package tells all sets apart, so that it writes some of them once more. The README of
 // the planner says so under "The set of an IN once more". A search by some values of a row in front of an IN makes a
@@ -57,7 +47,7 @@ const canConfuseSets = (statement) =>
 const compareQuery = async (session, statement) =>
 {
   const answer = await compareStatement(session, statement, {
-    adaptFailure: adaptQueryFailure(statement),
+    adaptFailure: adaptFailure,
     toComparedPlan: canConfuseSets(statement) ? withReusedSets : undefined,
   });
 

@@ -232,6 +232,14 @@ const rightJoins = ['RIGHT JOIN', 'FULL JOIN'].flatMap((join) => [
   `SELECT x.a, (SELECT group_concat(j.v) FROM u ${join} j ON j.k = x.a WHERE j.k IN (SELECT x.a)) FROM t AS x`,
   `SELECT x.a FROM t AS x WHERE x.a IN (SELECT j.k FROM u ${join} j ON j.k = u.p AND u.p = x.a)`,
   `SELECT x.a FROM t AS x WHERE EXISTS (SELECT 1 FROM u ${join} j ON j.k = u.p WHERE j.k = x.a)`,
+  // The query for one row ends within the last pass, and that for the next one finds its row before it.
+  ...[(rows) => `(SELECT b.v ${rows})`, (rows) => `EXISTS (SELECT 1 ${rows})`,
+    (rows) => `'s' IN (SELECT b.v ${rows} LIMIT 1)`].map((ask) =>
+  {
+    const rows = `FROM t AS a ${join} j AS b ON b.k = a.a WHERE (x.a = 1 AND a.a IS NULL) OR (x.a = 2 AND a.a = 9)`;
+
+    return `SELECT x.a, ${ask(rows)} FROM t AS x`;
+  }),
 ]);
 
 export const plannerCorrelatedQueryCases = createPlannerCases([
