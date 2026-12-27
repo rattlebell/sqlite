@@ -980,9 +980,9 @@ fn run_text(connection: &Connection, sql: &str) -> Result<(Vec<Row>, bool), Erro
   the texts go by costs a compile of each as a request changes it, and once more behind the reset: an ATTACH, a temporary
   table, and a PRAGMA that sets a flag, such as `foreign_keys`, or `case_sensitive_like`, `analysis_limit`, or the
   `encoding` before the first table. Other PRAGMAs, such as `cache_size` and `busy_timeout`, cost none. So say in
-  `Settings` what every request needs. Behind an ANALYZE the statistics are read once more too, and behind a change of
-  `sqlite_schema` by hand the schema. A lock that `locking_mode` kept goes by the call that unlocks alone: the reset
-  reads nothing for it and waits for nobody.
+  `Settings` what every request needs. Statistics of ANALYZE that were read within a transaction are read once more too,
+  since a rollback can have undone them, and behind a change of `sqlite_schema` by hand the schema is. A lock that
+  `locking_mode` kept goes by the call that unlocks alone: the reset reads nothing for it and waits for nobody.
 - **Drop a connection whose `reset` fails.** Only a part was done then. It is `ErrorKind::Misuse` where `Rows` or a
   `Blob` went to `mem::forget`, and that of the file system where a rollback failed, which the next open finishes, or
   where a lock could not be given up. Where the file system refused to give one up behind a statement before, nobody is
