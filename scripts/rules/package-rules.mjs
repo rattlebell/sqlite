@@ -649,9 +649,10 @@ const parseExports = (packageName, code) =>
 };
 
 const definitionPattern =
-  /(?<attributes>(?:#\s*\[[^\]]*\]\s*)*)\bpub\s+(?<kind>enum|fn|struct|trait|type)\s+(?<name>\w+)[^{(;]*/gu;
+  /(?<attributes>(?:#\s*\[[^\]]*\]\s*)*)\bpub\s+(?<kind>enum|fn|struct|trait|type)\s+(?<name>\w+)/gu;
 
 const blockMarks = {
+  '<': { pattern: /[<>]/gu, opening: '<' },
   '{': { pattern: /[{}]/gu, opening: '{' },
   '(': { pattern: /[()]/gu, opening: '(' },
 };
@@ -676,26 +677,40 @@ const hasPublicFieldsAlone = (code, start) =>
     return false;
   }
 
-  // An arrow would close a bracket that nothing opened.
-  const body = code.slice(start + 1, end - 1).replaceAll('->', '').replaceAll(restrictedVisibilityPattern, '');
+  const body = code.slice(start + 1, end - 1).replaceAll(restrictedVisibilityPattern, '');
   const fields = removeBracketed(body).split(',').filter((field) => field.trim() !== '');
 
   return fields.length > 0 && fields.every((field) => /^[\s#]*pub\b/u.test(field));
 };
 
-// needsDecision says whether a program could be broken by one more case or field.
-const parseDefinitions = (path, code) =>
+// A clause before the body goes up to a brace, since that of a tuple struct stands behind its fields.
+const whereClausePattern = /^\s*(?:where\b[^{]*)?/u;
+
+const findStructBodyStart = (code, nameEnd) =>
 {
+  const genericsEnd = code[nameEnd] === '<' ? findNestedBlockEnd(code, nameEnd, blockMarks['<']) : nameEnd;
+  const bodyStart = genericsEnd ?? code.length;
+
+  return bodyStart + whereClausePattern.exec(code.slice(bodyStart))[0].length;
+};
+
+// needsDecision says whether a program could be broken by one more case or field.
+const parseDefinitions = (path, sourceCode) =>
+{
+  // An arrow would close a bracket that nothing opened, so each one stands as two blanks, which keeps every place.
+  const code = sourceCode.replaceAll('->', '  ');
+
   return Array.from(code.matchAll(definitionPattern), (match) =>
   {
     const { attributes, kind, name } = match.groups;
+    const nameEnd = match.index + match[0].length;
 
     return {
       name: name,
       place: formatPlace(path, code, match.index + attributes.length),
       isMarked: /#\s*\[\s*non_exhaustive\s*\]/u.test(attributes),
       needsDecision:
-        kind === 'enum' || (kind === 'struct' && hasPublicFieldsAlone(code, match.index + match[0].length)),
+        kind === 'enum' || (kind === 'struct' && hasPublicFieldsAlone(code, findStructBodyStart(code, nameEnd))),
     };
   });
 };
