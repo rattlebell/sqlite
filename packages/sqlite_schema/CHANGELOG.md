@@ -189,6 +189,14 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundQuery` has the field `gives_other_rows`, whether it can give other rows each time that it runs in one statement.
     Whoever builds one sets it to `false` for a query that names no row around it.
   - `BoundInsert` has the field `is_in_order`, whether its values stand in the order of the columns of the table.
+- tell when a change reads a common table and gathers its rows (#104)
+  - `BoundView` has the field `rows`, a `BoundViewRows`, in place of `query`, which stands in there. Beside it stand the
+    `common_tables`, a list of `CommonTableUses`: what the WHERE of the statement reads over these rows, which is no
+    part of a `use_count` any more. SQLite counts these reads only once it wrote the query.
+  - The assignments of a `BoundUpdate` and of a `BoundUpsertUpdate` have each field once, with the last value that the
+    statement gives it, and without those that give nothing a value. They held every value that was written. Only beside
+    a FROM, for a stored table and for a view, they still do. Those of a virtual table stand in the order of its columns
+    there, behind that of the key.
 
 ### Features
 
@@ -250,6 +258,19 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- tell when a change reads a common table and gathers its rows (#104)
+  - `BoundJoinedRows::is_aggregate` goes by the assigned values alone. An aggregate that a query in WHERE names and
+    nobody computes counted too, as in `UPDATE t SET b = u.z FROM u WHERE x = a AND (SELECT max(u.z) NOT IN ())`, which
+    changes every row that matches.
+  - Nobody looks at a value that a later assignment to the same column of a virtual table replaces beside a FROM, so
+    `UPDATE f SET a = nosuch, a = 'x' FROM u` is taken, as in SQLite. It was `no such column: nosuch`.
+  - Without a FROM the names in such a value still count, in every table, but no fault that SQLite finds only as it
+    writes the value: `UPDATE t SET b = (1, 2), b = 1` is taken. It was `row value misused`. The authorizer hears of no
+    query in there any more. Several rows of VALUES are the exception, since SQLite writes them while it parses, so
+    `UPDATE t SET b = (VALUES (1), ((1, 2))), b = 1` is still `row value misused`.
+  - An UPDATE with a FROM clause whose query the authorizer ignores changes no row, also with an aggregate among its
+    values, for which a virtual table got a new row. A fault that SQLite finds only as it writes the query, such as
+    `row value misused`, refuses it no more.
 - tell what a planner asks of the queries in a change (#103)
   - A query in `x IN ()` or in an AND that is always false counts for nothing, as in SQLite, so no table is looked up in
     there: `SELECT (SELECT 1 FROM lost) IN (), gone` is `no such column: gone`, and

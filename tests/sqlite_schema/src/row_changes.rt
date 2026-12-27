@@ -13,9 +13,10 @@ use rattlebell__sqlite_syntax::{ConflictAction, Limit};
 use rattlebell__sqlite_vm::{Affinity, DatabaseId};
 use sqlite_test_support::corpus::answers_of;
 
+use crate::definitions::declared::connection_with;
 use crate::support::{
-    first_query, into_delete, into_insert, into_update, queries_with_other_rows, read_query, TestAuthorizer,
-    TestConnection,
+    first_query, into_delete, into_insert, into_update, queries_with_other_rows, read_query, without_rowid,
+    TestAuthorizer, TestConnection,
 };
 
 /// Tables with foreign keys and triggers between them, and one of a module.
@@ -106,6 +107,26 @@ UPDATE 'f' 'a' 'main' NULL
 SELECT NULL NULL NULL NULL
 READ 'p' '' NULL NULL
 
+UPDATE log SET n = (SELECT b FROM p), n = (SELECT 1 FROM held), n = 1
+READ 'p' 'b' 'main' NULL
+UPDATE 'log' 'n' 'main' NULL
+
+UPDATE log SET n = (SELECT 1 FROM p), n = (SELECT c FROM p)
+UPDATE 'log' 'n' 'main' NULL
+READ 'p' 'c' 'main' NULL
+SELECT NULL NULL NULL NULL
+
+UPDATE log SET n = (WITH RECURSIVE x(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM x) SELECT i FROM x), n = 1
+UPDATE 'log' 'n' 'main' NULL
+
+UPDATE log SET n = (VALUES (1), (2)), n = 1
+SELECT NULL NULL NULL NULL
+UPDATE 'log' 'n' 'main' NULL
+
+UPDATE log SET n = (VALUES (1), ((SELECT b FROM p))), n = 1
+READ 'p' 'b' 'main' NULL
+UPDATE 'log' 'n' 'main' NULL
+
 DELETE FROM p
 DELETE 'p' NULL 'main' NULL
 READ 'held' 'z' 'main' NULL
@@ -161,9 +182,11 @@ pub fn run() {
     check_answers();
     check_ignored_rowid();
     check_inserted_values();
-    check_uses_of_copies();
+    check_separate_uses();
     check_upserts();
     check_assignments();
+    check_assignments_of_joined_modules();
+    check_ignored_joins();
     check_unknown_defaults();
     check_returning();
     check_reads_of_returned_table();
@@ -355,8 +378,9 @@ fn check_inserted_values() {
     }
 }
 
-/// What the copies that SQLite makes of a clause and of RETURNING read of the tables in front, each by itself.
-fn check_uses_of_copies() {
+/// What a part of a change reads of the tables in front that no `use_count` has: a copy of a clause or of RETURNING,
+/// and the WHERE over the rows of a view.
+fn check_separate_uses() {
     let connection = TestConnection::with_schema(&["CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)"]);
     let prepared = connection.prepared(
         "WITH once AS (SELECT 1 AS n), often AS (SELECT 2 AS n) \
@@ -381,6 +405,35 @@ fn check_uses_of_copies() {
         let statement = format!("WITH c AS (SELECT 1 AS n) UPDATE t SET {} FROM (SELECT 2)", assignment);
         let tables = connection.prepared(&statement).common_tables;
         assert_eq!(tables.iter().map(|table| table.use_count).collect::<Vec<_>>(), [expected], "{}", statement);
+    }
+
+    // The WHERE of a change of a view is read once in the query of the view, which counts for the statement, and once
+    // more over its rows. Each of these reads takes the table behind another one along.
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a, b)",
+        "CREATE VIEW v AS SELECT a, b FROM t",
+        "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN SELECT 1; END",
+        "CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END",
+    ]);
+    let filter = "WHERE a IN (SELECT n FROM d) OR (WITH own AS (SELECT 1 AS n) SELECT n FROM own)";
+    for (change, of_statement, of_rows) in [
+        (format!("DELETE FROM v {}", filter), vec![1, 1], Some(vec![1, 1])),
+        (format!("UPDATE v SET b = (SELECT n FROM c) {}", filter), vec![2, 1], Some(vec![1, 1])),
+        ("UPDATE v SET b = (SELECT n FROM c)".to_string(), vec![1], Some(vec![])),
+        ("UPDATE v SET b = 1 FROM c WHERE a = n".to_string(), vec![1], None),
+    ] {
+        let statement = format!("WITH c AS (SELECT 1 AS n), d AS (SELECT n FROM c) {}", change);
+        let prepared = connection.prepared(&statement);
+        let tables = prepared.common_tables.iter().filter(|table| table.is_of_change);
+        assert_eq!(tables.map(|table| table.use_count).collect::<Vec<_>>(), of_statement, "{}", statement);
+        let target = match prepared.kind {
+            BoundStatement::Delete(delete) => delete.target,
+            changed => into_update(changed).target,
+        };
+        let ChangeTarget::View(view) = target else {
+            panic!("no view: {:?}", target);
+        };
+        assert_eq!(view.rows.map(|rows| counts(&rows.common_tables)), of_rows, "{}", statement);
     }
 }
 
@@ -424,14 +477,27 @@ fn check_assignments() {
         "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
         "CREATE TABLE u(a, b)",
     ]);
-    for (statement, expected) in [
-        ("UPDATE t SET b = 1, a = 2, oid = 3", vec!["1", "rowid", "rowid"]),
-        ("UPDATE t SET (b, c) = (1, 2)", vec!["1", "2"]),
-        ("UPDATE t SET (c, a) = (SELECT 1, 2)", vec!["2, rowid"]),
-        ("UPDATE u SET (b, rowid) = (SELECT 1, 2)", vec!["1, rowid"]),
+    for (target, assignments, expected) in [
+        ("t", "b = 1, a = 2, oid = 3", vec!["1", "rowid"]),
+        ("t", "(b, c) = (1, 2)", vec!["1", "2"]),
+        ("t", "(c, a) = (SELECT 1, 2)", vec!["2, rowid"]),
+        ("u", "(b, rowid) = (SELECT 1, 2)", vec!["1, rowid"]),
+        // Nobody computes a value of which later ones leave nothing.
+        ("t", "b = (1, 2), b = 1", vec!["1"]),
+        ("t", "(b, c) = (SELECT 1), c = 2, b = 1", vec!["2", "1"]),
+        ("t", "(b, c) = (SELECT 1, 2), b = 1", vec!["-, 2", "1"]),
     ] {
-        assert_eq!(shown_columns(&connection.update(statement).assignments), expected, "{}", statement);
+        let update = connection.update(&format!("UPDATE {} SET {}", target, assignments));
+        assert_eq!(shown_columns(&update.assignments), expected, "{}", assignments);
+        let upsert = format!("INSERT INTO {}(rowid) VALUES (1) ON CONFLICT DO UPDATE SET {}", target, assignments);
+        let insert = connection.insert(&upsert);
+        let changed = insert.upserts[0].update.as_ref().expect("the clause changes the row");
+        assert_eq!(shown_columns(&changed.assignments), expected, "{}", upsert);
     }
+    let update = connection.update("UPDATE t SET a = 1, rowid = 2");
+    let last = update.assignments[0].expression().map(|value| &value.kind);
+    assert!(matches!(last, Some(BoundExpressionKind::Literal(Value::Integer(2)))), "{:?}", last);
+
     // A column in parentheses is a list, which a query gives its values to as a row.
     for (assignment, is_of_row) in [("(b) = (SELECT 1)", true), ("b = (SELECT 1)", false), ("(b) = 1", false)] {
         let update = connection.update(&format!("UPDATE t SET {}", assignment));
@@ -443,6 +509,9 @@ fn check_assignments() {
     for (statement, expected) in [
         ("UPDATE t SET b = u.b FROM u WHERE u.a = t.a", Some((2, false))),
         ("UPDATE t SET b = max(u.b) FROM u, u AS x", Some((2, true))),
+        // Nobody computes the aggregates in these queries, which would be those of the joined rows.
+        ("UPDATE t SET b = u.b FROM u WHERE (SELECT max(u.b) NOT IN ())", Some((2, false))),
+        ("UPDATE t SET b = max(u.b) FROM u WHERE (SELECT 1 OR max(u.b))", Some((2, true))),
         ("UPDATE t SET b = 1 WHERE a = 1", None),
     ] {
         let from = connection.update(statement).from;
@@ -457,6 +526,91 @@ fn check_assignments() {
     assert!(update.assignments[0].expression().is_some_and(is_null_test));
     let delete = connection.delete("DELETE FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a IS NULL)");
     assert_eq!(delete.filter.as_ref().map(holds_null_test), Some(true));
+}
+
+/// Beside a FROM only the last value of each column of a virtual table is computed, the key first and then the columns
+/// in the order of the table.
+fn check_assignments_of_joined_modules() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE VIRTUAL TABLE f USING fts5(a, b)",
+        "CREATE TABLE t(a, b)",
+        "CREATE TABLE u(a, b)",
+    ]);
+    for (assignments, of_module, of_table) in [
+        ("b = 1, a = 2, rowid = 3", vec!["rowid", "0", "1"], vec!["1", "0", "rowid"]),
+        ("b = 1, a = 2, b = 3", vec!["0", "1"], vec!["1", "0", "1"]),
+        ("(b, a) = (SELECT 1, 2), b = 3", vec!["-, 0", "1"], vec!["1, 0", "1"]),
+        ("(b, a) = (SELECT 1, 2), a = 3, b = 4", vec!["0", "1"], vec!["1, 0", "0", "1"]),
+        ("(b, rowid) = (SELECT 1, 2), a = 3", vec!["1, rowid", "0"], vec!["1, rowid", "0"]),
+    ] {
+        for (target, expected) in [("f", of_module), ("t", of_table)] {
+            let update = connection.update(&format!("UPDATE {} SET {} FROM u", target, assignments));
+            assert_eq!(shown_columns(&update.assignments), expected, "{} {}", target, assignments);
+        }
+    }
+    let update = connection.update("UPDATE f SET a = 1, a = 2 FROM u");
+    let last = update.assignments[0].expression().map(|value| &value.kind);
+    assert!(matches!(last, Some(BoundExpressionKind::Literal(Value::Integer(2)))), "{:?}", last);
+    for (target, is_aggregate) in [("f", false), ("t", true)] {
+        let update = connection.update(&format!("UPDATE {} SET a = max(u.b), a = 1 FROM u", target));
+        assert_eq!(update.from.map(|rows| rows.is_aggregate), Some(is_aggregate), "{}", target);
+    }
+
+    // What the query of a value reads counts once where that is computed, and once more for the copy that the first
+    // column of a list brings. A key in place of the rowid is computed again among the columns.
+    let query = "(SELECT n FROM c)";
+    let queries = "(SELECT n, n FROM c)";
+    let by_rowid = [
+        (format!("a = {}, a = {}", query, query), 1),
+        (format!("(a, b) = {}", queries), 2),
+        (format!("(a, b) = {}, a = 1", queries), 1),
+        (format!("(a, b) = {}, b = 1", queries), 2),
+        (format!("rowid = {}", query), 1),
+    ];
+    let by_key = [
+        (format!("a = {}", query), 1),
+        (format!("k = {}", query), 2),
+        (format!("(a, k) = {}", queries), 2),
+        (format!("(k, a) = {}", queries), 3),
+        (format!("(k, a) = {}, k = 1", queries), 1),
+    ];
+    let keyed = connection_with(without_rowid(&["a", "k"], &[1]));
+    for (connection, target, cases) in [(&connection, "f", by_rowid), (&keyed, "made", by_key)] {
+        for (assignments, expected) in cases {
+            let statement = format!("WITH c AS (SELECT 1 AS n) UPDATE {} SET {} FROM (SELECT 1)", target, assignments);
+            let tables = connection.prepared(&statement).common_tables;
+            assert_eq!(tables.iter().map(|table| table.use_count).collect::<Vec<_>>(), [expected], "{}", statement);
+        }
+    }
+    let update = keyed.update("UPDATE made SET a = 1, k = 2 FROM (SELECT 1)");
+    assert_eq!(shown_columns(&update.assignments), ["1", "0"]);
+}
+
+/// Where the authorizer leaves out the query of an UPDATE with a FROM clause, no row changes. SQLite writes nothing of
+/// the query then, so it finds no fault that would show there, and an aggregate gives no row of its own.
+fn check_ignored_joins() {
+    let mut connection = TestConnection::with_schema(&[
+        "CREATE VIRTUAL TABLE f USING fts5(a, b)",
+        "CREATE TABLE t(a, b)",
+        "CREATE TABLE u(a, b)",
+    ]);
+    connection.environment.authorizer =
+        Some(TestAuthorizer::new(&[("SELECT NULL NULL NULL NULL", Authorization::Ignore)]));
+    for (assignments, expected) in [
+        ("b = max(u.b)", vec!["1"]),
+        ("b = (1, 2)", vec!["1"]),
+        ("(b, a) = (SELECT 1)", vec!["1", "0"]),
+    ] {
+        for target in ["f", "t"] {
+            let statement = format!("UPDATE {} SET {} FROM u WHERE u.a = {}.a", target, assignments, target);
+            let update = connection.update(&statement);
+            assert_eq!(shown_columns(&update.assignments), expected, "{}", statement);
+            assert_eq!(update.from.map(|rows| rows.is_aggregate), Some(false), "{}", statement);
+            let filter = update.filter.map(|filter| filter.kind);
+            assert!(matches!(filter, Some(BoundExpressionKind::Literal(Value::Integer(0)))), "{}", statement);
+        }
+    }
+    connection.check_refusal("UPDATE t SET b = nosuch FROM u", Some("no such column: nosuch"));
 }
 
 /// A function that is not there refuses only a statement that takes the DEFAULT.
@@ -593,10 +747,10 @@ fn check_views() {
         "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN SELECT 1; END",
     ]);
     let insert = connection.insert("INSERT INTO v VALUES (1, 2)");
-    assert!(matches!(&insert.target, ChangeTarget::View(view) if view.query.is_none()));
+    assert!(matches!(&insert.target, ChangeTarget::View(view) if view.rows.is_none()));
     assert!(matches!(&insert.effects.triggers[..], [RowTrigger { is_before: true, .. }]));
     let delete = connection.delete("DELETE FROM v WHERE a = 1");
-    assert!(matches!(&delete.target, ChangeTarget::View(view) if view.query.is_some()));
+    assert!(matches!(&delete.target, ChangeTarget::View(view) if view.rows.is_some()));
     assert!(delete.filter.is_some());
 }
 
@@ -662,7 +816,10 @@ fn check_view_filters() {
         let ChangeTarget::View(view) = target else {
             panic!("no view: {:?}", target);
         };
-        let filters = [view.query.as_ref().and_then(|query| first_query(query).filter.as_ref()), filter.as_ref()];
+        let Some(rows) = &view.rows else {
+            panic!("no rows: {:?}", view);
+        };
+        let filters = [first_query(&rows.query).filter.as_ref(), filter.as_ref()];
         assert_eq!(filters.map(|filter| filter.map(holds_null_test)), [Some(false), Some(true)]);
         // EXPLAIN QUERY PLAN calls the queries of both by one number.
         let numbers = filters.map(|filter| {
@@ -677,7 +834,7 @@ fn check_view_filters() {
 
     // Beside a FROM the view is a source of the joined rows, and the WHERE is asked over these alone.
     let update = connection.update("UPDATE v SET b = d FROM k WHERE v.a = k.d");
-    assert!(matches!(&update.target, ChangeTarget::View(view) if view.query.is_none()));
+    assert!(matches!(&update.target, ChangeTarget::View(view) if view.rows.is_none()));
     assert!(update.filter.is_some());
     let Some([target, _]) = update.from.as_ref().map(|rows| &rows.sources[..]) else {
         panic!("{:?}", update.from);

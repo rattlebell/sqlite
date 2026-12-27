@@ -242,6 +242,11 @@ const topics = [
         (condition) => `UPDATE ft SET a = max(word), a = 'x' || id FROM src WHERE ${condition}`,
       ),
       'SELECT rowid, * FROM ft',
+      // Nobody looks at a value that a later one replaces. The others go by the columns.
+      ...["a = nosuch, a = 'seen'", 'b = nosuch1, a = nosuch2'].map(
+        (assignments) => `UPDATE ft SET ${assignments} FROM src WHERE target = ft.rowid`,
+      ),
+      'SELECT rowid, * FROM ft',
       "UPDATE src SET word = ft.b, target = ft.rowid FROM ft WHERE id = ft.rowid RETURNING id, word",
       'UPDATE OR REPLACE ft SET rowid = id FROM src WHERE ft.rowid = target AND id = 3',
       ...['SELECT rowid, * FROM ft', 'SELECT * FROM src', command('integrity-check')],
