@@ -68,6 +68,7 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   - `settings`, and `change_settings(change)`, whose journal mode, `synchronous`, and `auto_checkpoint_frames` hold from
     the next write transaction on where the open one has changed a page.
   - `set_waiting(Waiting)`: how each later call waits for the lock of another program. A new pager does not wait.
+  - `release_lock` gives up what `keeps_lock` left locked once that is off, without a transaction and without a wait.
   - What a connection asks beside the pages: `data_version() -> u32`, the number of `PRAGMA data_version`, which changes
     once a transaction finds a change of somebody else, `counters() -> CacheCounters`,
     `log_frame_count() -> Option<u32>`, the committed frames of the open log, and `has_changes() -> bool`, whether the
@@ -155,15 +156,15 @@ hold a closure and have neither a comparison nor a `Debug`.
   there it relies on a device that writes in order, as every transaction over a journal does at that level.
 - **A lock that stays can keep two programs from each other for good.** With `keeps_lock` the pager holds what its
   transactions took, a shared lock after a read and mostly the exclusive one after a change, until the setting is off
-  and one more transaction ends, or until the drop. A transaction that waited for the exclusive lock in vain leaves the
-  reserved one, which lets others read. A begin that fails gives back what it took, but not what an earlier transaction
-  left: two pagers that each keep a shared lock both read, and neither commits a change. The journal ends as its mode
-  says, where SQLite only clears its header in this mode.
+  and one more transaction ends or `release_lock` is called, or until the drop. A transaction that waited for the
+  exclusive lock in vain leaves the reserved one, which lets others read. A begin that fails gives back what it took,
+  but not what an earlier transaction left: two pagers that each keep a shared lock both read, and neither commits a
+  change. The journal ends as its mode says, where SQLite only clears its header in this mode.
 - With `keeps_lock` a database in WAL mode belongs to the pager alone. Its first transaction takes the exclusive lock,
   and the index of the log stays in memory, with no file `-shm`. A pager that has shared the log until then takes that
   lock with its next transaction that writes, and is `PagerError::Busy` while another one has the database. Once the
-  setting is off, the end of the next transaction lets others in. A pager that only reads cannot take the lock, and
-  shares the log all the same.
+  setting is off, the end of the next transaction or `release_lock` lets others in. A pager that only reads cannot take
+  the lock, and shares the log all the same.
 - The limit of pages is raised to the pages the database has, at each begin and where it is set within a transaction,
   and stays there once the database shrinks. So `settings` tells the number that `PRAGMA max_page_count` answers.
 - A database without a path has nothing beside its file and nothing that outlives a crash: every journal mode but `Off`
