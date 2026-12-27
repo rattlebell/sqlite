@@ -1,11 +1,18 @@
 import { DATABASE_NAME } from '../../bench.mjs';
 import { createLockCases } from '../../locks.mjs';
-import { buildSides, BUSY, createConnectionParty, createSqliteParty, DONE, expectOutcome } from '../../parties.mjs';
+import {
+  BUSY,
+  createConnectionParty,
+  createSideCases,
+  createSqliteParty,
+  DONE,
+  expectOutcome,
+} from '../../parties.mjs';
 import { compareBehindLocks } from '../../planner/locks.mjs';
 import { createSharedLogCases } from '../../shared-logs.mjs';
 
-// Two connections over one file, one of sqlite3 and one of the package, which refuse each other with the same code and
-// the same message.
+// Connections of sqlite3 and of the package over one file, or over that and an attached one, which refuse each other
+// with the same code and the same message.
 
 const parties = {
   subject: 'connection',
@@ -15,39 +22,41 @@ const parties = {
 
 // How the migrator of a web framework keeps other processes out: by a lock on a second file, which it holds over all of
 // its transactions and which none of them writes.
+const ATTACH_LOCK = "attach 'shop.db-migration-lock' as migration_lock;";
+
 const lockSteps = [
-  ["attach 'shop.db-migration-lock' as migration_lock;", DONE],
+  [ATTACH_LOCK, DONE],
   ['pragma migration_lock.locking_mode = exclusive;', 'exclusive'],
   ['pragma migration_lock.user_version = 1;', DONE],
 ];
 
+const migrationSteps = [
+  'begin immediate;',
+  'pragma main.user_version = 1;',
+  'commit;',
+  'begin immediate;',
+  'rollback;',
+  'begin immediate;',
+  'commit;',
+];
+
 const checkMigrator = async (holder, other) =>
 {
-  const migrate = async (party, version, betweenSteps) =>
+  for (const [step, outcome] of lockSteps)
   {
-    const steps = ['begin immediate;', `pragma main.user_version = ${version};`, 'commit;'];
-
-    for (const step of [...steps, 'begin immediate;', 'rollback;', 'begin immediate;', 'commit;'])
-    {
-      await betweenSteps();
-      await expectOutcome(party.run(step), DONE, `"${step}" of ${party.name}`);
-    }
-  };
-
-  const expectKeptOut = (party) => expectOutcome(party.run(lockSteps[0][0]), BUSY, `the lock of ${party.name}`);
-
-  for (const [i, [first, second]] of [[holder, other], [other, holder]].entries())
-  {
-    for (const [step, outcome] of lockSteps)
-    {
-      await expectOutcome(first.run(step), outcome, `"${step}" of ${first.name}`);
-    }
-
-    await migrate(first, i + 1, () => expectKeptOut(second));
-    await expectKeptOut(second);
-    await expectOutcome(second.read(), `${i + 1}`, `what ${second.name} reads of the main file`);
-    await expectOutcome(first.run('detach migration_lock;'), DONE, `the end of the lock of ${first.name}`);
+    await expectOutcome(holder.run(step), outcome, `"${step}" of ${holder.name}`);
   }
+
+  for (const step of migrationSteps)
+  {
+    await expectOutcome(other.run(ATTACH_LOCK), BUSY, `the lock of ${other.name} before "${step}"`);
+    await expectOutcome(holder.run(step), DONE, `"${step}" of ${holder.name}`);
+  }
+
+  await expectOutcome(other.run(ATTACH_LOCK), BUSY, `the lock of ${other.name} behind the last step`);
+  await expectOutcome(other.read(), '1', `what ${other.name} reads of the main file`);
+  await expectOutcome(holder.run('detach migration_lock;'), DONE, `the end of the lock of ${holder.name}`);
+  await expectOutcome(other.run(ATTACH_LOCK), DONE, `the lock of ${other.name} behind the DETACH`);
 };
 
 const checkSecondFile = async (holder, other, third) =>
@@ -91,24 +100,24 @@ const checkSecondFile = async (holder, other, third) =>
   }
 };
 
-const severalFileChecks = [
-  { name: 'migrates behind a lock on a second file', check: checkMigrator },
-  { name: 'locks a second file', check: checkSecondFile },
-];
+const severalFileCases = createSideCases({
+  subject: parties.subject,
+  packageParty: parties.packageParty,
+  checks: {
+    'migrates behind a lock on a second file': checkMigrator,
+    'locks a second file': checkSecondFile,
+  },
 
-const severalFileCases = severalFileChecks.flatMap(({ name, check }) =>
-  buildSides(parties.packageParty).map(({ holder, other, toHolderFirst }) => ({
-    name: `connection: ${holder} ${name} beside ${other}`,
-    run: async (bench) =>
-    {
-      const [packageParty, sqliteParty, third] = [
-        await parties.createPackageParty(bench, DATABASE_NAME),
-        await createSqliteParty(bench, DATABASE_NAME),
-        await createSqliteParty(bench, DATABASE_NAME),
-      ];
-      await check(...toHolderFirst([packageParty, sqliteParty]), third);
-    },
-  })));
+  run: async (bench, check, toHolderFirst) =>
+  {
+    const [packageParty, sqliteParty, third] = [
+      await parties.createPackageParty(bench, DATABASE_NAME),
+      await createSqliteParty(bench, DATABASE_NAME),
+      await createSqliteParty(bench, DATABASE_NAME),
+    ];
+    await check(...toHolderFirst([packageParty, sqliteParty]), third);
+  },
+});
 
 export const connectionLockCases = [
   ...createLockCases(parties),

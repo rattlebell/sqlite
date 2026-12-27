@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { DATABASE_NAME, loadFileSize } from './bench.mjs';
 import { createWalNotes, expectLogFiles } from './logs.mjs';
 import { expectNotes, OLD_TEXT } from './notes.mjs';
-import { buildSides, BUSY, createHeldParty, createSqliteParty, DONE, expectOutcome } from './parties.mjs';
+import { BUSY, createHeldParty, createSideCases, createSqliteParty, DONE, expectOutcome } from './parties.mjs';
 
 // Two parties over one file with notes in WAL mode, one of them sqlite3, which share its log. Beside them two sqlite3
 // do the same on a copy of the file, so whatever stands here is what SQLite does, and both parties are held to it.
@@ -233,17 +233,16 @@ const startHeldParties = async (bench, createPackageParty) =>
   return parties.map((party, i) => createHeldParty(party, partners[i], expectSameFiles));
 };
 
-// A case for each check and for each side that is the holder. The parameters are those of createLockCases.
-export const createSharedLogCases = ({ subject, packageParty, createPackageParty }) =>
-{
-  const sides = buildSides(packageParty);
+// The parameters are those of createLockCases.
+export const createSharedLogCases = ({ subject, packageParty, createPackageParty }) => createSideCases({
+  subject: subject,
+  packageParty: packageParty,
+  mode: ' in WAL mode',
+  checks: logChecks,
 
-  return Object.entries(logChecks).flatMap(([what, check]) => sides.map(({ holder, other, toHolderFirst }) => ({
-    name: `${subject}: ${holder} ${what} beside ${other} in WAL mode`,
-    run: async (bench) =>
-    {
-      await check(bench, ...toHolderFirst(await startHeldParties(bench, createPackageParty)));
-      await expectNotes(bench.startSqlite(), OLD_TEXT);
-    },
-  })));
-};
+  run: async (bench, check, toHolderFirst) =>
+  {
+    await check(bench, ...toHolderFirst(await startHeldParties(bench, createPackageParty)));
+    await expectNotes(bench.startSqlite(), OLD_TEXT);
+  },
+});

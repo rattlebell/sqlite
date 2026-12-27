@@ -165,7 +165,7 @@ const topics = [
     statements: ['ANALYZE'],
   },
   {
-    // A transaction of the machine writes one database beside the temporary one, so no ANALYZE without a name comes
+    // A transaction of the machine changes one database beside the temporary one, so no ANALYZE without a name comes
     // while another one is attached.
     name: 'more than one database',
     databases: ['main', 'temp', 'other'],
