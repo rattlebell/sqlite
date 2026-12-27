@@ -383,6 +383,31 @@ describe('findGrowthBreaches', () =>
     { name: 'a trait', definition: 'pub trait A { fn b(); }', closedNames: [] },
     { name: 'a type that is not exported', definition: 'pub trait A {}\npub enum B { C }', closedNames: [] },
     { name: 'a type listed by another name', definition: 'pub enum A { B }', closedNames: ['C'], exported: 'A as C' },
+    {
+      name: 'a listed struct with an arrow in its generics',
+      definition: 'pub struct A<F: Fn(u8) -> u8> { pub f: F }',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a listed struct with an arrow in its where clause',
+      definition: 'pub struct A<F> where F: Fn(u8) -> u8 { pub f: F }',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a listed tuple struct with a where clause behind its fields',
+      definition: 'pub struct A<F>(pub F, pub u8) where F: Fn(u8) -> u8;',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a listed struct with an array type in its where clause',
+      definition: 'pub struct A<T> where T: Into<[u8; 4]> { pub f: T }',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a struct with a private field behind an arrow in its generics',
+      definition: 'pub struct A<F: Fn(u8) -> u8> { f: F }',
+      closedNames: [],
+    },
   ];
 
   for (const testCase of acceptedCases)
@@ -429,6 +454,24 @@ describe('findGrowthBreaches', () =>
       definition: 'pub use b::A;',
       closedNames: [],
       breach: `rule 2: ${publicRootPath}:2: no file of sqlite_vfs defines A: `,
+    },
+    {
+      name: 'a struct with an arrow in its generics',
+      definition: 'pub struct A<F: Fn(u8) -> u8> { pub f: F }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:1: nothing says whether A, which sqlite exports, can grow: `,
+    },
+    {
+      name: 'a struct with an arrow in its where clause',
+      definition: 'pub struct A<F> where F: Fn(u8) -> u8 { pub f: F }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:1: nothing says whether A, which sqlite exports, can grow: `,
+    },
+    {
+      name: 'a struct with a tuple in its generics',
+      definition: 'pub struct A<T: Into<(u8, u8)>> { pub f: T }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:1: nothing says whether A, which sqlite exports, can grow: `,
     },
   ];
 
