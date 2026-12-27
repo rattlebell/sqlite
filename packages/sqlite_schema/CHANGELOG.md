@@ -159,6 +159,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which foreign keys a change cannot leave broken
   - `BoundForeignKey` has the field `holds_for_sure`: CASCADE or SET NULL mends the key and no trigger of the child
     could come between, or the change is the SET NULL of that very key.
+  - `RowEffects::parent_keys` holds a key whose columns the authorizer hides too, with a `parent` of `None`. Its action
+    is a program all the same, for which the authorizer is asked, so a refusal of what that writes refuses the
+    statement. The key was not there at all.
+  - `BoundInsert::is_alone` is also said of a row that can replace others.
 
 ### Features
 
