@@ -19,6 +19,7 @@ mod modules;
 mod own_programs;
 mod prepared;
 mod questions;
+mod reset;
 mod run;
 mod schemas;
 mod state;
@@ -47,13 +48,13 @@ use crate::engine::hooks::progress_hook;
 use crate::engine::lock_wait::LockWait;
 use crate::engine::own_programs::{transaction_program, RunProgram};
 use crate::engine::schemas::SchemaReading;
-use crate::engine::state::{set_flag, tell_machine, CompileFailure, CompilerState, TextOrigin};
+use crate::engine::state::{set_flag, CompileFailure, CompilerState, TextOrigin};
 use crate::engine::tasks::{change_journal_mode, TaskContext};
 use crate::engine::trace::{text_of, Tracer};
 use crate::error::Error;
 use crate::flags::{Flag, Flags};
 use crate::limits::Limits;
-use crate::settings::{JournalMode, Settings};
+use crate::settings::{DatabasePlace, JournalMode, Settings};
 
 pub(crate) use crate::engine::backup::DatabaseCopy;
 pub(crate) use crate::engine::blob::{LeftBlob, OpenBlob};
@@ -80,6 +81,9 @@ pub(crate) struct Engine {
     has_open_transaction: bool,
     /// The number of the transaction that a `Transaction` holds, until that is over.
     guarded: Option<u64>,
+    /// What the program said of the connection, with the open and by its calls since, to which `reset` goes back. No
+    /// PRAGMA changes it. It has no place, whose image would stay in memory.
+    settings: Settings,
 }
 
 /// A statement that holds a place in the machine and whose holder is gone.
@@ -104,24 +108,21 @@ impl Engine {
     /// statement that reads it says so. Whoever sets `interrupt` ends what runs.
     ///
     /// `vfs` is handed out here alone: every file, wait, and time of the connection is one of it.
-    pub fn open(settings: Settings, vfs: SharedVfs, interrupt: Arc<AtomicBool>) -> Result<Engine, Error> {
+    pub fn open(mut settings: Settings, vfs: SharedVfs, interrupt: Arc<AtomicBool>) -> Result<Engine, Error> {
+        let place = mem::replace(&mut settings.place, DatabasePlace::Memory);
         let lock_wait = LockWait::new(settings.busy_timeout, &vfs);
         let tracer = Tracer::new(&vfs);
         let mut databases = ConnectedDatabases::new(&settings, &vfs);
-        let main = databases.open(&settings.place, settings.new_database)?;
+        let main = databases.open(&place, settings.new_database)?;
         let state = CompilerState::new(&settings, access_of(&main.place));
-        let mut machine_settings =
+        let machine_settings =
             MachineSettings { temporary_storage: settings.temporary_storage, ..MachineSettings::default() };
-        state.limits.write_into_machine(&mut machine_settings);
         databases.add(DatabaseId::MAIN, main.place, main.is_from_outside);
         let compiler = Arc::new(Compiler::new(state, databases, lock_wait));
         let mut machine = Machine::new(vfs, main.trees, machine_settings);
         machine.set_waiting(compiler.lock_wait().waiting(Arc::clone(&interrupt)));
         machine.set_progress_hook(Some(progress_hook(Arc::clone(&interrupt), None)));
         machine.set_sql_compiler(compiler.clone());
-        for flag in Flag::ALL {
-            tell_machine(&mut machine, flag, settings.flags.is_on(flag));
-        }
         let mut engine = Engine {
             machine,
             compiler,
@@ -131,8 +132,10 @@ impl Engine {
             transaction_count: 0,
             has_open_transaction: false,
             guarded: None,
+            settings,
         };
-        if let Some(journal_mode) = settings.journal_mode {
+        engine.work_by(engine.settings.flags, engine.settings.limits);
+        if let Some(journal_mode) = engine.settings.journal_mode {
             engine.take_journal_mode(journal_mode)?;
         }
         Ok(engine)
@@ -145,6 +148,7 @@ impl Engine {
         let mut context = TaskContext {
             machine: &mut self.machine,
             compiler: &self.compiler,
+            settings: &self.settings,
             parameters: &[],
             encoding,
         };
@@ -255,6 +259,9 @@ impl Engine {
     /// The authorizer hears nothing of it, also not of what the modules run for it: its answers are for the statements,
     /// and one that ignores a read would make a whole file look damaged.
     fn check_databases(&mut self) -> Result<(), Error> {
+        if !self.settings.checks_database {
+            return Ok(());
+        }
         let unchecked = self.compiler.databases().unchecked();
         for database in unchecked {
             let (machine, compiler) = (&mut self.machine, &self.compiler);
@@ -369,7 +376,7 @@ impl Engine {
         }
         if self.flags().is_on(Flag::DeferredForeignKeys) && !self.machine.defers_foreign_keys() {
             let has_ended = !self.has_open_transaction && (was_open || reach != Reach::Nothing);
-            self.set_flag(Flag::DeferredForeignKeys, !has_ended);
+            self.apply_flag(Flag::DeferredForeignKeys, !has_ended);
         }
     }
 
@@ -378,7 +385,8 @@ impl Engine {
         self.machine.counters().changes.unsigned_abs()
     }
 
-    /// The rows that all of them changed since the open, with those of the triggers. `sqlite3_total_changes64`
+    /// The rows that all of them changed since the open or the last `reset`, with those of the triggers.
+    /// `sqlite3_total_changes64`
     pub fn total_changes(&self) -> u64 {
         self.machine.counters().total_changes.unsigned_abs()
     }
@@ -415,8 +423,16 @@ impl Engine {
     }
 
     /// Turns a switch on or off for every statement from now on, in a transaction too, as `sqlite3_db_config` does. A
-    /// PRAGMA keeps to more rules, and has no schema read again but where SQLite does.
+    /// PRAGMA keeps to more rules, and has no schema read again but where SQLite does. A `reset` keeps what is set here.
     pub fn set_flag(&mut self, flag: Flag, is_on: bool) {
+        // That one is for the transaction that is open or comes next, and ends with it.
+        if flag != Flag::DeferredForeignKeys {
+            self.settings.flags.set(flag, is_on);
+        }
+        self.apply_flag(flag, is_on);
+    }
+
+    fn apply_flag(&mut self, flag: Flag, is_on: bool) {
         if flag.can_refuse_schema(is_on) && self.flags().is_on(flag) != is_on {
             self.compiler.schemas().note_all_old(SchemaReading::Stricter);
         }
@@ -425,18 +441,26 @@ impl Engine {
 
     /// Takes the switches of `Settings::hardened`, its limits where they are lower than those of now, and the look
     /// through each database that had none. Behind it the connection is as one that was opened so, but that it keeps
-    /// the databases that are attached.
+    /// the databases that are attached, and what a PRAGMA set beside those.
     pub fn harden(&mut self) {
-        self.compiler.databases().harden();
-        let old = self.flags();
-        let mut flags = old;
+        self.settings.harden();
+        let mut flags = self.flags();
         flags.harden();
+        self.work_by(flags, self.settings.limits);
+    }
+
+    /// Has every statement from now on work by these switches and limits, for the open, for a program that makes them
+    /// stricter, and for `reset`.
+    ///
+    /// It changes what differs alone. Else schemas would be read again and statements compiled anew for nothing, and an
+    /// open transaction would forget the violations that wait for its end: `Machine::set_defer_foreign_keys`.
+    fn work_by(&mut self, flags: Flags, limits: Limits) {
         for flag in Flag::ALL {
-            if flags.is_on(flag) != old.is_on(flag) {
-                self.set_flag(flag, flags.is_on(flag));
+            if flags.is_on(flag) != self.flags().is_on(flag) {
+                self.apply_flag(flag, flags.is_on(flag));
             }
         }
-        self.set_limits(self.limits().hardened());
+        self.apply_limits(limits);
     }
 
     /// The limits that count now, as `Limits::bounded` gives them.
@@ -444,16 +468,22 @@ impl Engine {
         self.compiler.state().limits
     }
 
-    /// Sets the limits for every statement from now on. A run that goes on has the new `value_bytes` too.
-    ///
+    /// Sets the limits for every statement from now on, which a `reset` keeps. A run that goes on has the new
+    /// `value_bytes` too.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.settings.limits = limits;
+        self.apply_limits(limits);
+    }
+
     /// The state holds no schema that the limits of now would refuse. Else a statement behind which the schema is read
     /// again, such as a DROP of somebody else, would shut the program out of its database.
-    pub fn set_limits(&mut self, limits: Limits) {
+    fn apply_limits(&mut self, limits: Limits) {
         let limits = limits.bounded();
         if limits != self.limits() {
-            self.compiler.schemas().note_all_old(SchemaReading::Stricter);
+            let schemas = self.compiler.schemas();
+            schemas.note_all_old(SchemaReading::Stricter);
+            schemas.state().replace(|state| state.take_limits(limits));
         }
-        self.compiler.schemas().state().replace(|state| state.take_limits(limits));
         self.machine.change_settings(|settings| limits.write_into_machine(settings));
     }
 }

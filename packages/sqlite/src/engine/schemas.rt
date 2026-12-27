@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, ValueRef};
 use rattlebell__sqlite_planner::DatabaseStatistics;
 use rattlebell__sqlite_schema::{DatabaseSchema, OpenDatabase, SchemaRows};
-use rattlebell__sqlite_vm::{CallError, DatabaseId, Row, VmError};
+use rattlebell__sqlite_vm::{CallError, DatabaseId, Machine, Row, VmError};
 
 use crate::core::row_budget::RowBudget;
 use crate::deep_stack::{run_deep, DeepStack};
@@ -68,9 +68,14 @@ struct KnownSchemas {
     with_old_tables: BTreeSet<DatabaseId>,
     /// Those whose statistics are still to be read: the schema was read, or ANALYZE wrote new ones.
     without_statistics: BTreeSet<DatabaseId>,
+    /// Those whose statistics were read while something was open that can have written them, since
+    /// `outdate_uncommitted_statistics` ran last. No commit may ever have held these.
+    with_uncommitted_statistics: BTreeSet<DatabaseId>,
     /// Whether a row of one was read once, or a header that names an encoding, behind which that of the connection stays.
     /// `DBFLAG_EncodingFixed`, which SQLite sets for a row alone.
     is_encoding_known: bool,
+    /// Whether a `PRAGMA encoding` set one since `unsettle_encoding` ran last.
+    is_encoding_asked: bool,
 }
 
 /// What `Schemas::read_outdated_in_reach` found.
@@ -97,7 +102,9 @@ impl Schemas {
             old,
             with_old_tables: BTreeSet::new(),
             without_statistics: BTreeSet::new(),
+            with_uncommitted_statistics: BTreeSet::new(),
             is_encoding_known: false,
+            is_encoding_asked: false,
         };
         Schemas { state: SharedState::new(state), known: Mutex::new(known) }
     }
@@ -128,6 +135,14 @@ impl Schemas {
         self.known.lock().without_statistics.extend(databases.iter().copied());
     }
 
+    /// Has the next statement read the statistics again of each database where those that are known can be of a
+    /// transaction that was rolled back.
+    pub(crate) fn outdate_uncommitted_statistics(&self) {
+        let mut known = self.known.lock();
+        let uncommitted = mem::take(&mut known.with_uncommitted_statistics);
+        known.without_statistics.extend(uncommitted);
+    }
+
     /// Forgets a database that was detached, with its connected virtual tables and what is known of its schema.
     pub(crate) fn forget(&self, database: DatabaseId) {
         self.known.lock().forget(database);
@@ -150,6 +165,23 @@ impl Schemas {
     /// Whether what was read of one before settles the encoding of the texts.
     pub(crate) fn is_encoding_known(&self) -> bool {
         self.known.lock().is_encoding_known
+    }
+
+    /// Takes note that a PRAGMA sets the encoding of the connection.
+    pub(crate) fn note_asked_encoding(&self) {
+        self.known.lock().is_encoding_asked = true;
+    }
+
+    /// Has the main database alone settle the encoding of the texts, as for a new connection, and answers whether a
+    /// PRAGMA had set one, so that the connection has to go back to its own and look at that database anew.
+    pub(crate) fn unsettle_encoding(&self) -> bool {
+        let state = self.state.get();
+        let has_rows = state.catalog.schema(DatabaseId::MAIN).is_some_and(|main| !main.rows().is_empty());
+        let mut known = self.known.lock();
+        let was_asked = mem::take(&mut known.is_encoding_asked);
+        let does_main_settle_it = has_rows && !known.old.contains_key(&DatabaseId::MAIN);
+        known.is_encoding_known &= does_main_settle_it && !was_asked;
+        was_asked
     }
 
     /// The databases that the state knows.
@@ -260,9 +292,17 @@ impl Schemas {
     }
 
     /// The databases whose statistics are still to be read. No later call names them again: a plan without statistics
-    /// gives the same rows, so a failure to read them is none.
-    pub(crate) fn take_without_statistics(&self) -> BTreeSet<DatabaseId> {
-        mem::take(&mut self.known.lock().without_statistics)
+    /// gives the same rows, so a failure to read them is none. `runner` is the one that reads them now.
+    pub(crate) fn take_without_statistics(&self, runner: &dyn RunProgram) -> BTreeSet<DatabaseId> {
+        // Under autocommit a statement that stands on a row can write them too.
+        let is_writer_possible = |machine: &Machine| machine.is_in_transaction() || machine.is_statement_running();
+        let can_be_uncommitted = runner.idle_machine().is_none_or(is_writer_possible);
+        let mut known = self.known.lock();
+        let databases = mem::take(&mut known.without_statistics);
+        if can_be_uncommitted {
+            known.with_uncommitted_statistics.extend(databases.iter().copied());
+        }
+        databases
     }
 
     /// Puts what ANALYZE wrote into a database into the state.
@@ -333,6 +373,7 @@ impl KnownSchemas {
         self.old.remove(&database);
         self.with_old_tables.remove(&database);
         self.without_statistics.remove(&database);
+        self.with_uncommitted_statistics.remove(&database);
     }
 
     /// The databases whose connected tables are to be forgotten now, which no later call names again.

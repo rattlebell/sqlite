@@ -6,13 +6,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageSize, TextEncoding};
+use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageSize};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedVfs, Vfs};
 use rattlebell__sqlite_vm::{DatabaseId, Machine, TemporaryStorage, VmError};
 
 use crate::core::journal_mode::PlaceKind;
 use crate::core::pragma_values::TemporaryStore;
-use crate::engine::databases::{open_database, DatabaseSettings, OpenPlace, OpenedDatabase};
+use crate::engine::databases::{open_database, rollback_mode_of, DatabaseSettings, OpenPlace, OpenedDatabase};
 use crate::error::Error;
 use crate::settings::{DatabasePlace, Settings};
 
@@ -27,12 +27,6 @@ pub(crate) struct ConnectedDatabases {
     pub(crate) defaults: DatabaseSettings,
     /// What `PRAGMA temp_store` answers.
     pub(crate) temporary_store: TemporaryStore,
-    /// Whether each database is looked through before the first statement that uses it.
-    checks_databases: bool,
-    /// Whether a name in a statement may be a URI.
-    pub(crate) attaches_uris: bool,
-    /// What a new database is made of, but for its encoding, which is that of the main one.
-    new_database: NewDatabase,
     vfs: SharedVfs,
 }
 
@@ -61,10 +55,18 @@ pub(crate) struct AskedForm {
 }
 
 /// Where the machine puts what is temporary, which goes into files by default.
-pub(crate) fn temporary_storage_of(store: TemporaryStore) -> TemporaryStorage {
+fn temporary_storage_of(store: TemporaryStore) -> TemporaryStorage {
     match store {
         TemporaryStore::Default | TemporaryStore::File => TemporaryStorage::File,
         TemporaryStore::Memory => TemporaryStorage::Memory,
+    }
+}
+
+/// What `PRAGMA temp_store` answers where the settings of the connection say where that is.
+pub(crate) fn temporary_store_of(storage: TemporaryStorage) -> TemporaryStore {
+    match storage {
+        TemporaryStorage::File => TemporaryStore::Default,
+        TemporaryStorage::Memory => TemporaryStore::Memory,
     }
 }
 
@@ -75,13 +77,7 @@ impl ConnectedDatabases {
             databases: BTreeMap::new(),
             opened_databases: 0,
             defaults: DatabaseSettings::of(settings),
-            temporary_store: match settings.temporary_storage {
-                TemporaryStorage::File => TemporaryStore::Default,
-                TemporaryStorage::Memory => TemporaryStore::Memory,
-            },
-            checks_databases: settings.checks_database,
-            attaches_uris: settings.attaches_uris,
-            new_database: settings.new_database,
+            temporary_store: temporary_store_of(settings.temporary_storage),
             vfs: Arc::clone(vfs),
         }
     }
@@ -92,14 +88,13 @@ impl ConnectedDatabases {
         open_database(&self.vfs, place, new_database, &self.settings_of_new())
     }
 
-    /// The same for a database that ATTACH names, which gets this encoding where no table was made in it yet.
+    /// The same for a database that ATTACH names.
     pub(crate) fn open_attached(
         &self,
         place: &DatabasePlace,
         access: OpenMode,
-        encoding: TextEncoding,
+        new_database: NewDatabase,
     ) -> Result<OpenedDatabase, Error> {
-        let new_database = NewDatabase { encoding, ..self.new_database };
         self.open_for_statement(place, access, new_database, &self.settings_of_new())
     }
 
@@ -108,9 +103,10 @@ impl ConnectedDatabases {
         &self,
         place: &DatabasePlace,
         access: OpenMode,
+        new_database: NewDatabase,
         settings: &DatabaseSettings,
     ) -> Result<OpenedDatabase, Error> {
-        self.open_for_statement(place, access, self.new_database, settings)
+        self.open_for_statement(place, access, new_database, settings)
     }
 
     /// Opens what a statement names or a VACUUM takes. SQLite has a database without a file too that is only read,
@@ -227,17 +223,8 @@ impl ConnectedDatabases {
         self.databases.keys().copied().collect()
     }
 
-    /// Has each database looked through that was not yet, and takes no name in a statement for a URI any more.
-    pub(crate) fn harden(&mut self) {
-        self.checks_databases = true;
-        self.attaches_uris = false;
-    }
-
-    /// Those that are still to be looked through.
+    /// Those that were not looked through yet, for `Settings::checks_database`.
     pub(crate) fn unchecked(&self) -> Vec<DatabaseId> {
-        if !self.checks_databases {
-            return Vec::new();
-        }
         self.databases.iter().filter(|(_, database)| !database.is_checked).map(|(id, _)| *id).collect()
     }
 
@@ -289,7 +276,33 @@ impl ConnectedDatabases {
         Ok(())
     }
 
-    /// Takes note whether the machine has a temporary database by now, which statements open and `PRAGMA temp_store`
+    /// Has the main database, and each one that is opened from now on, used as the program said again, whatever the
+    /// PRAGMAs set since. It reads nothing.
+    pub(crate) fn restore(&mut self, machine: &mut Machine, settings: &Settings) -> Result<(), VmError> {
+        self.defaults = DatabaseSettings::of(settings);
+        let mut of_main = self.defaults;
+        if let Some(rollback) = settings.journal_mode.and_then(rollback_mode_of) {
+            of_main.pager.journal_mode = rollback;
+        }
+        self.change(machine, DatabaseId::MAIN, |settings| *settings = of_main)?;
+        self.note_asked(DatabaseId::MAIN, |asked| *asked = AskedForm::default());
+        let NewDatabase { geometry, auto_vacuum, .. } = settings.new_database;
+        machine.change_new_database(DatabaseId::MAIN, |new| {
+            *new = NewDatabase { geometry, auto_vacuum, ..*new };
+        })
+    }
+
+    /// Closes the temporary database with everything in it, and has the next one, and whatever else is temporary, lie
+    /// where `store` says.
+    pub(crate) fn drop_temporary(&mut self, machine: &mut Machine, store: TemporaryStore) -> Result<(), VmError> {
+        machine.drop_temporary()?;
+        machine.change_settings(|settings| settings.temporary_storage = temporary_storage_of(store));
+        self.follow_temporary(machine);
+        self.temporary_store = store;
+        Ok(())
+    }
+
+    /// Takes note whether the machine has a temporary database by now, which statements open and `drop_temporary`
     /// closes. A new one begins with the settings that SQLite gives it. The next call tries again where the machine does
     /// not take them.
     pub(crate) fn follow_temporary(&mut self, machine: &mut Machine) {

@@ -117,7 +117,8 @@ The machine:
 - `Machine::new(vfs, main, MachineSettings)` is a connection to one database, given as a `Btree`. `attach` adds another
   and gives its `DatabaseId`, `attach_copy` adds the one that `VACUUM` fills under an id that the caller names, and
   `detach` gives either back, also beside a statement or a transaction that does not reach it.
-  `DatabaseId::TEMPORARY` is there from the start.
+  `DatabaseId::TEMPORARY` is there from the start. `DatabaseId::is_attached` tells the others from that and
+  `DatabaseId::MAIN`.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `bind_all` gives the parameters their values in one call. `reset`
   ends a run early, and `finalize` forgets the statement. Several statements can step in turns. `run_each` runs one to
@@ -129,13 +130,14 @@ The machine:
   a commit, and `set_rollback_hook` tells of a rollback. These three and `set_progress_hook` take their closure boxed in
   an `Option`, and `None` takes the hook away.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, of which `set_last_insert_rowid` sets the
-  last one, and `statement_counters` what the runs of one statement did, as `StatementCounters`, which
-  `take_statement_counters` begins anew. `is_in_transaction` answers whether a transaction begun by hand is open, and
-  `is_statement_running` whether a statement stands between its beginning and its end. `set_defer_foreign_keys` is the
-  pragma of that name, which `defers_foreign_keys` reads.
+  last one and `reset_counters` all of them to 0, and `statement_counters` what the runs of one statement did, as
+  `StatementCounters`, which `take_statement_counters` begins anew. `is_in_transaction` answers whether a transaction
+  begun by hand is open, and `is_statement_running` whether a statement stands between its beginning and its end.
+  `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
 - `open_blob` holds a text or a blob of a row open as a statement, for `blob_length`, `read_blob`, `write_blob`, and
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
-- `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
+- `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas, and
+  `take_edited_schemas` those of which a statement wrote rows of the schema that a connection does not hear of.
 - `change_settings` changes the `MachineSettings` from the next instruction on. A sorter that is open keeps its own.
 - `MachineSettings` holds the bounds of the machine: `temporary_limit_bytes`, `row_set_limit`, and
   `bloom_filter_limit_bytes` for what a statement keeps aside, `length_limit`, `depth_limit`, and `instruction_limit`.
