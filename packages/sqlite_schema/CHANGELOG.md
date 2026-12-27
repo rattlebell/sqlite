@@ -175,6 +175,18 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundResultColumn` has the field `is_text_with_numbers`, whether a value of the column can be a number though its
     affinity is TEXT. The column that a FULL JOIN with USING shares is such a one, and so is one that reads it. A column
     of `excluded` and one of a row that RETURNING gives count as such ones too, as in SQLite.
+- tell what a planner asks of the queries in a change (#103)
+  - `AssignedValue` has the variant `OfRow`, the query that an UPDATE assigns to a list of columns in parentheses, also to
+    a list of one column. `Given` held it.
+  - `BoundCommonTable` has the field `is_of_change`, whether its WITH stands in front of an INSERT, an UPDATE, or a
+    DELETE. What ON CONFLICT and RETURNING read of such a table is no part of its `use_count` any more, since SQLite
+    writes a copy of these for each place that asks for them. `BoundUpsertUpdate` and `BoundReturning` have it in the
+    field `common_tables`, a list of `CommonTableUses`, for one copy.
+  - `BoundQuery` has the field `is_correlated`, whether it can give other rows each time that it runs in one statement.
+    Whoever builds one sets it to `false` for a query that names no row around it.
+  - `BoundInsert` has the field `is_in_order`, whether its values stand in the order of the columns of the table.
+  - `BoundSelect` has the field `names_inside`, what SQLite calls the columns of a compound within the query that orders
+    it. It is empty where `is_ordered_outside` is `false`.
 
 ### Features
 
@@ -229,8 +241,22 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundSelect::of_core` is public and builds a query with nothing behind it. `BoundSource::new` builds a source that
     nothing is joined to, and `Table::of_columns`, which is public too, a table without constraints and indexes.
   - `numbered_column` is public and gives the name of a column that has none, such as `column1`.
+- tell what a planner asks of the queries in a change (#103)
+  - `BoundRowProgram::descent` goes through all that stands in the condition and in the steps of a trigger.
+  - `BoundSelect::last_result`, which gives the result that the type of a subquery is of, and `BoundCore::nothing`, a
+    query without a row, are public.
 
 ### Fixes
+
+- tell what a planner asks of the queries in a change (#103)
+  - A query in `x IN ()` or in an AND that is always false counts for nothing, as in SQLite, so no table is looked up in
+    there: `SELECT (SELECT 1 FROM lost) IN (), gone` is `no such column: gone`, and
+    `SELECT 1 FROM t WINDOW w AS (ORDER BY 0 AND (SELECT 1 FROM lost))` is taken. Both were `no such table: lost`.
+  - An UPDATE with RETURNING of a view whose own trigger changes the view once more is taken, since RETURNING counts as a
+    trigger there too. It was refused with `cannot modify v because it is a view` where no other trigger waits for that
+    second change.
+  - The queries in the WHERE of an UPDATE or a DELETE of a view have the `original` of the first copy that SQLite makes of
+    that condition. Each copy had numbers of its own.
 
 - know the functions that SQLite has for itself alone (#87)
   - ALTER TABLE ADD COLUMN refuses a column whose CHECK or value calls one, such as `sqlite_fail` or `affinity`, with
