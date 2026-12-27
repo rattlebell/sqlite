@@ -366,9 +366,10 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   3.55.0 searches by some of the values with fewer results of the queries, by which EXCEPT and INTERSECT compare other
   rows, and loses rows such as `(1, 2)` once an index has `a`. Here the queries behind such an IN keep all results, so
   no such search is chosen, also for UNION, where SQLite still gives the right rows.
-- **COLLATE in the ORDER BY of a compound within ON.** As in `ON b IN (SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE
-  NOCASE)`, SQLite 3.55.0 merges the two queries by NOCASE there and takes `a` and `A` for the same row, so it loses
-  rows. Here UNION, EXCEPT, and INTERSECT compare as they do anywhere else, and the order comes behind them.
+- **COLLATE in the ORDER BY of a compound within ON or in a trigger.** As in
+  `ON b IN (SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE NOCASE)`, SQLite 3.55.0 merges the two queries by NOCASE
+  there and takes `a` and `A` for the same row, so it loses rows. Here UNION, EXCEPT, and INTERSECT compare as they do
+  anywhere else, and the order comes behind them.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
