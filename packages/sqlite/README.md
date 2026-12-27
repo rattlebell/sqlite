@@ -696,7 +696,8 @@ fn open_named(text: &str, is_trusted: bool) -> Result<Connection, Error> {
 
 - **The form is that of [SQLite](https://sqlite.org/uri.html)**, with its messages. A parameter that this package cannot
   follow is refused, since a program would miss it in silence: `immutable=1`, `nolock=1`, `psow=0`, `modeof`, and `vfs`,
-  in whose place `Connection::open_on` takes a file system.
+  in whose place `Connection::open_on` takes a file system. So is `mode=ro` without a file, as in
+  `file::memory:?mode=ro`, since a `DatabasePlace` in memory cannot say it; ATTACH follows it.
 - **`cache=shared` changes nothing**, since each connection has a cache of its own. So `file::memory:?cache=shared` is a
   database for one connection; "A database in memory that connections share" below has one for several.
 - **`sqlite:data/shop.db` is a path**, as it is to SQLite, so it names a file `shop.db` in a folder `sqlite:data`. Programs
