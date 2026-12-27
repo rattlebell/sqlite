@@ -19,13 +19,13 @@ What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest 
     file system of a program has to add it. `MemoryVfs` moves both of its clocks by `sleep` alone.
   - `VfsFile::sector_size` is gone. It answered 512 for every file, and a write is assumed to leave the bytes beside it
     whole on a power loss, as before.
-- tell the size of a file that nobody has to open
+- tell the size of a file that nobody has to open (#92)
   - `Vfs` has the new method `size_of`, the bytes of the file at a path, or `None` where none is. A file system of a
     program has to add it in the place of `exists`, which it has by that now.
 
 ### Features
 
-- tell a want of rights from other failures
+- tell a want of rights from other failures (#92)
   - `VfsErrorKind::is_refusal` is `true` for `PermissionDenied` and `ReadOnly`.
 
 - open a file in memory that no path names (#71)

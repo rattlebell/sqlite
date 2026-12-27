@@ -86,11 +86,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     where it was `SQLITE_CANTOPEN`.
 - use one database in WAL mode from several connections (#84)
   - `ResultCode::BUSY_SNAPSHOT` is the code 517, `SQLITE_BUSY_SNAPSHOT`.
-- tell a log that needs write access from a missing file
+- tell a log that needs write access from a missing file (#92)
   - A log that is missing in a folder where the user may not create one is 1544, `SQLITE_READONLY_DIRECTORY`, where it
     was `SQLITE_CANTOPEN`.
   - `VmError::needs_log_rights` tells whether a log needs write access, whatever the code is.
-- tell a journal that needs write access from other failures
+- tell a journal that needs write access from other failures (#92)
   - The first change of a transaction in a folder where the user may not create the journal is 1544 too, where it was
     `SQLITE_CANTOPEN`. `VmError::needs_journal_rights` tells it, whatever the code is.
   - A database beside a journal that may have to be played back and that the user may not read is 776,
