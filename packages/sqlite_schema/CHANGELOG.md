@@ -193,8 +193,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundView` has the field `rows`, a `BoundViewRows`, in place of `query`, which stands in there. Beside it stand the
     `common_tables`, a list of `CommonTableUses`: what the WHERE of the statement reads over these rows, which is no
     part of a `use_count` any more. SQLite counts these reads only once it wrote the query.
-  - `BoundUpdate::assignments` of a virtual table beside a FROM hold the last value of each column alone, the key first
-    and then the columns in the order of the table. They held every value as it was written.
+  - The assignments of a `BoundUpdate` and of a `BoundUpsertUpdate` have each field once, with the last value that the
+    statement gives it, and without those that give nothing a value. They held every value that was written. Only beside
+    a FROM, for a stored table and for a view, they still do. Those of a virtual table stand in the order of its columns
+    there, behind that of the key.
 
 ### Features
 
@@ -264,7 +266,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `UPDATE f SET a = nosuch, a = 'x' FROM u` is taken, as in SQLite. It was `no such column: nosuch`.
   - Without a FROM the names in such a value still count, in every table, but no fault that SQLite finds only as it
     writes the value: `UPDATE t SET b = (1, 2), b = 1` is taken. It was `row value misused`. The authorizer hears of no
-    query in there any more.
+    query in there any more. Several rows of VALUES are the exception, since SQLite writes them while it parses, so
+    `UPDATE t SET b = (VALUES (1), ((1, 2))), b = 1` is still `row value misused`.
   - An UPDATE with a FROM clause whose query the authorizer ignores changes no row, also with an aggregate among its
     values, for which a virtual table got a new row. A fault that SQLite finds only as it writes the query, such as
     `row value misused`, refuses it no more.

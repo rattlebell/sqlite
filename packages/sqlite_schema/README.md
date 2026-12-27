@@ -193,8 +193,11 @@ What a planner does with a bound statement:
   because SQLite looks for the tables in that part of the change only once it wrote what stands before it. The part has
   them beside it, and a planner adds them once for each copy that SQLite writes of the part, or, as in `BoundViewRows`,
   once behind the query that the part is asked over.
-- `BoundUpdate::assignments` stand as they are written. For a virtual table beside a FROM they are those that the query
-  computes: the last value of each column alone, the key first and then the columns in their order.
+- The assignments of a `BoundUpdate` and of a `BoundUpsertUpdate` are those whose values SQLite computes, and each field
+  stands once among them, with the last value that the statement gives it. Beside a FROM the query computes the values.
+  For a stored table and for a view it computes every one, so all of them stand there, and of several to one field the
+  last one counts. Those of a virtual table are the last ones alone there too, that of the key first and then the others
+  in the order of the columns.
 - `BoundQuery::gives_other_rows` tells that a query can give other rows each time it runs in one statement, for which
   SQLite makes no Bloom filter in a change: it names a row around it, or it stands in RETURNING and reads the changed
   table. `BoundSubquery::is_correlated` says the same of a query within an expression as a whole, while that of a source
