@@ -10,9 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rattlebell__sqlite_schema::RowProgramId;
+use rattlebell__sqlite_schema::{QueryId, RowProgramId};
 
-use crate::error::PlanError;
+use crate::error::{PlanError, PlanErrorKind};
 use crate::write::routine::RoutineWriter;
 
 /// What a routine comes to, as far as it can decide which fault counts.
@@ -25,10 +25,14 @@ enum Event {
     PartEnds,
     /// The place in a part where SQLite leaves the rest of it out behind a fault.
     Look,
+    /// The end of a query that gives a row. Behind a fault it is no query any more, `TK_ERROR` in `sqlite3CodeSubselect`.
+    RowEnds(QueryId),
+    /// A value of that row is read, which SQLite refuses with this fault where the query had one.
+    RowRead(QueryId, Arc<PlanError>),
 }
 
 /// The faults of a statement in the order of its parts. What bounds the program bounds the log too, since each part,
-/// loop, and call of a program has a few events, with one fault between two of them at most.
+/// loop, call of a program, and value of a row has a few events, with one fault between two of them at most.
 #[derive(Default)]
 pub(crate) struct FaultLog {
     of_statement: Vec<Event>,
@@ -58,7 +62,7 @@ impl<'l> Parse<'l> {
                 Event::PartBegins => inner_parts = inner_parts.saturating_add(1),
                 Event::PartEnds if inner_parts == 0 => return,
                 Event::PartEnds => inner_parts = inner_parts.saturating_sub(1),
-                Event::Fault(_) | Event::SetsOff(_) | Event::Look => {}
+                Event::Fault(_) | Event::SetsOff(_) | Event::Look | Event::RowEnds(_) | Event::RowRead(..) => {}
             }
         }
     }
@@ -88,6 +92,12 @@ impl FaultLog {
         self.events().push(Event::Look);
     }
 
+    /// Notes a read of a value of the row, of so many, that a query gives.
+    pub(crate) fn note_row_read(&mut self, query: QueryId, column_count: usize) {
+        let fault = PlanErrorKind::RowOfFaultyQuery { column_count };
+        self.events().push(Event::RowRead(query, Arc::new(fault.into())));
+    }
+
     /// Those of what is written right now.
     fn events(&mut self) -> &mut Vec<Event> {
         match self.written {
@@ -100,6 +110,7 @@ impl FaultLog {
     /// deep as a schema asks for, so what is around one waits in a list and not on the stack.
     pub(crate) fn fault_that_counts(&self) -> Option<&PlanError> {
         let mut seen = BTreeSet::new();
+        let mut faulty_rows = BTreeSet::new();
         let mut around = Vec::new();
         let mut parse = Parse::of(&self.of_statement);
         loop {
@@ -107,6 +118,16 @@ impl FaultLog {
                 Some(Event::Fault(fault)) => parse.fault = Some(fault),
                 Some(Event::PartBegins | Event::Look) if parse.fault.is_some() => parse.leave_part(),
                 Some(Event::PartBegins | Event::Look | Event::PartEnds) => {}
+                Some(Event::RowEnds(query)) => {
+                    if parse.fault.is_some() {
+                        faulty_rows.insert(*query);
+                    }
+                }
+                Some(Event::RowRead(query, fault)) => {
+                    if faulty_rows.contains(query) {
+                        parse.fault = Some(fault);
+                    }
+                }
                 Some(Event::SetsOff(program)) => {
                     if let Some(events) = self.of_programs.get(program).filter(|_| seen.insert(*program)) {
                         around.push(std::mem::replace(&mut parse, Parse::of(events)));
@@ -133,5 +154,18 @@ impl RoutineWriter<'_> {
         let written = write(self)?;
         self.statement.definitions.faults.events().push(Event::PartEnds);
         Ok(written)
+    }
+
+    /// Writes with `write` a query that gives a row whose values are read one by one, a part that SQLite leaves out too.
+    pub(crate) fn within_row_query<T>(
+        &mut self,
+        query: QueryId,
+        write: impl FnOnce(&mut Self) -> Result<T, PlanError>,
+    ) -> Result<T, PlanError> {
+        self.within_part(|writer| {
+            let written = write(writer)?;
+            writer.statement.definitions.faults.events().push(Event::RowEnds(query));
+            Ok(written)
+        })
     }
 }
