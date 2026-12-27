@@ -23,13 +23,13 @@ const locksLeftOpen = {
 
   'a savepoint': async (party) =>
   {
-    await expectOutcome(party.ask('SAVEPOINT one;'), DONE, 'the savepoint');
+    await expectOutcome(party.run('SAVEPOINT one;'), DONE, 'the savepoint');
     await expectOutcome(party.change(5), DONE, 'the change within it');
   },
 
   'locking_mode = exclusive': async (party) =>
   {
-    await expectOutcome(party.ask('PRAGMA locking_mode = EXCLUSIVE;'), 'exclusive', 'the locking mode');
+    await expectOutcome(party.run('PRAGMA locking_mode = EXCLUSIVE;'), 'exclusive', 'the locking mode');
     await expectOutcome(party.write(1), DONE, 'the write that takes the lock');
   },
 };
