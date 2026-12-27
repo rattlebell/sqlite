@@ -1,6 +1,7 @@
 import { isOfUnneededValue } from '../schema/statement-differences.mjs';
 import {
-  buildCompoundQuery, buildCompoundViews, buildDerivedQuery, buildNamedQuery, buildViewedTables,
+  buildCompoundQuery, buildCompoundViews, buildDerivedQuery, buildNamedQuery, buildRecursiveQuery, buildRecursiveViews,
+  buildViewedTables,
 } from './derived-sources.mjs';
 import { buildJoin } from './joins.mjs';
 import { withReusedSets } from './plan-lines.mjs';
@@ -28,12 +29,15 @@ const isFoundLate = (failure, statement) =>
     (message.startsWith('sub-select returns') && statement.includes('EXISTS'));
 };
 
+// The common tables of the random statements alone have such names. Within a view the database stands in front.
+const isMissedCommonTable = (message) => /^no such table: (?:main\.)?\w*c\d+$/u.test(message);
+
 // The failure that the package has to give. sqlite3 plans a query before it looks at the clauses behind it or at the
 // queries within it, and the package plans nothing before every name of the statement is bound. So of an INDEXED BY
 // that does not serve and a faulty clause it reports the other one. So it does of two faults that sqlite3 finds as it
 // writes the program, which it does in the order of its plan. And where a statement has another fault beside too many
 // sources, either side can report the one or the other, as the README of sqlite_schema says under "Of two faults in one
-// statement".
+// statement". So it says there of a common table that sqlite3 misses behind a fault in a recursion.
 const adaptFailure = (sqliteFailure, packageFailure) =>
 {
   if (sqliteFailure.stage !== 'preparing' || packageFailure?.stage !== 'preparing')
@@ -43,7 +47,7 @@ const adaptFailure = (sqliteFailure, packageFailure) =>
 
   const messages = [sqliteFailure.message, packageFailure.message];
   const isOtherFault = sqliteFailure.message === 'no query solution' || messages.every(isOfUnneededValue) ||
-    messages.includes('too many CTEs');
+    messages.includes('too many CTEs') || isMissedCommonTable(sqliteFailure.message);
 
   return isOtherFault ? packageFailure : sqliteFailure;
 };
@@ -173,6 +177,13 @@ export const statementSessionKinds = [
     fewestTaken: 0.2,
     buildDatabase: buildCompoundViews,
     openDatabase: compareEach(buildCompoundQuery, compareQueryOfViews),
+  },
+  {
+    ...overDatabases,
+    name: 'recursive queries',
+    databaseCount: 40,
+    buildDatabase: buildRecursiveViews,
+    openDatabase: compareEach(buildRecursiveQuery, compareQueryOfViews),
   },
   {
     ...overTables,
