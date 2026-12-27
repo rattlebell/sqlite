@@ -64,6 +64,14 @@ describe('readTclTests', () =>
     });
   }
 
+  it('runs a test that reads the time, and leaves out its answer', () =>
+  {
+    assert.deepEqual(summarize('do_execsql_test 1 {CREATE TABLE t(a); SELECT CURRENT_TIME IS NOT FALSE} {1}'), [
+      [1, 1, 'has an answer that depends on the hour of the day', false],
+      [1, 'taken', 'CREATE TABLE t(a); SELECT CURRENT_TIME IS NOT FALSE', ''],
+    ]);
+  });
+
   it('judges the call of a procedure by its body', () =>
   {
     assert.deepEqual(summarize('proc p {} { expr 1 }\nproc q {} { execsql $x }\np\nq'), [
