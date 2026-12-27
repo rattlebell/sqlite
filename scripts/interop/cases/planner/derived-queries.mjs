@@ -243,6 +243,43 @@ const types = [
   "SELECT (SELECT y IN ('a', 'b') FROM (SELECT o.c AS y)) FROM (SELECT c FROM t) AS o",
 ];
 
+// A FULL JOIN gives the values of its right side the affinity of the left one without applying it, so that 1 and 1.0 can
+// be one group of a column of texts. What tells them apart cannot be asked of each row then.
+const numbersAmongTextsSetup = [
+  'CREATE TABLE l(x TEXT)',
+  "INSERT INTO l VALUES ('q')",
+  'CREATE TABLE r(x)',
+  "INSERT INTO r VALUES (1), (1.0), ('z')",
+  'CREATE VIEW both AS SELECT x FROM l FULL JOIN r USING (x)',
+  'CREATE VIEW over_both AS SELECT x FROM both',
+];
+
+const numbersAmongTexts = [
+  ['', '(SELECT x FROM l FULL JOIN r USING (x))'],
+  ['', '(SELECT x FROM (SELECT x FROM l FULL JOIN r USING (x)) LIMIT 9)'],
+  ['', '(SELECT x FROM l UNION ALL SELECT x FROM both)'],
+  ['', '(SELECT x COLLATE NOCASE AS x FROM both)'],
+  ['', '(SELECT CAST(x AS TEXT) AS x FROM both)'],
+  ['', '(SELECT x FROM r FULL JOIN l USING (x))'],
+  ['', '(SELECT x FROM l LEFT JOIN r USING (x))'],
+  ['', 'both'],
+  ['', 'over_both'],
+  ['', 'l JOIN both USING (x)'],
+  ['', 'l LEFT JOIN (SELECT x AS y FROM both) ON true'],
+  ['WITH o AS (SELECT x FROM l FULL JOIN r USING (x))', 'o'],
+  ['WITH o AS MATERIALIZED (SELECT x FROM l FULL JOIN r USING (x))', 'o'],
+].flatMap(([common, source]) =>
+  [
+    'length(x) = 1',
+    "typeof(x) = 'real'",
+    "x || '' = '1'",
+    "x = CAST('1' AS TEXT)",
+    "x IN ('1', 'q')",
+    "CAST('1' AS TEXT) IN (x, 'q')",
+    "x = 'q'",
+    'x IS NOT NULL',
+  ].map((condition) => `${common} SELECT x, count(*) FROM ${source} GROUP BY x HAVING ${condition}`));
+
 const reversed = [
   'PRAGMA reverse_unordered_selects = ON',
   'SELECT * FROM (SELECT a FROM t)',
@@ -270,6 +307,7 @@ export const plannerDerivedQueryCases = createPlannerCases([
   { name: 'the order of a query behind FROM', statements: ordered, setup: setup },
   { name: 'searches over a query behind FROM', statements: searched, setup: setup },
   { name: 'the types of a query behind FROM', statements: types, setup: setup },
+  { name: 'groups of texts with numbers among them', statements: numbersAmongTexts, setup: numbersAmongTextsSetup },
   { name: 'queries behind FROM from the last row on', statements: reversed, setup: setup },
   { name: 'estimates of queries deep in each other', statements: nested, setup: nestedSetup },
 ]);
