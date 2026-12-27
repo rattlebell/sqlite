@@ -3,6 +3,8 @@
 //! The queries behind FROM, each of which stands in front of all else of the query that reads it.
 //! `tag-select-0480` in `sqlite3Select`.
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{CommonTableId, SourceId};
 use rattlebell__sqlite_vm::{Instruction, Register, TableCursor};
@@ -13,18 +15,16 @@ use crate::plan::derived::{DerivedPlan, NamedQuery, RowPassage};
 use crate::plan::loops::LevelPlan;
 use crate::plan::select::SelectPlan;
 use crate::plan::statement::PlannedExpression;
-use crate::write::record::register_of;
 use crate::write::routine::RoutineWriter;
-use crate::write::scope::{DerivedCoroutine, DerivedPlace, DerivedTable, RowPlace, RowRegisters, TableRow};
+use crate::write::scope::{DerivedPlace, DerivedTable, RowPlace, RowRegisters, TableRow};
 use crate::write::select::RowDestination;
+use crate::write::subroutine::RowCoroutine;
 
 impl RoutineWriter<'_> {
     /// Writes a query behind FROM. The program passes over it, and the loop over its rows runs it.
     pub(crate) fn write_derived(&mut self, derived: &DerivedPlan) -> Result<(), PlanError> {
         let place = match &derived.passage {
-            RowPassage::Coroutine { query, with_subtype } => {
-                DerivedPlace::Coroutine(self.write_coroutine(query, with_subtype)?)
-            }
+            RowPassage::Coroutine(query) => DerivedPlace::Coroutine(self.write_coroutine(query)?),
             RowPassage::Table { query, is_correlated, common_table } => {
                 DerivedPlace::Table(self.write_table(query, *is_correlated, *common_table)?)
             }
@@ -35,25 +35,21 @@ impl RoutineWriter<'_> {
         Ok(())
     }
 
-    fn write_coroutine(
-        &mut self,
-        query: &NamedQuery,
-        with_subtype: &[usize],
-    ) -> Result<DerivedCoroutine, PlanError> {
+    fn write_coroutine(&mut self, query: &NamedQuery) -> Result<RowCoroutine, PlanError> {
         let (rows, behind) = self.open_coroutine(query.plan.column_count());
         self.write_named_rows(query, b"CO-ROUTINE ", RowDestination::Coroutine(rows))?;
         self.close_coroutine(rows, behind);
-        Ok(DerivedCoroutine { rows, with_subtype: with_subtype.to_vec() })
+        Ok(rows)
     }
 
-    fn write_constants(&mut self, constants: &[Vec<PlannedExpression>]) -> Result<DerivedCoroutine, PlanError> {
+    fn write_constants(&mut self, constants: &[Vec<PlannedExpression>]) -> Result<RowCoroutine, PlanError> {
         let (rows, behind) = self.open_coroutine(constants.first().map_or(0, Vec::len));
         for row in constants {
             self.write_values(row, rows.values)?;
             self.code.push(Instruction::Yield { coroutine: rows.id });
         }
         self.close_coroutine(rows, behind);
-        Ok(DerivedCoroutine { rows, with_subtype: Vec::new() })
+        Ok(rows)
     }
 
     /// Writes the subroutine that fills a table. Where one has the rows of the common table already, this is that one.
@@ -92,7 +88,7 @@ impl RoutineWriter<'_> {
     /// Fills the table of an earlier source of the same query for both of them. The loops over it can stand inside of
     /// each other, so that none of them can fill it anew.
     fn fill_ahead(&mut self, earlier: SourceId) -> Result<DerivedTable, PlanError> {
-        let DerivedPlace::Table(table) = *self.scope.derived(earlier)? else {
+        let DerivedPlace::Table(table) = self.scope.derived(earlier)? else {
             return Err(PlanErrorKind::Inconsistent.into());
         };
         self.call_subroutine_of(table);
@@ -127,7 +123,7 @@ impl RoutineWriter<'_> {
         if !level.is_derived {
             return Ok(());
         }
-        if let DerivedPlace::Table(table) = *self.scope.derived(level.source)? {
+        if let DerivedPlace::Table(table) = self.scope.derived(level.source)? {
             self.call_subroutine_of(table);
         }
         Ok(())
@@ -135,43 +131,37 @@ impl RoutineWriter<'_> {
 
     /// A cursor on the table that `fill_derived` fills for a loop.
     pub(crate) fn cursor_on_derived(&mut self, level: &LevelPlan<SelectPlan>) -> Result<TableCursor, PlanError> {
-        match *self.scope.derived(level.source)? {
+        match self.scope.derived(level.source)? {
             DerivedPlace::Table(table) => Ok(self.cursor_on_ephemeral(table.tree, table.column_count)),
             DerivedPlace::Coroutine(_) => Err(PlanErrorKind::Inconsistent.into()),
         }
     }
 
     /// The coroutine that gives the rows of a loop, if one does.
-    pub(crate) fn coroutine_of(
-        &self,
-        level: &LevelPlan<SelectPlan>,
-    ) -> Result<Option<DerivedCoroutine>, PlanError> {
+    pub(crate) fn coroutine_of(&self, level: &LevelPlan<SelectPlan>) -> Result<Option<RowCoroutine>, PlanError> {
         if !level.is_derived {
             return Ok(None);
         }
         Ok(match self.scope.derived(level.source)? {
-            DerivedPlace::Coroutine(coroutine) => Some(coroutine.clone()),
+            DerivedPlace::Coroutine(rows) => Some(rows),
             DerivedPlace::Table(_) => None,
         })
     }
 
-    /// The row that a coroutine has just given, with a rowid where somebody counts the rows.
+    /// The row that a coroutine has just given, with a rowid where somebody counts the rows. No subtype gets out of a
+    /// query behind FROM. `translateColumnToCopy` in `where.c`.
     pub(crate) fn row_of_coroutine(
         &mut self,
         level: &LevelPlan<SelectPlan>,
-        DerivedCoroutine { rows, with_subtype }: &DerivedCoroutine,
+        rows: RowCoroutine,
         rowid: Option<Register>,
-    ) -> Result<TableRow, PlanError> {
-        let values = rows.values;
-        if !with_subtype.is_empty() {
-            let subtype = self.code.register();
-            self.code.push(Instruction::Load { value: Value::Null, into: subtype.into() });
-            for column in with_subtype {
-                let register = register_of(values, *column)?;
-                self.code.push(Instruction::WriteSubtype { subtype, register });
-            }
+    ) -> TableRow {
+        let row = RowRegisters::in_order(rowid, rows.values);
+        let subtype = self.code.register();
+        self.code.push(Instruction::Load { value: Value::Null, into: subtype.into() });
+        for register in row.columns.iter() {
+            self.code.push(Instruction::WriteSubtype { subtype, register: *register });
         }
-        let place = RowPlace::Registers(RowRegisters::in_order(rowid, values));
-        Ok(TableRow { table: level.table.clone(), place, computed: None })
+        TableRow { table: Arc::clone(&level.table), place: RowPlace::Registers(row), computed: None }
     }
 }
