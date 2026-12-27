@@ -103,3 +103,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - At most 16 statements run within each other, such as those of `fts5` over a content that is a virtual table, where
     100 did. The next one is `ErrorKind::Failed` with `statements nested too deep`. So no file and no text needs more
     than the 512 kB of stack that the README asks for, where 100 took up to 1.8 MB.
+- make a connection as new for the next one who uses it
+  - `Connection::reset` rolls back, detaches, drops the temporary tables, takes back what a PRAGMA set, gives up a lock
+    that `locking_mode` kept, and sets the counters to 0. The page cache, the schemas, and the compiled statements stay.
+  - `Rows::is_read_only` tells whether the statement that runs changes no database.

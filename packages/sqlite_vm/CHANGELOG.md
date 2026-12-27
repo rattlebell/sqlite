@@ -278,6 +278,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     usable, for a module whose hidden columns are the arguments of its table.
 - say that a compiler does not take the SQL within a statement (#94)
   - `VmError::Unsupported` is for a `SqlCompiler` that lacks what SQLite has. Its code is 1, since SQLite has none for it.
+- set the counters of a connection to 0
+  - `Machine::reset_counters` does it, for whoever lends a connection to one user after another.
 
 ### Fixes
 

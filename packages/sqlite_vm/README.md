@@ -129,10 +129,10 @@ The machine:
   a commit, and `set_rollback_hook` tells of a rollback. These three and `set_progress_hook` take their closure boxed in
   an `Option`, and `None` takes the hook away.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, of which `set_last_insert_rowid` sets the
-  last one, and `statement_counters` what the runs of one statement did, as `StatementCounters`, which
-  `take_statement_counters` begins anew. `is_in_transaction` answers whether a transaction begun by hand is open, and
-  `is_statement_running` whether a statement stands between its beginning and its end. `set_defer_foreign_keys` is the
-  pragma of that name, which `defers_foreign_keys` reads.
+  last one and `reset_counters` all of them to 0, and `statement_counters` what the runs of one statement did, as
+  `StatementCounters`, which `take_statement_counters` begins anew. `is_in_transaction` answers whether a transaction
+  begun by hand is open, and `is_statement_running` whether a statement stands between its beginning and its end.
+  `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
 - `open_blob` holds a text or a blob of a row open as a statement, for `blob_length`, `read_blob`, `write_blob`, and
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.

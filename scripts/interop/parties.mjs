@@ -101,12 +101,14 @@ export const createConnectionParty = async (bench, databaseName) =>
     return rows.length === 0 ? DONE : formatRow(rows[0], 'UTF-8');
   };
 
-  return createSqlParty({
+  const party = createSqlParty({
     name: 'the package',
     staleOutcome: STALE,
     ask: ask,
     finish: () => connection.finish(),
   });
+
+  return { ...party, ask: ask, reset: () => expectAnswer(connection, 'reset', 'ok') };
 };
 
 const pagerRefusals = {
