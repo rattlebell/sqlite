@@ -336,6 +336,19 @@ const havings = [
   ...['TRUE', 'FALSE', 'false', '0', '1', 'FALSE COLLATE nocase', 'FALSE COLLATE binary', '+FALSE'].flatMap((term) =>
     ['IS FALSE', 'IS NOT FALSE', 'IS TRUE', 'IS NOT TRUE', 'IS FALSE COLLATE nocase', 'IS 0', '= FALSE'].map((test) =>
       `SELECT k, count(*) FROM i WHERE n > 1000 GROUP BY k, ${term} HAVING abs(-9223372036854775807 - 1) ${test}`)),
+  // A column of a query around that gathers rows stays with the groups, so that WHERE is computed and fails.
+  ...['i.k', 'i.k AND count(*) > 0', '+i.k', 'i.k + 0', 'i.k COLLATE nocase', 'i.k = 7'].flatMap((condition) => {
+    const count =
+      `(SELECT count(*) FROM j WHERE abs(-9223372036854775807 - j.k) GROUP BY i.k HAVING ${condition})`;
+    return [
+      `SELECT k, ${count} FROM i WHERE k = 0 GROUP BY k`,
+      `SELECT max(n), ${count} FROM i WHERE k = 0`,
+      `SELECT max(${count}) FROM i WHERE k = 0`,
+      `SELECT k, (SELECT ${count} FROM t LIMIT 1) FROM i WHERE k = 0 GROUP BY k`,
+      `SELECT k, ${count} FROM i WHERE k = 0`,
+      `SELECT k FROM i WHERE k = 0 AND ${count} IS NULL GROUP BY k`,
+    ];
+  }),
   'SELECT max(a) FROM t HAVING max(a) > 100',
   'SELECT max(a), b FROM t HAVING b = 2',
   'SELECT sum(a) FROM t HAVING 0',
