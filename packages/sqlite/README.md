@@ -206,9 +206,8 @@ fn sell(connection: &mut Connection, title: &str) -> Result<bool, Error> {
   one behind that in the same script, since it would commit by itself.
 - **What is full costs what it costs in SQLite**, also behind `max_page_count`, and so does a value that is too long. A
   statement that can write several rows and can fail by itself, such as an `UPDATE` of many rows by a function, is
-  undone alone. Any other that writes takes the whole transaction with it, such as an `INSERT` of one row.
-  `is_autocommit` tells which it was. One that runs a trigger is always undone alone, where SQLite looks for something
-  in the trigger that can fail.
+  undone alone. Any other that writes takes the whole transaction with it, such as an `INSERT` of one row. A trigger and
+  the action of a foreign key count with their statement. `is_autocommit` tells which it was.
 - A rollback ends every `Rows` over what it undid, whose next row is `ErrorKind::Aborted`.
 
 ## Several databases

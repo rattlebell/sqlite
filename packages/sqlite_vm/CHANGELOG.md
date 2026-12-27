@@ -118,7 +118,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     call. The machine no longer looks for that in the instructions. So a hand-made program that changes one row of a
     virtual table says `false` there, or it takes a savepoint in a transaction begun by hand, with which a table that
     keeps rows in memory, such as one of FTS5, writes out each of them by itself.
-  - The new `ProgramBuilder::allow_abort` says that a program can fail by itself where no instruction of it can.
+  - The new `ProgramBuilder::allow_abort` says that a program can fail by itself where no instruction of it shows that.
 
 ### Features
 

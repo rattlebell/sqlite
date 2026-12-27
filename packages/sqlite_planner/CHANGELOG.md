@@ -21,6 +21,6 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
     `SqlCompiler` that runs the R-tree has to answer it within a statement, by the instruction `ReadDatabase` of
     `sqlite_vm`.
 - end the transaction with a full disk where SQLite does
-  - A program says whether its statement can write several rows. So a full disk and a value that is too long under one
-    that writes a single row, such as a plain `INSERT`, take the transaction around it with them. The transaction went
-    on without the statement.
+  - A program says whether its statement can write several rows and whether a foreign key can break it. So a full disk
+    and a value that is too long under one that writes a single row, such as a plain `INSERT`, take the transaction
+    around it with them. The transaction went on without the statement.
