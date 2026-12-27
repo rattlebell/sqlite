@@ -204,10 +204,9 @@ Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.htm
   transaction and its savepoints, for a table that keeps rows in memory.
 - A module can stand around another one and change what passes between that and the machine, as a layer that turns texts
   into another encoding does. `ConnectedTable::into_parts` gives the table that the inner one made, and `Row::new` makes
-  the row of a `HostStatement` of its own. The layer hands a `FunctionCall` or a `ConstructorCall` on as a copy in which
-  it sets the fields that differ, so a field of a later version goes with it. A `FilterCall` is no `Copy`, since it
-  borrows its `lists`, a `ListSource` that the layer puts its own around, so the layer makes another one by
-  `FilterCall::new`.
+  the row of a `HostStatement` of its own. The layer hands a `FunctionCall` or a `ConstructorCall` on as a copy, and a
+  `FilterCall` as what `FilterCall::reborrow` lends, since it is no `Copy`: it borrows its `lists`, a `ListSource` that
+  the layer puts its own around. It sets the fields that differ in each, so a field of a later version goes with it.
   ["Types that can grow"](../sqlite/README.md#types-that-can-grow) of `sqlite` says which types these are.
 - `VirtualTable::new(module, database, name, arguments)` is the handle of one table, and `VirtualTable::eponymous` that
   of an eponymous one. The planner asks it for the `declaration`, for `find_function`, and for `best_index`, which holds

@@ -124,6 +124,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `OrderTerm`, and `StatementCounters` are `#[non_exhaustive]`, so a pattern of one ends with `..`. What a test makes
     of them comes of the new `ConstructorCall::new`, `FilterCall::new`, `FunctionCall::new`, `IndexConstraint::new`,
     `IndexQuestion::new`, and `OrderTerm::new`, and the counters of their `Default`.
+  - A table that stands around another one lends its `FilterCall` on by the new `FilterCall::reborrow`, so a field of a
+    later version goes with it.
   - `ConstraintOperator`, `ConstraintSubject`, `DeclarationError`, and `RowsWanted` are `#[non_exhaustive]` too, so a
     `match` over one needs an arm for the rest.
 
