@@ -1,17 +1,15 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { FAILING } from '../../planner/sql-parts.mjs';
+import { buildNumbers, FAILING } from '../../planner/sql-parts.mjs';
 
 // The rows and the plans of queries that stand behind FROM: as a routine that gives its rows one at a time, as a table
 // that is filled before its loop, and as a table that is filled anew for each row around it.
 
 const setup = [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c TEXT COLLATE NOCASE, r REAL)',
-  `WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM s WHERE n < 30)
-    INSERT INTO t SELECT n, n % 7, char(65 + n % 9 + n % 2 * 32), n FROM s`,
+  `${buildNumbers(30)} INSERT INTO t SELECT i, i % 7, char(65 + i % 9 + i % 2 * 32), i FROM n`,
   "INSERT INTO t VALUES (40, NULL, NULL, 2.5), (41, 3, 'b', NULL)",
   'CREATE TABLE u(x INT, y, z)',
-  `WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM s WHERE n < 25)
-    INSERT INTO u SELECT n % 5, n % 6, n FROM s`,
+  `${buildNumbers(25)} INSERT INTO u SELECT i % 5, i % 6, i FROM n`,
   "INSERT INTO u VALUES (NULL, 1, 'e'), (3, NULL, x'00')",
   'CREATE INDEX u_x ON u(x)',
   'CREATE TABLE k(p TEXT, q INT, s, PRIMARY KEY(q DESC, p)) WITHOUT ROWID',

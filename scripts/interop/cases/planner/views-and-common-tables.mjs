@@ -1,13 +1,12 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { FAILING } from '../../planner/sql-parts.mjs';
+import { buildNumbers, FAILING } from '../../planner/sql-parts.mjs';
 
 // The rows and the plans of views and of common tables, whose rows a statement can read at several places: whether they
 // come one at a time or stand in a table, and which of the reads fills it.
 
 const setup = [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c TEXT COLLATE NOCASE)',
-  `WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM s WHERE n < 12)
-    INSERT INTO t SELECT n, n % 5, char(65 + n % 4 + n % 2 * 32) FROM s`,
+  `${buildNumbers(12)} INSERT INTO t SELECT i, i % 5, char(65 + i % 4 + i % 2 * 32) FROM n`,
   "INSERT INTO t VALUES (20, NULL, 'b'), (21, 3, NULL)",
   'CREATE INDEX t_b ON t(b)',
   'CREATE TABLE i(k INT, x INT, n INT NOT NULL)',

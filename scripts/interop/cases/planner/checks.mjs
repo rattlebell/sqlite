@@ -6,6 +6,7 @@ import { loadDamagedFile, openDamagedFile, rewrite } from '../../planner/damaged
 import {
   findDifferences, openSession, startDatabase, toSessionPath, withoutPlans,
 } from '../../planner/sessions.mjs';
+import { buildNumbers } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 import { randomCheckCases } from './random-checks.mjs';
 
@@ -321,7 +322,7 @@ const topics = [
     setup: [
       'CREATE TABLE t(a, b)',
       'CREATE INDEX i ON t(a) WHERE a < 0',
-      'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 130) INSERT INTO t SELECT NULL, i FROM n',
+      `${buildNumbers(130)} INSERT INTO t SELECT NULL, i FROM n`,
     ],
     damage: [rewrite('t', 'CREATE TABLE t(a NOT NULL, b)'), rewrite('i', 'CREATE INDEX i ON t(a)')],
     statements: [...checks, 'PRAGMA integrity_check(1000)', 'PRAGMA quick_check(130)', 'PRAGMA quick_check(129)'],

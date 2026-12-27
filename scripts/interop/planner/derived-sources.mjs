@@ -1,13 +1,16 @@
-import { isPicked, repeatByWeight } from '../random.mjs';
+import { isPicked, maybe, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
+import { writeCondition } from './conditions.mjs';
+import { writeExpression, writeLiteral } from './expressions.mjs';
 import { buildJoin, buildQueryOver, joinSources } from './joins.mjs';
 import { buildSource, nameSource } from './scopes.mjs';
-import { innerQueriesOver, writeQuery, writeValues } from './statements.mjs';
+import { innerQueriesOver, operators, writeCompoundOrder, writeQuery, writeValues } from './statements.mjs';
 import { buildJoinedTables } from './tables.mjs';
 
 // Queries made from a seed that read other queries behind FROM: over a table, over a join, over another such query, or
 // over a list of rows, and a join in parentheses, which SQLite takes for such a query too. Among the tables that they
 // read can be views and common tables, each as { name, columns, isQuery: true } in the place of a table of tables.mjs.
+// One that reads itself has isRecursion: true too.
 
 const resultNames = ['a', 'b', 'c d', 'x', 'y'];
 
@@ -64,6 +67,102 @@ const writeDefinition = (random, source, name, pickSource) =>
   return { table: { name: name, columns: names, isQuery: true }, head: head, query: query };
 };
 
+// The column of a recursion that counts its steps.
+const STEP_COLUMN = 'step';
+
+// The table once behind the FROM of a query of its own, alone or beside a table: { scope, written, step, mostSteps },
+// where step is the column that counts. Fewer steps are enough where each row can meet many.
+const joinOwnTable = (random, inner, table, pickSource) =>
+{
+  const place = random.pickFrom([0, 0, 1]);
+  const nameOwn = (source) => nameSource({ ...source, written: table.name, names: table.columns });
+  const pickBeside = (_, source) =>
+    (source.earlier.length === place ? nameOwn(source) : pickSource(random, source));
+
+  return isPicked(random, 3)
+    ? { ...nameOwn(inner), step: `${inner.alias}.${STEP_COLUMN}`, mostSteps: 5 }
+    : {
+      ...joinSources(random, { ...inner, sourceCount: 2 }, pickBeside),
+      step: `${inner.alias}${place + 1}.${STEP_COLUMN}`,
+      mostSteps: 2,
+    };
+};
+
+// As writeDefinition, for a common table that reads itself. The condition on its first column ends it, whatever else
+// its queries hold. That condition also makes an inner join of one whose rows sqlite3 loses, of which the README of
+// sqlite_planner tells under "A common table on the right side of an outer join".
+const writeRecursion = (random, { around = [], ...source }, name, pickSource) =>
+{
+  const names = pickNames(random);
+  const table = { name: name, columns: [STEP_COLUMN, ...names], isQuery: true, isRecursion: true };
+  const inner = { ...source, alias: `${source.alias}_`, around: around, earlier: [] };
+
+  // Few conditions beside those that are needed, since most of them leave no row to go on from.
+  const writeOver = ({ scope, written }, first, conditions) =>
+  {
+    const read = { ...scope, columns: [...scope.columns, ...around] };
+    const values = [first, ...names.map(() => writeExpression(random, read, 2))];
+    const others = isPicked(random, 4) ? [writeCondition(random, { scope: read })] : [];
+    const all = [...conditions, ...others];
+    const where = all.length === 0 ? '' : ` WHERE ${all.join(' AND ')}`;
+
+    return { distinct: maybe(random, 6, () => 'DISTINCT '), values: values, rest: ` FROM ${written}${where}` };
+  };
+  const writeRow = () =>
+    ({ distinct: '', values: ['0', ...names.map(() => writeLiteral(random, inner))], rest: '' });
+  const pickSetup = () =>
+    (isPicked(random, 2) ? writeRow() : writeOver(pickSource(random, inner), `${random.pickBelow(2)}`, []));
+  const pickStep = () =>
+  {
+    const { step, mostSteps, ...joined } = joinOwnTable(random, inner, table, pickSource);
+
+    return writeOver(joined, `${step} + 1`, [`${step} < ${1 + random.pickBelow(mostSteps)}`]);
+  };
+  const writeSelect = ({ distinct, values, rest }) => `SELECT ${distinct}${values.join(', ')}${rest}`;
+
+  // The ORDER BY knows the names of the first query alone.
+  const first = pickSetup();
+  const named = { ...first, values: first.values.map((value, i) => `${value} AS ${table.columns[i]}`) };
+  const operator = random.pickFrom(['UNION', 'UNION ALL']);
+  const setup = Array.from(
+    { length: random.pickBelow(3) },
+    () => ` ${random.pickFrom(operators)} ${writeSelect(pickSetup())}`,
+  );
+  const steps = Array.from(
+    { length: random.pickFrom([1, 1, 1, 2]) },
+    () => ` ${operator} ${writeSelect(pickStep())}`,
+  );
+  const scope = { statement: source.statement };
+  const order = maybe(random, 2, () => writeCompoundOrder(random, scope, table.columns));
+  // The rows of two recursions that meet would be millions.
+  const limit = source.tables.some((other) => other.isRecursion)
+    ? ` LIMIT ${random.pickFrom(rowLimits)}`
+    : maybe(random, 2, () => ` LIMIT ${random.pickFrom([...rowLimits, '-1', '-1 OFFSET 3'])}`);
+
+  return {
+    table: table,
+    head: isPicked(random, 2) ? `${name}(${table.columns.join(', ')})` : name,
+    query: `${writeSelect(named)}${setup.join('')}${steps.join('')}${order}${limit}`,
+  };
+};
+
+const rowLimits = ['0', '1', '5', '9', '20', '40', '7 OFFSET 2', '30 OFFSET 5'];
+
+// All rows of a common table, alone, beside a table, or each with a value that another read of it gives.
+const writePlainRead = (random, tables, { name }) =>
+{
+  const other = random.pickFrom(tables);
+
+  return random.pickFrom([
+    `SELECT * FROM ${name}`,
+    `SELECT * FROM ${name} ORDER BY 1 DESC, 2`,
+    `SELECT s1.*, s2.${other.columns[0]} FROM ${name} AS s1 JOIN ${other.name} AS s2`,
+    `SELECT s1.* FROM ${other.name} AS s2 LEFT JOIN ${name} AS s1 WHERE s1.${STEP_COLUMN} >= 0`,
+    `SELECT *, (SELECT count(*) FROM ${name} AS s2 WHERE s2.${STEP_COLUMN} <= s1.${STEP_COLUMN}) FROM ${name} AS s1`,
+    `SELECT * FROM ${other.name} WHERE ${other.columns[0]} NOT IN (SELECT ${STEP_COLUMN} FROM ${name})`,
+  ]);
+};
+
 const hints = ['', '', '', '', ' MATERIALIZED', ' NOT MATERIALIZED'];
 
 // As many common tables as wanted in front of a query, each of which can read those before it: { written, tables },
@@ -75,8 +174,9 @@ const writeCommonTables = (random, { tables, ...source }, count, pickSource) =>
 
   for (let i = 1; i <= count; i += 1)
   {
-    const { table, head, query } =
-      writeDefinition(random, { ...source, tables: known }, `${source.alias}c${i}`, pickSource);
+    const isRecursive = source.statement.takesRecursions && !isPicked(random, 4);
+    const write = isRecursive ? writeRecursion : writeDefinition;
+    const { table, head, query } = write(random, { ...source, tables: known }, `${source.alias}c${i}`, pickSource);
     definitions.push(`${head} AS${random.pickFrom(hints)} (${query})`);
     known = [...known, table, table, table];
   }
@@ -87,7 +187,8 @@ const writeCommonTables = (random, { tables, ...source }, count, pickSource) =>
 const buildQuery = (random, source, pickSource) =>
 {
   const names = pickNames(random);
-  const { written, tables } = writeCommonTables(random, source, isPicked(random, 8) ? 1 : 0, pickSource);
+  const share = source.statement.takesRecursions ? 3 : 8;
+  const { written, tables } = writeCommonTables(random, source, isPicked(random, share) ? 1 : 0, pickSource);
   const query = writeQueryOver(random, { ...source, tables: tables }, pickSource, names);
 
   return nameSource({ ...source, written: `(${written}${query})`, names: names });
@@ -118,7 +219,8 @@ const pickRead = (random, { tables, ...source }) =>
 
 const pickSourceBelow = (levels) => (random, { tables, ...source }) =>
 {
-  const isRead = levels === 0 || isPicked(random, 2);
+  const canRead = () => (source.statement.takesRecursions ? !isPicked(random, 4) : isPicked(random, 2));
+  const isRead = levels === 0 || canRead();
 
   return isRead
     ? pickRead(random, { ...source, tables: tables })
@@ -187,13 +289,22 @@ const buildViewsWith = (traits) => (random, encoding) =>
 const buildNamedQueryWith = (traits) => (random, database, encoding) =>
 {
   const statement = { ...traits, hasFault: !isPicked(random, 4) };
+  const fewest = traits.takesRecursions ? 1 : 0;
   const { written, tables } = writeCommonTables(random, {
     tables: database.tables,
     alias: '',
     encoding: encoding,
     statement: statement,
     writeInnerQuery: isPicked(random, 4) ? innerQueriesOver(database.tables, pickSource) : null,
-  }, random.pickBelow(4), pickSourceBelow(1));
+  }, fewest + random.pickBelow(4 - fewest), pickSourceBelow(1));
+
+  const recursion = tables.findLast((table) => table.isRecursion);
+
+  // The other queries leave a row in one case of six.
+  if (recursion !== undefined && isPicked(random, 2))
+  {
+    return encodeStatement(`${written}${writePlainRead(random, database.tables, recursion)}`);
+  }
 
   return encodeStatement(written) +
     random.pickFrom(queryKinds)(random, { ...database, tables: tables }, encoding, statement);
@@ -209,3 +320,10 @@ export const buildNamedQuery = buildNamedQueryWith({});
 const compounds = { takesCompounds: true };
 export const buildCompoundViews = buildViewsWith(compounds);
 export const buildCompoundQuery = buildNamedQueryWith(compounds);
+
+// The same, where most common tables read themselves. A view that fails takes each statement over it along, and most
+// leave few rows to go on from, so only every third database has any.
+const recursions = { takesRecursions: true };
+export const buildRecursiveViews = (random, encoding) =>
+  (isPicked(random, 3) ? buildViewsWith(recursions) : buildJoinedTables)(random, encoding);
+export const buildRecursiveQuery = buildNamedQueryWith(recursions);

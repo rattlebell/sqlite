@@ -949,8 +949,8 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 323,361      | 17,481              |
-| unsupported | 0            | 2,274               |
+| passed      | 323,361      | 17,510              |
+| unsupported | 0            | 2,245               |
 | left out    | 0            | 29,017              |
 
 - **Failed:** three records. The lists in `scripts/public-tests/known-failures/` name each one with the package it belongs
@@ -1001,8 +1001,8 @@ against SQLite 3.54.1 in Node 24.24.0.
 - **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
 - **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
   of a build at `-O3`, which `cargo-rattle build --release` of the compiler makes and bell has no option for.
-- A window and a recursive query are common too, but are not there yet, so nothing of them is measured. Neither is a
-  compound such as UNION, nor a query behind FROM.
+- A window is common too, but is not there yet. A query behind FROM, a compound such as UNION, and a recursive query
+  are, but nothing of them is measured.
 
 `scripts/benchmark.sh` measures all this again on x86-64 Linux, in about three minutes with the build, and
 `scripts/benchmark.sh join` one case by its name in `scripts/benchmark/cases.mjs`.
