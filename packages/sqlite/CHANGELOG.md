@@ -107,3 +107,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - A full disk, a database at its `max_page_count`, and a value that is too long take the whole transaction with them,
     unless the statement can write several rows and fail by itself. The transaction went on without the statement, also
     where the program had to take it for lost with SQLite.
+- make a connection as new for the next one who uses it
+  - `Connection::reset` rolls back, detaches, drops the temporary tables, takes back what a PRAGMA set, gives up a lock
+    that `locking_mode` kept, and sets the counters to 0. The page cache, the schemas, and the compiled statements stay.
+  - `Rows::is_read_only` tells whether the statement that runs changes no database.
