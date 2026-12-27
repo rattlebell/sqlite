@@ -40,7 +40,7 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
   - `ScalarForms::by_place` makes the form of a scalar function for each place of a schema and for a statement.
   - `FunctionRegistry::take_built_in` takes the built-in functions for other settings and leaves those of the
     application with their places.
-- write a text for sql and read one up to its nul
+- write a text for sql and read one up to its nul (#94)
   - `quoted_text` writes a text in single quotes for a statement of SQL or a message, beside `quoted_name`.
   - `c_text_of` reads any value as `c_text_argument` reads an argument: as a text in UTF-8 up to its first NUL.
 

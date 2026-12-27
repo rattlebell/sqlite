@@ -46,7 +46,7 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
     the header as it is.
 - leave the encoding open until the first table (#81)
   - `TextEncoding::number` is public: the number of the encoding in the header.
-- say whether a header names wal mode
+- say whether a header names wal mode (#94)
   - `DatabaseHeader::names_wal_mode` tells it by the version to read, for whoever compared that with `FormatVersion`.
 
 ### Fixes

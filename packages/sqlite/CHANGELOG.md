@@ -66,7 +66,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - `ConstraintKind::Restrict` is a foreign key that `ON DELETE RESTRICT` or `ON UPDATE RESTRICT` keeps, which was
     `ConstraintKind::Trigger`, as a trigger that calls `RAISE`. Its code stays 1811.
   - `ConstraintKind` is `#[non_exhaustive]`, so a `match` over it needs an arm for the rest.
-- read the rows of a PRAGMA as a table
+- read the rows of a PRAGMA as a table (#94)
   - `SELECT name FROM pragma_table_info('book')` and its kin were `no such table`. There is one for each PRAGMA that
     SQLite has as a table, with the hidden columns `arg` and `schema`, also with a column of another table as its
     argument.

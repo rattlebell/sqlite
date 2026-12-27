@@ -36,7 +36,7 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
   - `PAGES_PER_QUESTION` is the number of pages between two calls of `goes_on`.
 - give the memory of a cache back (#74)
   - `Btree::release_cache` drops every page that the file has as it is.
-- tell the auto-vacuum of an empty database
+- tell the auto-vacuum of an empty database (#94)
   - `Btree::auto_vacuum` gives the mode of the header, while a database is empty the one it gets with the first write.
 
 ### Fixes
