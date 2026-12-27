@@ -309,7 +309,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   happens, because a commit of two needs a super-journal, which `sqlite_pager` does not write. What a savepoint takes
   back was no change. `VirtualUpdate`, `VirtualCreate`, `VirtualDestroy`, and `VirtualRename` name the database of their
   table, which counts as changed before the module hears of them, whatever that writes. It counts as before where a
-  table with constraint support refuses a row for a broken constraint before a program that it runs changes something. A
+  table with constraint support refuses a row for a broken constraint before it changed anything. The machine knows of
+  what the programs of the table change, and `HostStatement::note_held_change` tells it of what the table holds back. A
   database of `attach_copy` does not count here, and is committed first: until the commit of the one it was copied from,
   nobody misses it.
 - A commit writes the durable database that changed first, then the durable ones of which it holds the lock alone, then
