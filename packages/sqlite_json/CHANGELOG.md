@@ -7,8 +7,8 @@ What changed for a user of `rattlebell__sqlite_json` in each release, the newest
 ### Breaking changes
 
 - build on `rattlebell__sqlite_vm` 0.3.0 and `rattlebell__sqlite_functions` 0.3.0 (#24)
-  - The `text` of the `CallError` a function or a table fails with is an `Option<String>`, and `CallError::message`
-    gives what to show.
+  - `CallError::text` of the error a function or a table fails with is a method that gives an `Option`, and
+    `CallError::message` gives what to show.
 
 ### Fixes
 
