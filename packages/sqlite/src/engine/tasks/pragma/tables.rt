@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! The PRAGMAs as tables, each under its name behind `pragma_`. Such a table runs the PRAGMA within the statement that
+//! reads it and gives its rows, so it says what the PRAGMA says. The second half of `pragma.c`.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_functions::{c_text_of, quoted_text, text_value};
+use rattlebell__sqlite_vm::{
+    CallError, ColumnDeclaration, ColumnUse, Comparison, ConnectedTable, ConstraintOperator, ConstructorCall, Creation,
+    FilterCall, HostStatement, IndexPlan, IndexQuestion, Module, PlannedArgument, StatementId, Step, SubtypedValue,
+    Table, TableDeclaration, TableScan, TextSettings,
+};
+
+use crate::engine::tasks::pragma::find_pragma;
+
+/// What the name of each table begins with, in whatever case that is written.
+const PREFIX: &str = "pragma_";
+
+/// What `pragmaVtabBestIndex` counts for a PRAGMA that gets its argument, and for one that lacks it, which any other
+/// plan is better than.
+const ROWS_WITH_ARGUMENT: i64 = 20;
+const ROWS_WITHOUT_ARGUMENT: i64 = 2_147_483_647;
+
+/// The module of one PRAGMA, and its table. `PragmaVtab` in `pragma.c`.
+#[derive(Clone)]
+pub(crate) struct PragmaTable {
+    /// As the text writes it that names it first.
+    name: String,
+    pragma: &'static str,
+    /// The columns of the rows of the PRAGMA, which the hidden ones stand behind.
+    columns: Vec<&'static str>,
+    hidden: &'static [HiddenColumn],
+}
+
+/// What a hidden column gives the PRAGMA, in the order in which they stand.
+#[derive(Clone, Copy, core::cmp::PartialEq)]
+pub(crate) enum HiddenColumn {
+    /// Its value, `arg`.
+    Argument,
+    /// The database before the dot, `schema`.
+    Schema,
+}
+
+impl PragmaTable {
+    /// The one that a text means by `name`, or `None` where no PRAGMA is a table under it. `sqlite3PragmaVtabRegister`.
+    pub(crate) fn find(name: &str) -> Option<PragmaTable> {
+        let (prefix, pragma) = name.split_at_checked(PREFIX.len())?;
+        if !prefix.eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        let pragma = find_pragma(pragma.as_bytes())?;
+        let hidden = pragma.hidden?;
+        Some(PragmaTable { name: String::from(name), pragma: pragma.name, columns: pragma.columns, hidden })
+    }
+}
+
+impl Module for PragmaTable {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// As `pragmaVtabConnect`.
+    fn connect(&self, _: &ConstructorCall<'_>, _: &mut dyn HostStatement) -> Result<ConnectedTable, CallError> {
+        let told = self.columns.iter().map(|name| ColumnDeclaration::new(*name));
+        let hidden = self.hidden.iter().map(|hidden| {
+            let name = match hidden {
+                HiddenColumn::Argument => "arg",
+                HiddenColumn::Schema => "schema",
+            };
+            ColumnDeclaration { is_hidden: true, ..ColumnDeclaration::new(name) }
+        });
+        let declaration = TableDeclaration::new(told.chain(hidden).collect())?;
+        Ok(ConnectedTable::new(Arc::new(self.clone()), declaration)?)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Never
+    }
+}
+
+impl Table for PragmaTable {
+    /// As `pragmaVtabBestIndex`: a hidden column whose value is known later is no plan, so that the table which gives
+    /// the value is read before. The second one is given beside the first alone, and without that it is a condition like
+    /// any other.
+    fn best_index(&self, question: &IndexQuestion) -> Result<Option<IndexPlan>, CallError> {
+        if self.hidden.is_empty() {
+            return Ok(Some(IndexPlan { cost: 1.0, ..IndexPlan::default() }));
+        }
+        let first = self.columns.len();
+        let mut given = Vec::with_capacity(self.hidden.len());
+        for column in first..first + self.hidden.len() {
+            let mut place = None;
+            for constraint in question.constraints_on(column) {
+                if constraint.operator != ConstraintOperator::Compares(Comparison::Equal) {
+                    continue;
+                }
+                if !constraint.is_usable {
+                    return Ok(None);
+                }
+                place = Some(constraint.place);
+            }
+            given.push(place);
+        }
+        if given.first().is_none_or(Option::is_none) {
+            let rows = ROWS_WITHOUT_ARGUMENT;
+            return Ok(Some(IndexPlan { cost: rows as f64, rows, ..IndexPlan::default() }));
+        }
+        let planned = |constraint| PlannedArgument { constraint, is_checked: true, takes_list: false };
+        let (arguments, rows) = (given.into_iter().flatten().map(planned).collect(), ROWS_WITH_ARGUMENT);
+        Ok(Some(IndexPlan { arguments, cost: rows as f64, rows, ..IndexPlan::default() }))
+    }
+
+    fn open(&self, _: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
+        Ok(Box::new(PragmaScan { table: self.clone(), arguments: Vec::new(), statement: None, rowid: 0 }))
+    }
+}
+
+/// `PragmaVtabCursor` in `pragma.c`.
+struct PragmaScan {
+    table: PragmaTable,
+    /// What the first of the hidden columns got, in UTF-8. NULL counts as nothing.
+    arguments: Vec<Option<String>>,
+    /// The PRAGMA, up to its last row.
+    statement: Option<StatementId>,
+    rowid: i64,
+}
+
+impl PragmaScan {
+    /// Goes to the next row of the PRAGMA, and forgets that behind its last one.
+    fn advance(&mut self, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        let Some(statement) = self.statement else { return Ok(false) };
+        self.rowid += 1;
+        if host.step(statement)? == Step::Row {
+            return Ok(true);
+        }
+        self.statement = None;
+        host.finalize(statement)?;
+        Ok(false)
+    }
+
+    fn given(&self, hidden: HiddenColumn) -> Option<&str> {
+        let place = self.table.hidden.iter().position(|known| *known == hidden)?;
+        self.arguments.get(place)?.as_deref()
+    }
+}
+
+impl TableScan for PragmaScan {
+    /// As `pragmaVtabFilter`. The text of the PRAGMA goes through the parser as any other: a number stands in it as it
+    /// is, and everything else in quotes.
+    fn filter(&mut self, call: &mut FilterCall<'_>, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        self.rowid = 0;
+        if let Some(statement) = self.statement.take() {
+            host.finalize(statement)?;
+        }
+        let encoding = host.context().encoding;
+        self.arguments = call.arguments.iter().map(|given| text_of(&given.value, encoding)).collect();
+        let is_number = matches!(
+            call.arguments.first().map(|given| &given.value),
+            Some(Value::Integer(_) | Value::Real(_))
+        );
+        let mut sql = String::from("PRAGMA ");
+        if let Some(schema) = self.given(HiddenColumn::Schema) {
+            // The message that refuses a name shows it so.
+            sql.push_str(&quoted_text(schema));
+            sql.push('.');
+        }
+        sql.push_str(self.table.pragma);
+        if let Some(argument) = self.given(HiddenColumn::Argument) {
+            sql.push('=');
+            sql.push_str(&if is_number { Cow::Borrowed(argument) } else { Cow::Owned(quoted_text(argument)) });
+        }
+        self.statement = Some(host.prepare_sql(&sql, TextSettings::default(), Vec::new())?);
+        self.advance(host)
+    }
+
+    fn next(&mut self, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        self.advance(host)
+    }
+
+    /// As `pragmaVtabColumn`.
+    fn column(
+        &mut self,
+        column: usize,
+        _: ColumnUse,
+        host: &mut dyn HostStatement,
+    ) -> Result<SubtypedValue, CallError> {
+        if let Some(place) = column.checked_sub(self.table.columns.len()) {
+            return match self.arguments.get(place) {
+                Some(Some(given)) => text_value(Cow::Borrowed(given.as_bytes()), &host.context()),
+                _ => Ok(Value::Null.into()),
+            };
+        }
+        let row = self.statement.and_then(|statement| host.row(statement));
+        Ok(row.and_then(|row| row.get(column)).map_or(Value::Null, |value| value.to_value()).into())
+    }
+
+    fn rowid(&mut self, _: &mut dyn HostStatement) -> Result<i64, CallError> {
+        Ok(self.rowid)
+    }
+}
+
+/// What a hidden column got, or `None` for NULL. What is no UTF-8 in it names nothing that a schema has.
+fn text_of(value: &Value, encoding: TextEncoding) -> Option<String> {
+    Some(String::from_utf8_lossy(&c_text_of(value.as_value_ref(), encoding)?).into_owned())
+}

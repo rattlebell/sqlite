@@ -2,6 +2,7 @@
 
 //! From a text to what the engine runs, for the program and for the SQL that a virtual table runs.
 
+use std::lang::rust::native::sync::{Mutex, MutexGuard};
 use std::lang::rust::native::{Eq, PartialEq};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,12 +24,14 @@ use rattlebell__sqlite_vm::{
 use crate::core::column::Column;
 use crate::core::parameter_slots::encode_slots;
 use crate::core::row_budget::RowBudget;
+use crate::engine::connected::ConnectedDatabases;
 use crate::engine::deep_stack::{DeepStack, Stack, SteppedStack};
+use crate::engine::lock_wait::LockWait;
 use crate::engine::own_programs::{NestedRunner, RunProgram};
 use crate::engine::questions::Refusal;
 use crate::engine::schemas::{spend_schema_row, Reread, SchemaReading, Schemas};
 use crate::engine::state::{CompileFailure, CompilerState, HeldState, TextOrigin};
-use crate::engine::tasks::Task;
+use crate::engine::tasks::{PragmaReading, Rows, Task};
 use crate::flags::Flag;
 
 /// A text that was compiled: what the statement at its start does, and what a program asks of it before it runs.
@@ -92,6 +95,10 @@ pub(crate) enum Work {
 /// while a program runs: that can call a virtual table, whose SQL comes back here.
 pub(crate) struct Compiler {
     schemas: Schemas,
+    /// Where each database is and how it is used.
+    databases: Mutex<ConnectedDatabases>,
+    /// Every database waits by it.
+    lock_wait: LockWait,
     stepped_stack: SteppedStack,
     /// Whether the connection runs something for itself, whose texts no authorizer hears of.
     is_unheard: AtomicBool,
@@ -181,10 +188,26 @@ impl Compiled {
 }
 
 impl Compiler {
-    /// For a connection that begins with `state`.
-    pub(crate) fn new(state: CompilerState) -> Compiler {
-        let (schemas, stepped_stack) = (Schemas::new(state), SteppedStack::default());
-        Compiler { schemas, stepped_stack, is_unheard: AtomicBool::new(false) }
+    /// For a connection that begins with `state` and these databases.
+    pub(crate) fn new(state: CompilerState, databases: ConnectedDatabases, lock_wait: LockWait) -> Compiler {
+        Compiler {
+            schemas: Schemas::new(state),
+            databases: Mutex::new(databases),
+            lock_wait,
+            stepped_stack: SteppedStack::default(),
+            is_unheard: AtomicBool::new(false),
+        }
+    }
+
+    /// Where each database is and how it is used, for one look or one change. A program that runs while somebody holds
+    /// it would wait for it forever, so nobody keeps it.
+    pub(crate) fn databases(&self) -> MutexGuard<'_, ConnectedDatabases> {
+        self.databases.lock()
+    }
+
+    /// How a call waits for the locks of others.
+    pub(crate) fn lock_wait(&self) -> &LockWait {
+        &self.lock_wait
     }
 
     /// What the machine is stepped on, for the schemas that a statement has read as it changes them.
@@ -203,10 +226,12 @@ impl Compiler {
     }
 
     /// Reads every schema that is noted as old, and the statistics of those that were read. The first failure to read
-    /// a schema is the answer.
+    /// a schema is the answer. Within a statement the statistics wait, since a plan without them gives the same rows.
     pub(crate) fn read_old(&self, runner: &mut dyn RunProgram) -> Result<(), CompileFailure> {
         let read = self.schemas.read_old(runner);
-        self.read_statistics(runner);
+        if !runner.is_within_statement() {
+            self.read_statistics(runner);
+        }
         read
     }
 
@@ -262,8 +287,10 @@ impl Compiler {
         }
         let Reread { is_any_outdated, other_encoding } = self.schemas.read_outdated_in_reach(runner)?;
         if is_any_outdated {
-            // Else the first run of a text would compile it once more for them.
-            self.read_statistics(runner);
+            if !runner.is_within_statement() {
+                // Else the first run of a text would compile it once more for them.
+                self.read_statistics(runner);
+            }
             answer = ask(runner);
         }
         match (answer, other_encoding) {
@@ -284,6 +311,24 @@ impl Compiler {
         } else {
             self.schemas.ask(origin, Refusal::Fails, runner, question)
         }
+    }
+
+    /// Runs a statement that the connection writes for itself over one database to its end, and answers what it was
+    /// compiled to and its rows. No other database is looked at for it, whose lock can be that of somebody else.
+    pub(crate) fn run_own_statement(
+        &self,
+        text: &str,
+        database: DatabaseId,
+        runner: &mut dyn RunProgram,
+    ) -> Result<(Arc<Compiled>, Rows), CompileFailure> {
+        self.schemas.try_under_new(&[database], runner, |runner| {
+            let compiled = self.compile(text, &[], TextOrigin::Connection, runner)?;
+            let Work::Program(program) = &compiled.work else {
+                return Err(CallError::failed("the connection runs a program for itself alone").into());
+            };
+            let rows = runner.run_as_statement(Arc::clone(program), compiled.encoding)?;
+            Ok((compiled, rows))
+        })
     }
 
     /// What `job` gives, during which no authorizer hears of a text that is compiled: neither of one that the
@@ -318,12 +363,9 @@ impl Compiler {
             && !(self.schemas.has_unread(false) && compiled.rests_on_schemas(self.schemas.is_encoding_known()))
     }
 
-    /// Reads what ANALYZE wrote into the databases whose schema was read, as far as that can be read. Within a statement
-    /// they wait, since a failure behind a row would end the statement around. `sqlite3AnalysisLoad` in `analyze.c`.
-    fn read_statistics(&self, runner: &mut dyn RunProgram) {
-        if runner.is_within_statement() {
-            return;
-        }
+    /// Reads what ANALYZE wrote into the databases whose schema was read, as far as that can be read, for whoever asks
+    /// for the statistics themselves also within a statement. `sqlite3AnalysisLoad` in `analyze.c`.
+    pub(crate) fn read_statistics(&self, runner: &mut dyn RunProgram) {
         for database in self.schemas.take_without_statistics() {
             let state = self.state();
             let Some(schema) = state.catalog.schema(database) else { continue };
@@ -336,13 +378,20 @@ impl Compiler {
 
     /// The rows of a query over the statistics up to where it fails, if it does. No schema is read again for it, and no
     /// authorizer hears of it, as `init.busy` has it in `sqlite3InitOne`.
+    ///
+    /// Within a statement a failure behind a row would end that. So the rows are sorted there, for which all are read
+    /// before the first one comes, and one that cannot be read leaves none.
     fn fetch_statistics(
         &self,
         query: &Text,
         budget: &mut RowBudget,
         runner: &mut dyn RunProgram,
     ) -> Vec<Vec<Value>> {
-        let query = query.to_string();
+        let mut query = query.to_string();
+        if runner.is_within_statement() {
+            // The plus keeps the planner from taking the rows in that order as they stand.
+            query.push_str(" ORDER BY +rowid");
+        }
         let compiled = self.schemas.look(TextOrigin::Connection, runner.stack(), |state, environment, deep| {
             compile_text(&query, &[], state, environment, deep)
         });
@@ -369,7 +418,16 @@ impl SqlCompiler for Compiler {
         // The table gives the values later and keeps the program for others, and one made without any is right for all.
         match &Compiler::compile(self, sql, &[], TextOrigin::Nested(settings), &mut runner)?.work {
             Work::Program(program) => Ok(Arc::clone(program)),
-            Work::Task(_) => Err(CallError::failed("a statement about the connection runs in no other statement")),
+            Work::Task(task) => {
+                let rows = task.plan_rows(&mut PragmaReading { runner: &mut runner, compiler: self })?;
+                let Some(program) = rows else {
+                    return Err(CallError::failed("a statement about the connection runs in no other statement"));
+                };
+                if program.instruction_count() > self.state().limits.program_instructions {
+                    return Err(CompileFailure::ProgramTooLarge.into());
+                }
+                Ok(program)
+            }
             Work::Nothing => Err(CallError::failed("the text that runs in a statement holds none")),
         }
     }

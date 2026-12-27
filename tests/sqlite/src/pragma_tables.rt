@@ -1,0 +1,284 @@
+//! The PRAGMAs that a statement reads as tables, as far as only a program sees it: what its authorizer hears, what a
+//! prepared statement knows, and what bounds the PRAGMA behind the table. `cases/connection/pragma-tables.mjs` of
+//! `scripts/interop/` holds the rows against SQLite.
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use rattlebell__sqlite::{Authorization, Connection, Error, ErrorKind, Limits, MemoryVfs, OpenMode, Settings};
+use sqlite_test_support::files::{plant_file, read_file};
+
+use crate::definitions::authorizer::hear;
+use crate::support::{
+    connect, connect_to, connect_to_file, failure, locked, names, open_with_access, plant_free_page_count, rows,
+    settings_over, shown, two_connections, PATH,
+};
+
+pub fn run() {
+    the_example_of_the_readme();
+    the_pragma_behind_a_table_is_heard();
+    the_authorizer_can_refuse_the_pragma();
+    a_statement_over_a_table_only_reads();
+    a_prepared_statement_follows_the_schema();
+    a_damaged_database_is_refused_first();
+    the_limits_bound_the_pragma();
+    optimize_writes_as_a_statement_alone();
+    damaged_statistics_end_no_statement();
+    what_a_file_says_is_read_from_it();
+    a_new_name_is_found_beside_a_lock();
+}
+
+const SHOP: &str = "CREATE TABLE book(title TEXT PRIMARY KEY, author REFERENCES author); \
+    CREATE TABLE author(name TEXT PRIMARY KEY, born INTEGER); INSERT INTO book VALUES('Emma', 1)";
+
+/// The table, the name, and the type of each column in the database.
+fn describe_columns(connection: &Connection) -> Result<Vec<(String, String, String)>, Error> {
+    let mut columns = Vec::new();
+    let sql = "SELECT m.name AS owner, c.name, c.type FROM sqlite_schema AS m, pragma_table_info(m.name) AS c \
+        WHERE m.type = 'table'";
+    for row in connection.query(sql, ())? {
+        columns.push((row.get("owner")?, row.get("name")?, row.get("type")?));
+    }
+    Ok(columns)
+}
+
+fn the_example_of_the_readme() {
+    let expected = [
+        ("book", "title", "TEXT"),
+        ("book", "author", ""),
+        ("author", "name", "TEXT"),
+        ("author", "born", "INTEGER"),
+    ];
+    let expected = expected.map(|(owner, name, kind)| (String::from(owner), String::from(name), String::from(kind)));
+    assert_eq!(describe_columns(&connect_to(SHOP)), Ok(expected.to_vec()));
+}
+
+/// As the shell of SQLite tells it under `.auth on`: the PRAGMA is asked for as the statement runs, for each argument.
+fn the_pragma_behind_a_table_is_heard() {
+    let connection = connect_to(SHOP);
+    let heard = hear(&connection, &[]);
+    let statement = connection.prepare("SELECT name FROM pragma_table_info('book')").unwrap();
+    let prepared = ["SELECT NULL NULL NULL NULL", "READ 'pragma_table_info' 'name' 'main' NULL"];
+    assert_eq!(heard.take_heard(), prepared);
+    statement.query(()).unwrap();
+    assert_eq!(heard.take_heard(), ["PRAGMA 'table_info' 'book' NULL NULL"]);
+
+    connection.query("SELECT rowid FROM pragma_foreign_key_check('book', 'main')", ()).unwrap();
+    assert_eq!(heard.take_heard(), [
+        "SELECT NULL NULL NULL NULL",
+        "READ 'pragma_foreign_key_check' 'rowid' 'main' NULL",
+        "PRAGMA 'foreign_key_check' 'book' 'main' NULL",
+    ]);
+
+    let join = "SELECT m.name FROM sqlite_schema AS m, pragma_index_list(m.name) AS i WHERE m.type = 'table'";
+    connection.query(join, ()).unwrap();
+    let asked: Vec<String> = heard.take_heard().into_iter().filter(|line| line.starts_with("PRAGMA")).collect();
+    assert_eq!(asked, ["PRAGMA 'index_list' 'book' NULL NULL", "PRAGMA 'index_list' 'author' NULL NULL"]);
+}
+
+/// As SQLite, which prepares an empty statement for a PRAGMA that is left out.
+fn the_authorizer_can_refuse_the_pragma() {
+    let connection = connect_to(SHOP);
+    hear(&connection, &[
+        ("PRAGMA 'table_info' 'book' NULL NULL", Authorization::Deny),
+        ("PRAGMA 'table_info' 'author' NULL NULL", Authorization::Ignore),
+        ("READ 'pragma_foreign_keys' 'foreign_keys' 'main' NULL", Authorization::Deny),
+    ]);
+    let refused = failure(connection.query("SELECT name FROM pragma_table_info('book')", ()));
+    assert_eq!(refused, (ErrorKind::Unauthorized, 23, String::from("not authorized")));
+    assert!(rows(&connection, "SELECT name FROM pragma_table_info('author')").is_empty());
+    let refused = failure(connection.query("SELECT * FROM pragma_foreign_keys", ()));
+    let message = String::from("access to pragma_foreign_keys.foreign_keys is prohibited");
+    assert_eq!(refused, (ErrorKind::Unauthorized, 23, message));
+}
+
+fn a_statement_over_a_table_only_reads() {
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script(SHOP).unwrap();
+    let connection = open_with_access(&files, PATH, OpenMode::ReadOnly).unwrap();
+    connection.execute("PRAGMA query_only = ON", ()).unwrap();
+    for (sql, columns, told) in [
+        ("SELECT * FROM pragma_table_info('author')", 6, 2),
+        ("SELECT *, arg, schema FROM pragma_foreign_key_check", 6, 1),
+        ("SELECT * FROM pragma_journal_mode", 1, 1),
+        ("SELECT * FROM pragma_max_page_count", 1, 1),
+        ("SELECT * FROM pragma_integrity_check", 1, 1),
+        ("SELECT * FROM pragma_optimize(-1)", 1, 1),
+    ] {
+        let statement = connection.prepare(sql).unwrap();
+        assert!(statement.is_read_only(), "{sql}");
+        assert_eq!(names(statement.columns()).len(), columns, "{sql}");
+        assert_eq!(statement.query(()).unwrap().len(), told, "{sql}");
+    }
+}
+
+/// As SQLite, whose statement prepares the PRAGMA with each run.
+fn a_prepared_statement_follows_the_schema() {
+    let files = MemoryVfs::new(1, 0);
+    let (one, other) = (connect(&files), connect(&files));
+    one.run_script(SHOP).unwrap();
+    let columns = other.prepare("SELECT name FROM pragma_table_info(?)").unwrap();
+    let every_column =
+        other.prepare("SELECT c.name FROM sqlite_schema AS m, pragma_table_info(m.name) AS c").unwrap();
+    let enforced = other.prepare("SELECT * FROM pragma_foreign_keys").unwrap();
+    assert_eq!(shown(columns.query(("author",)).unwrap()), ["name", "born"]);
+    assert_eq!(shown(enforced.query(()).unwrap()), ["0"]);
+
+    one.run_script("ALTER TABLE author ADD COLUMN died; CREATE TABLE sale(day)").unwrap();
+    assert_eq!(shown(columns.query(("author",)).unwrap()), ["name", "born", "died"]);
+    assert_eq!(shown(columns.query(("sale",)).unwrap()), ["day"]);
+    assert_eq!(shown(every_column.query(()).unwrap()), ["title", "author", "name", "born", "died", "day"]);
+
+    other.run_script("DROP TABLE author; PRAGMA foreign_keys = ON").unwrap();
+    assert!(columns.query(("author",)).unwrap().is_empty());
+    assert_eq!(shown(every_column.query(()).unwrap()), ["title", "author", "day"]);
+    assert_eq!(shown(enforced.query(()).unwrap()), ["1"]);
+
+    // A table that takes the name is the one that is meant from then on.
+    one.run_script("CREATE TABLE pragma_foreign_keys(a); INSERT INTO pragma_foreign_keys VALUES('own')").unwrap();
+    assert_eq!(shown(enforced.query(()).unwrap()), ["own"]);
+}
+
+/// Every such table counts as a use of the database, also one whose PRAGMA needs none.
+fn a_damaged_database_is_refused_first() {
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script(SHOP).unwrap();
+    plant_free_page_count(&files, PATH, 5);
+    let settings = Settings { checks_database: true, ..settings_over(Arc::new(files.clone())) };
+    let connection = Connection::open_with(settings).unwrap();
+    for sql in [
+        "SELECT * FROM pragma_table_info('book')",
+        "SELECT * FROM pragma_page_count",
+        "SELECT * FROM pragma_foreign_keys",
+        "SELECT * FROM pragma_quick_check",
+    ] {
+        let damaged = (ErrorKind::Corrupt, 11, String::from("database disk image is malformed"));
+        assert_eq!(failure(connection.query(sql, ())), damaged, "{sql}");
+    }
+    // What says where the damage is stays the statement.
+    assert_ne!(rows(&connection, "PRAGMA quick_check"), ["ok"]);
+}
+
+fn the_limits_bound_the_pragma() {
+    let connection = connect_to("CREATE TABLE t(a UNIQUE, b CHECK(b > 0))");
+    for number in 1..=1000 {
+        connection.execute("INSERT INTO t VALUES(?, ?)", (number, number)).unwrap();
+    }
+    let check = "SELECT * FROM pragma_integrity_check";
+    assert_eq!(rows(&connection, check), ["ok"]);
+    // The statement around takes a few instructions, and the check many for each row.
+    connection.set_limits(Limits { run_instructions: NonZeroU64::new(1000), ..Limits::default() }).unwrap();
+    assert_eq!(rows(&connection, "SELECT name FROM pragma_table_info('t')"), ["a", "b"]);
+    assert_eq!(failure(connection.query(check, ())), (ErrorKind::Interrupted, 9, String::from("interrupted")));
+
+    // The argument becomes a part of a text, which is no longer than any other.
+    connection.set_limits(Limits { statement_bytes: 1000, ..Limits::default() }).unwrap();
+    let columns = connection.prepare("SELECT name FROM pragma_table_info(?)").unwrap();
+    assert!(columns.query(("x".repeat(900),)).unwrap().is_empty());
+    assert_eq!(failure(columns.query(("x".repeat(1100),))).0, ErrorKind::TooLarge);
+}
+
+/// SQLite runs the ANALYZE within the SELECT, which here only the PRAGMA does.
+fn optimize_writes_as_a_statement_alone() {
+    let connection = connect_to("CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES(1), (2)");
+    let planned = rows(&connection, "PRAGMA optimize(-1)");
+    assert_eq!(planned, ["ANALYZE \"main\".\"t\""]);
+    assert_eq!(rows(&connection, "SELECT * FROM pragma_optimize(-1)"), planned);
+    for sql in ["SELECT * FROM pragma_optimize", "SELECT * FROM pragma_optimize(0x10002)"] {
+        assert_eq!(failure(connection.query(sql, ())).0, ErrorKind::Unsupported, "{sql}");
+    }
+    assert!(rows(&connection, "SELECT * FROM sqlite_schema WHERE name = 'sqlite_stat1'").is_empty());
+
+    connection.execute("PRAGMA optimize", ()).unwrap();
+    assert!(rows(&connection, "SELECT * FROM pragma_optimize(-1)").is_empty());
+    assert_eq!(rows(&connection, "SELECT stat FROM sqlite_stat1"), ["2 1"]);
+}
+
+/// The statistics that another connection wrote are read within the statement. A page of them that cannot be read, here
+/// one behind others that can, leaves the tables without any.
+fn damaged_statistics_end_no_statement() {
+    let (path, last) = ("/side.db", "the last row of the statistics");
+    let files = MemoryVfs::new(1, 0);
+    let (connection, other) = (connect(&files), connect_to_file(&files, path));
+    other.run_script("CREATE TABLE item(a UNIQUE); INSERT INTO item VALUES(1), (2)").unwrap();
+    connection.execute("ATTACH ? AS side", (path,)).unwrap();
+    let planned = ["ANALYZE \"side\".\"item\""];
+    assert_eq!(rows(&connection, "SELECT * FROM pragma_optimize(-1)"), planned);
+
+    other.execute("ANALYZE", ()).unwrap();
+    for text in ["x".repeat(3000), "y".repeat(3000), "z".repeat(3000), String::from(last)] {
+        other.execute("INSERT INTO sqlite_stat1 VALUES('none', ?, '1')", (text,)).unwrap();
+    }
+    let mut database = read_file(&files, path);
+    let place = database.windows(last.len()).position(|part| part == last.as_bytes()).unwrap();
+    database[place / 4096 * 4096] = 0xff;
+    plant_file(&files, path, &database);
+    let damaged = failure(connection.query("SELECT * FROM side.sqlite_stat1", ()));
+    assert_eq!(damaged, (ErrorKind::Corrupt, 11, String::from("database disk image is malformed")));
+
+    // Another look at the file, whose schema this connection has not read yet.
+    let connection = connect(&files);
+    connection.execute("ATTACH ? AS side", (path,)).unwrap();
+    other.execute("CREATE INDEX later ON item(a)", ()).unwrap();
+    assert_eq!(rows(&connection, "SELECT * FROM pragma_optimize(-1)"), planned);
+}
+
+/// SQLite answers what it last knew of the file. Here nobody is told what is no longer true, and beside an exclusive
+/// lock nothing can be told.
+fn what_a_file_says_is_read_from_it() {
+    let (_, one, other) = two_connections();
+    let ask = |name: &str| [format!("PRAGMA {name}"), format!("SELECT * FROM pragma_{name}")];
+    for (name, told) in [("page_size", "4096"), ("journal_mode", "delete"), ("auto_vacuum", "0")] {
+        for sql in ask(name) {
+            assert_eq!(rows(&other, &sql), [told], "{sql}");
+        }
+        one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+        for sql in ask(name) {
+            assert_eq!(failure(other.query(&sql, ())), locked(), "{sql}");
+        }
+        one.execute("COMMIT", ()).unwrap();
+        for sql in ask(name) {
+            assert_eq!(rows(&other, &sql), [told], "{sql}");
+        }
+    }
+    one.execute("PRAGMA journal_mode = WAL", ()).unwrap();
+    for sql in ask("journal_mode") {
+        assert_eq!(rows(&other, &sql), ["wal"], "{sql}");
+    }
+}
+
+/// SQLite answers by the schemas that it has read, so its first PRAGMA finds nothing of what another connection just
+/// made. Neither the name of a table in main nor one that nothing has needs the database that is locked.
+fn a_new_name_is_found_beside_a_lock() {
+    let path = "/side.db";
+    for (name, argument, told) in [
+        ("index_list", "late", 1),
+        ("index_info", "sqlite_autoindex_late_1", 1),
+        ("index_xinfo", "sqlite_autoindex_late_1", 2),
+        ("foreign_key_list", "late", 1),
+    ] {
+        for ask in [
+            |name: &str, argument: &str| format!("PRAGMA {name}({argument})"),
+            |name: &str, argument: &str| format!("SELECT * FROM pragma_{name}('{argument}')"),
+        ] {
+            let sql = ask(name, argument);
+            let files = MemoryVfs::new(1, 0);
+            let (one, side) = (connect(&files), connect_to_file(&files, path));
+            one.run_script("CREATE TABLE early(a)").unwrap();
+            side.run_script("CREATE TABLE item(a UNIQUE)").unwrap();
+            let connection = connect(&files);
+            connection.execute("ATTACH ? AS side", (path,)).unwrap();
+            assert_eq!(rows(&connection, "SELECT count(*) FROM early, side.item"), ["0"]);
+
+            one.execute("CREATE TABLE late(a UNIQUE REFERENCES early)", ()).unwrap();
+            side.execute("BEGIN EXCLUSIVE", ()).unwrap();
+            assert_eq!(connection.query(&sql, ()).unwrap().len(), told, "{sql}");
+            assert!(connection.query(&ask(name, "missing"), ()).unwrap().is_empty(), "{sql}");
+
+            // A name that went to another database is looked for again.
+            side.run_script("COMMIT; CREATE TABLE late(a UNIQUE REFERENCES early, b UNIQUE REFERENCES early)").unwrap();
+            one.execute("DROP TABLE late", ()).unwrap();
+            assert_eq!(connection.query(&sql, ()).unwrap().len(), if argument == "late" { 2 } else { told }, "{sql}");
+        }
+    }
+}
