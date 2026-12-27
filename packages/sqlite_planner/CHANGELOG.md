@@ -16,7 +16,7 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
   - A program names the table and the kind of each change of a row for the update hook of the machine.
 - tell the size of a table at its last ANALYZE (#74)
   - `Statistics::known_rows` gives how many rows a table had at its last ANALYZE.
-- leave every PRAGMA to the connection
+- leave every PRAGMA to the connection (#94)
   - `PRAGMA page_size` without a value is a `ConnectionTask::Pragma` as any other, where it was a `Program`. A
     `SqlCompiler` that runs the R-tree has to answer it within a statement, by the instruction `ReadDatabase` of
     `sqlite_vm`.

@@ -218,7 +218,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - In a row of VALUES behind the first one a constant call of one is `unknown function: affinity()`, and it is taken
     where SQLite does not compute it, as in `VALUES (1), (1 OR affinity(1))`.
   - The authorizer is asked for such a call before it is refused.
-- count a table without a CREATE as one of the main database
+- count a table without a CREATE as one of the main database (#94)
   - `PreparedStatement::databases` names the main database for a statement that reads a virtual table by the name of its
     module, so that it is prepared anew once a table of the schema takes that name. It named no database for it.
 - keep a temporary trigger behind the DETACH of the database of its table (#81)

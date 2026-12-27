@@ -100,10 +100,10 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `HostStatement` has the new method `note_held_change`. A module with constraint support that keeps changes back until
     the commit calls it before the first of them, and a layer around a host hands it on.
   - `Instruction::ClearTree` leaves an empty tree as it is, and changes no database there.
-- read every number of a database by one instruction
+- read every number of a database by one instruction (#94)
   - `Instruction::ReadDatabase` with a `DatabaseFact` takes the place of `ReadHeader` and `PageCount`:
     `DatabaseFact::Header(field)` is what `ReadHeader` read, and `DatabaseFact::PageCount` the number of the pages.
-- tell within a statement whether the temporary database is open, and the size of the pages of a database
+- tell within a statement whether the temporary database is open, and the size of the pages of a database (#94)
   - `HostStatement` has the new methods `has_temporary` and `known_geometry`, which one that stands around another one
     hands on. They answer as those of `Machine` do.
 
@@ -255,13 +255,13 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - end the scan of a virtual table before its last row (#89)
   - `Instruction::VirtualClose` ends it, for a program that changes the table behind the one row it looked for: a module
     can refuse a change while a scan stands on a row, as an R*Tree does.
-- read every number of a database by one instruction
+- read every number of a database by one instruction (#94)
   - `Instruction::ReadDatabase` also tells the size of a page, how many pages are free, the most that there may be, the
     version of the data, the mode of auto-vacuum, and whether there is a write-ahead log.
-- let a module look at the constraints on one of its columns
+- let a module look at the constraints on one of its columns (#94)
   - `IndexQuestion::constraints_on` gives those on one column, each with its place, its operator, and whether it is
     usable, for a module whose hidden columns are the arguments of its table.
-- say that a compiler does not take the SQL within a statement
+- say that a compiler does not take the SQL within a statement (#94)
   - `VmError::Unsupported` is for a `SqlCompiler` that lacks what SQLite has. Its code is 1, since SQLite has none for it.
 
 ### Fixes
