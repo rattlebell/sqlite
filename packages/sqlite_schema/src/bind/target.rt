@@ -69,6 +69,15 @@ pub(crate) struct WrittenPlace {
 }
 
 impl ChangeEvent<'_> {
+    /// The event of a trigger that waits for each change of this kind, whatever columns it names.
+    fn of_any_column(self) -> TriggerEvent {
+        match self {
+            ChangeEvent::Insert => TriggerEvent::Insert,
+            ChangeEvent::Update(_) => TriggerEvent::Update,
+            ChangeEvent::Delete => TriggerEvent::Delete,
+        }
+    }
+
     /// Whether a trigger for `event` runs. `checkColumnOverlap` in `trigger.c`.
     fn sets_off(self, event: &TriggerEvent) -> bool {
         match (self, event) {
@@ -191,6 +200,7 @@ impl<'a> Binder<'a> {
     ) -> Result<T, SchemaError> {
         let outer_text = self.text;
         let outer_reach = self.enter_with(with)?;
+        self.queries.change_clause = (!with.is_empty()).then_some(self.queries.clause_count);
         let outer_scopes = std::mem::replace(&mut self.scopes, vec![Scope::around_query()]);
         let bound = bind(self).and_then(|bound| self.end_late_faults().map(|_| bound));
         self.scopes = outer_scopes;
@@ -254,7 +264,11 @@ impl<'a> Binder<'a> {
         let source_name = written.source_name(self.shows_databases());
         let written = Some(written);
         let target = Target { written, source_name, triggers, ..Target::new(database, name, source) };
-        self.check_writable(&target, &located, event, is_returning)?;
+        if is_returning {
+            let changed = target.visible.table.clone();
+            self.row_work.returned_change = changed.map(|table| (table, event.of_any_column()));
+        }
+        self.check_writable(&target, &located, event)?;
         self.note_source_name(&target.as_source());
         self.mark_write(database);
         if let (StoredKind::Virtual(table), ChangeEvent::Update(_) | ChangeEvent::Delete) = (&target.kind, event) {
@@ -285,7 +299,6 @@ impl<'a> Binder<'a> {
         target: &Target<'a>,
         located: &Located<'a>,
         event: ChangeEvent<'_>,
-        is_returning: bool,
     ) -> Result<(), SchemaError> {
         let refuse = || Err(RowChangeFault::ReadOnlyTable { table: target.name.clone() }.into());
         if let StoredKind::Virtual(table) = &target.kind {
@@ -304,11 +317,24 @@ impl<'a> Binder<'a> {
             }
         }
         // RETURNING is a trigger for SQLite, and with it any other trigger of the view will do.
-        let is_changed = if is_returning { !target.triggers.is_empty() } else { !target.triggers_for(event).is_empty() };
+        let is_changed = if self.is_returned(target, event) {
+            !target.triggers.is_empty()
+        } else {
+            !target.triggers_for(event).is_empty()
+        };
         if target.view().is_some() && !is_changed {
             return Err(RowChangeFault::View { view: target.name.clone() }.into());
         }
         Ok(())
+    }
+
+    /// Whether SQLite finds the RETURNING of the statement among the triggers of a target. It also does so for a program
+    /// that changes the same view by the same event once more, where RETURNING then gives nothing.
+    fn is_returned(&self, target: &Target<'a>, event: ChangeEvent<'_>) -> bool {
+        match (&self.row_work.returned_change, &target.visible.table) {
+            (Some((returned, by)), Some(table)) => returned.is_same(table) && event.sets_off(by),
+            _ => false,
+        }
     }
 
     /// The triggers of a table or a view that may run at all. `triggersReallyExist` in `trigger.c`.
@@ -326,22 +352,28 @@ impl<'a> Binder<'a> {
         target: &Target<'a>,
         filter: Option<&'a Expression>,
     ) -> Result<(Option<BoundSelect>, Option<BoundExpression>), SchemaError> {
-        let query = match target.view() {
-            Some(view) => {
-                // From here on the view is the cause of every access.
-                self.text.cause = Cause::of(&view.name);
-                match self.bind_view_rows(target, view, filter) {
-                    Ok(query) => Some(query),
-                    // SQLite looks at the condition of the statement all the same.
-                    Err(fault) => {
-                        let behind: Vec<&'a Expression> = filter.into_iter().collect();
-                        return self.over_rows(target.scope(), |binder| Err(binder.last_fault_in(fault, &[&behind])));
-                    }
-                }
+        let Some(view) = target.view() else { return Ok((None, self.bind_filter(target.scope(), filter)?)) };
+        // From here on the view is the cause of every access.
+        self.text.cause = Cause::of(&view.name);
+        let query = match self.within_copy_of(filter, |binder| binder.bind_view_rows(target, view, filter)) {
+            Ok(query) => query,
+            // SQLite looks at the condition of the statement all the same.
+            Err(fault) => {
+                let behind: Vec<&'a Expression> = filter.into_iter().collect();
+                return self.over_rows(target.scope(), |binder| Err(binder.last_fault_in(fault, &[&behind])));
             }
-            None => None,
         };
-        Ok((query, self.bind_filter(target.scope(), filter)?))
+        let filter = self.within_copy_of(filter, |binder| binder.bind_filter(target.scope(), filter))?;
+        Ok((Some(query), filter))
+    }
+
+    /// Binds the condition of WHERE for a view, once for its query, which SQLite copies it for, and once for the rows
+    /// of that. The number of the made query comes behind those of the condition.
+    fn within_copy_of<T>(&mut self, filter: Option<&Expression>, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
+        match filter {
+            Some(filter) => self.within_copied_part(filter.span.start, bind),
+            None => bind(self),
+        }
     }
 
     /// What keeps a statement from reading the rows of its target, which only a view can have.

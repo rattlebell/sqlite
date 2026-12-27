@@ -6,14 +6,17 @@ use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
     AssignedValue, Authorization, BoundAssignment, BoundCore, BoundExpression, BoundExpressionKind, BoundForeignKey,
     BoundFrameBound, BoundReturning, BoundRowProgram, BoundSelect, BoundSourceKind, BoundStatement, BoundStep,
-    BoundUpdate, ChangeTarget, ColumnIndex, ImplicitDelete, InsertedRows, InsertedValue, PreparedStatement, RowEffects,
-    RowField, RowProgramOrigin, RowTrigger, UniqueKey, ValuePosition,
+    BoundSubquery, BoundUpdate, ChangeTarget, ColumnIndex, CommonTableUses, ImplicitDelete, InsertedRows,
+    InsertedValue, PreparedStatement, RowEffects, RowField, RowProgramOrigin, RowTrigger, UniqueKey, ValuePosition,
 };
 use rattlebell__sqlite_syntax::{ConflictAction, Limit};
 use rattlebell__sqlite_vm::{Affinity, DatabaseId};
 use sqlite_test_support::corpus::answers_of;
 
-use crate::support::{into_delete, into_insert, into_update, TestAuthorizer, TestConnection};
+use crate::support::{
+    first_query, into_delete, into_insert, into_update, queries_with_other_rows, read_query, TestAuthorizer,
+    TestConnection,
+};
 
 /// Tables with foreign keys and triggers between them, and one of a module.
 const LINKED: [&str; 11] = [
@@ -158,15 +161,18 @@ pub fn run() {
     check_answers();
     check_ignored_rowid();
     check_inserted_values();
+    check_uses_of_copies();
     check_upserts();
     check_assignments();
     check_unknown_defaults();
     check_returning();
+    check_reads_of_returned_table();
     check_views();
     check_view_types();
     check_view_filters();
     check_triggers();
     check_trigger_conditions();
+    check_descent_of_programs();
     check_unread_order();
     check_joined_rows_in_triggers();
     check_compounds_of_changed_rows();
@@ -276,9 +282,9 @@ pub fn check_ignored_rowid() {
 /// The number that the last assignment to the rowid gives, which is the one that counts.
 fn assigned_rowid(update: &BoundUpdate) -> Option<i64> {
     let last = update.assignments.iter().rfind(|assignment| assignment.columns.contains(&Some(RowField::Rowid)))?;
-    match given_value(last).kind {
-        BoundExpressionKind::Literal(Value::Integer(number)) => Some(number),
-        ref other => panic!("no number: {:?}", other),
+    match last.expression().map(|value| &value.kind) {
+        Some(BoundExpressionKind::Literal(Value::Integer(number))) => Some(*number),
+        other => panic!("no number: {:?}", other),
     }
 }
 
@@ -330,6 +336,52 @@ fn check_inserted_values() {
         panic!("no query");
     };
     assert!(matches!(&rows.first, BoundCore::Values { rows, .. } if rows.len() == 2));
+
+    // Whether the values come in the order of the columns.
+    for (columns, is_in_order) in [
+        ("t", true),
+        ("t(a, b, c)", true),
+        ("t(a, c)", false),
+        ("t(a, b)", true),
+        ("t(b, a)", false),
+        ("t(b, c, rowid)", false),
+        ("g(a)", true),
+        // Each value has to stand at the place of its column, so a generated one in between is in the way.
+        ("g(a, c)", false),
+    ] {
+        let count = if columns == "t" { 3 } else { columns.matches(',').count() + 1 };
+        let statement = format!("INSERT INTO {} SELECT {}", columns, vec!["1"; count].join(", "));
+        assert_eq!(connection.insert(&statement).is_in_order, is_in_order, "{}", statement);
+    }
+}
+
+/// What the copies that SQLite makes of a clause and of RETURNING read of the tables in front, each by itself.
+fn check_uses_of_copies() {
+    let connection = TestConnection::with_schema(&["CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)"]);
+    let prepared = connection.prepared(
+        "WITH once AS (SELECT 1 AS n), often AS (SELECT 2 AS n) \
+         INSERT INTO t SELECT n, (SELECT n FROM often) FROM once WHERE 1 \
+         ON CONFLICT DO UPDATE SET b = (SELECT n FROM often) + (SELECT max(x.n) FROM often AS x, often AS y) \
+         RETURNING (SELECT n FROM often)",
+    );
+    // The query of the INSERT reads each of them once, and its counts have nothing of the copies.
+    let tables = prepared.common_tables.iter();
+    let tables: Vec<_> = tables.map(|table| (table.use_count, table.is_of_change)).collect();
+    assert_eq!(tables, [(1, true), (1, true)]);
+    let insert = into_insert(prepared.kind.clone());
+    let counts = |uses: &[CommonTableUses]| uses.iter().map(|uses| uses.count).collect::<Vec<_>>();
+    let update = insert.upserts[0].update.as_ref();
+    assert_eq!(update.map(|update| counts(&update.common_tables)), Some(vec![3]));
+    // Once for the name of the result, and once for its value.
+    let returning = insert.returning.as_ref();
+    assert_eq!(returning.map(|returning| counts(&returning.common_tables)), Some(vec![2]));
+
+    // Beside a FROM a list of columns has its query twice, of which SQLite computes one.
+    for (assignment, expected) in [("(a, b) = (SELECT n, n FROM c)", 2), ("b = (SELECT n FROM c)", 1)] {
+        let statement = format!("WITH c AS (SELECT 1 AS n) UPDATE t SET {} FROM (SELECT 2)", assignment);
+        let tables = connection.prepared(&statement).common_tables;
+        assert_eq!(tables.iter().map(|table| table.use_count).collect::<Vec<_>>(), [expected], "{}", statement);
+    }
 }
 
 fn check_upserts() {
@@ -380,6 +432,12 @@ fn check_assignments() {
     ] {
         assert_eq!(shown_columns(&connection.update(statement).assignments), expected, "{}", statement);
     }
+    // A column in parentheses is a list, which a query gives its values to as a row.
+    for (assignment, is_of_row) in [("(b) = (SELECT 1)", true), ("b = (SELECT 1)", false), ("(b) = 1", false)] {
+        let update = connection.update(&format!("UPDATE t SET {}", assignment));
+        let found = matches!(&update.assignments[0].value, AssignedValue::OfRow(_));
+        assert_eq!(found, is_of_row, "{}", assignment);
+    }
 
     // SQLite joins the target with what stands behind FROM as one source.
     for (statement, expected) in [
@@ -396,7 +454,7 @@ fn check_assignments() {
     assert!(matches!(update.filter.map(|filter| filter.kind), Some(BoundExpressionKind::NullTest { .. })));
     let update = connection.update("UPDATE t SET b = t.a IS NULL FROM u WHERE t.a IS NULL");
     assert!(update.filter.is_some_and(|filter| filter.decides_nothing));
-    assert!(is_null_test(given_value(&update.assignments[0])));
+    assert!(update.assignments[0].expression().is_some_and(is_null_test));
     let delete = connection.delete("DELETE FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a IS NULL)");
     assert_eq!(delete.filter.as_ref().map(holds_null_test), Some(true));
 }
@@ -452,17 +510,6 @@ fn check_returning() {
     assert_eq!(names(update.returning), ["b"]);
     assert!(connection.delete("DELETE FROM t").returning.is_none());
 
-    // A query over the table itself sees every change so far, so its value is no constant.
-    for (target, table, is_correlated) in [("t", "t", true), ("t", "u", false), ("Vt", "vt", true), ("vt", "t", false)] {
-        let statement = format!("INSERT INTO {} DEFAULT VALUES RETURNING (SELECT count(*) FROM {})", target, table);
-        let results = connection.insert(&statement).returning.map(|returning| returning.results);
-        let results = results.unwrap_or_default();
-        let BoundExpressionKind::Subquery(query) = &results[0].kind else {
-            panic!("{:?}", results);
-        };
-        assert_eq!(query.is_correlated, is_correlated, "{}", statement);
-    }
-
     // The authorizer is asked for a column that RETURNING reads too.
     let mut connection = connection;
     connection.environment.authorizer =
@@ -471,6 +518,71 @@ fn check_returning() {
     let results = update.returning.map(|returning| returning.results).unwrap_or_default();
     let are_null = results.iter().map(|result| matches!(result.kind, BoundExpressionKind::Literal(Value::Null)));
     assert_eq!(are_null.collect::<Vec<_>>(), [true, false]);
+}
+
+/// A query in RETURNING that reads the changed table sees every change so far, so its value is no constant.
+fn check_reads_of_returned_table() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)",
+        "CREATE TABLE u(a)",
+        "CREATE VIRTUAL TABLE Vt USING fts5(a)",
+    ]);
+    let subquery_of = |statement: &str, returning: Option<BoundReturning>| {
+        let results = returning.map(|returning| returning.results).unwrap_or_default();
+        match &results[..] {
+            [BoundExpression { kind: BoundExpressionKind::Subquery(subquery), .. }] => BoundSubquery::clone(subquery),
+            _ => panic!("no subquery: {}: {:?}", statement, results),
+        }
+    };
+    for (target, table, is_correlated) in [("t", "t", true), ("t", "u", false), ("Vt", "vt", true), ("vt", "t", false)] {
+        let statement = format!("INSERT INTO {} DEFAULT VALUES RETURNING (SELECT count(*) FROM {})", target, table);
+        let subquery = subquery_of(&statement, connection.insert(&statement).returning);
+        assert_eq!(subquery.is_correlated, is_correlated, "{}", statement);
+    }
+
+    // Which queries of a compound say so, with `#` in place of a query over the table: those that hold it, and all
+    // behind them.
+    for (query, expected) in [
+        ("SELECT #", vec![true]),
+        ("SELECT 1 UNION ALL SELECT # UNION ALL SELECT 3", vec![false, true, true]),
+        ("SELECT n FROM (SELECT # AS n)", vec![true]),
+        ("SELECT column1 FROM (VALUES (#), (1)) UNION ALL SELECT 3", vec![true, true]),
+        // LIMIT and OFFSET are of the last query, or of the one that SQLite puts around the compound.
+        ("SELECT 5 LIMIT #", vec![true]),
+        ("SELECT a FROM u LIMIT 1 OFFSET #", vec![true]),
+        ("SELECT count(*) FROM (SELECT a FROM u LIMIT #)", vec![true]),
+        ("SELECT 1 UNION ALL SELECT 2 LIMIT #", vec![false, true]),
+        ("SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE nocase LIMIT #", vec![false, false]),
+    ] {
+        for (table, is_returned) in [("t", true), ("u", false)] {
+            let query = query.replace('#', &format!("(SELECT count(*) FROM {})", table));
+            let statement = format!("DELETE FROM t RETURNING ({})", query);
+            let subquery = subquery_of(&statement, connection.delete(&statement).returning);
+            let expected: Vec<bool> = expected.iter().map(|is_marked| *is_marked && is_returned).collect();
+            let found = (subquery.is_correlated, queries_with_other_rows(&subquery.query));
+            assert_eq!(found, (is_returned, expected), "{}", statement);
+        }
+    }
+
+    for (table, is_returned) in [("t", true), ("u", false)] {
+        // The query behind FROM says so too, though it names no row around it.
+        let statement = format!("DELETE FROM t RETURNING (SELECT n FROM (SELECT count(*) AS n FROM {}))", table);
+        let subquery = subquery_of(&statement, connection.delete(&statement).returning);
+        let source = &first_query(&subquery.query).sources[0];
+        assert!(matches!(&source.kind, BoundSourceKind::Query { is_correlated: false, .. }), "{:?}", source);
+        assert_eq!(queries_with_other_rows(read_query(first_query(&subquery.query))), [is_returned], "{}", statement);
+
+        // In the place of an alias stands a copy of the result with all that it reads. The last query names it, and so
+        // a row around it.
+        let statement = format!(
+            "DELETE FROM t RETURNING (SELECT (SELECT count(*) FROM {}) AS n FROM u \
+             WHERE EXISTS (SELECT 1 WHERE n > 0 UNION ALL SELECT 3))",
+            table
+        );
+        let subquery = subquery_of(&statement, connection.delete(&statement).returning);
+        let inner = first_query(&subquery.query).filter.as_ref().and_then(BoundExpression::subquery);
+        assert_eq!(inner.map(queries_with_other_rows), Some(vec![is_returned, true]), "{}", statement);
+    }
 }
 
 fn check_views() {
@@ -522,11 +634,9 @@ fn check_view_types() {
     }
 
     let BoundStep::Select(select) = connection.program_step("DELETE FROM v") else { panic!("no SELECT") };
-    let BoundCore::Query(query) = &select.first else {
-        panic!("{:?}", select);
-    };
-    let BoundExpressionKind::Comparison(comparison) = &query.results[0].kind else {
-        panic!("{:?}", query.results);
+    let results = &first_query(&select).results;
+    let BoundExpressionKind::Comparison(comparison) = &results[0].kind else {
+        panic!("{:?}", results);
     };
     assert_eq!(comparison.left.affinity, None);
     let [rule] = &comparison.rules[..] else {
@@ -552,11 +662,17 @@ fn check_view_filters() {
         let ChangeTarget::View(view) = target else {
             panic!("no view: {:?}", target);
         };
-        let Some(BoundCore::Query(query)) = view.query.as_ref().map(|query| &query.first) else {
-            panic!("no query: {:?}", view);
+        let filters = [view.query.as_ref().and_then(|query| first_query(query).filter.as_ref()), filter.as_ref()];
+        assert_eq!(filters.map(|filter| filter.map(holds_null_test)), [Some(false), Some(true)]);
+        // EXPLAIN QUERY PLAN calls the queries of both by one number.
+        let numbers = filters.map(|filter| {
+            let inner = filter.and_then(BoundExpression::subquery).map(first_query);
+            inner.map(|query| (query.id, query.original))
+        });
+        let [Some((id, original)), Some((id_of_copy, original_of_copy))] = numbers else {
+            panic!("no query: {:?}", filters);
         };
-        assert_eq!(query.filter.as_ref().map(holds_null_test), Some(false));
-        assert_eq!(filter.as_ref().map(holds_null_test), Some(true));
+        assert!(id != id_of_copy && original == original_of_copy, "{:?}", numbers);
     }
 
     // Beside a FROM the view is a source of the joined rows, and the WHERE is asked over these alone.
@@ -570,7 +686,7 @@ fn check_view_filters() {
     let BoundSourceKind::Query { query, .. } = &target.kind else {
         panic!("no query: {:?}", target);
     };
-    assert!(matches!(&query.first, BoundCore::Query(query) if query.filter.is_none()));
+    assert!(first_query(query).filter.is_none());
 
     // The query and the filter see the common tables of the statement, but the query does not see the alias of the target.
     connection.check_refusal("WITH c AS (SELECT 1 AS y) DELETE FROM v WHERE a IN (SELECT y FROM c)", None);
@@ -592,6 +708,29 @@ fn check_trigger_conditions() {
         panic!("{:?}", program);
     };
     assert!(!select.descent().expressions().any(|(part, _)| is_null_test(part)));
+}
+
+/// The descent of a program finds what stands in its condition and in every clause of its steps.
+fn check_descent_of_programs() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a)",
+        "CREATE TABLE u(a PRIMARY KEY, b)",
+        "CREATE VIEW v AS SELECT a, b FROM u WHERE a > 21",
+        "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN SELECT 99; END",
+        "CREATE TRIGGER r AFTER INSERT ON t WHEN new.a > 10 BEGIN \
+         INSERT INTO u VALUES (11, (SELECT 12)) ON CONFLICT (a) DO UPDATE SET b = 13 WHERE a > 14; \
+         INSERT INTO u SELECT 15, 16; \
+         UPDATE u SET (a, b) = (SELECT 17, 18) FROM (SELECT 19 AS x WHERE 20) WHERE a = x; \
+         DELETE FROM v WHERE a = 22; \
+         SELECT 23 UNION SELECT 24; END",
+    ]);
+    let prepared = connection.prepared("INSERT INTO t VALUES (1)");
+    let numbers = prepared.row_programs[0].descent().expressions().filter_map(|(part, _)| match part.kind {
+        BoundExpressionKind::Literal(Value::Integer(number)) => Some(number),
+        _ => None,
+    });
+    let numbers: BTreeSet<i64> = numbers.collect();
+    assert_eq!(numbers, (10..=24).collect::<BTreeSet<i64>>(), "{:?}", prepared.row_programs[0]);
 }
 
 /// The triggers of a row: the newest one first, those of the temporary database before the others.
@@ -664,29 +803,17 @@ fn check_compounds_of_changed_rows() {
         "CREATE TABLE n(i INT)",
         "CREATE TRIGGER r AFTER DELETE ON src BEGIN SELECT x FROM (SELECT i AS x FROM n UNION ALL SELECT old.a); END",
     ]);
-    let affinity_of = |select: &BoundSelect| {
-        let BoundCore::Query(query) = &select.first else {
-            panic!("no query: {:?}", select);
-        };
-        match &query.sources[0].kind {
-            BoundSourceKind::Query { query, .. } => query.columns[0].affinity,
-            other => panic!("no query: {:?}", other),
-        }
-    };
-    let affinity_of_value = |value: &BoundExpression| match &value.kind {
-        BoundExpressionKind::Subquery(subquery) => affinity_of(&subquery.query),
-        other => panic!("no subquery: {:?}", other),
-    };
+    let affinity_of = |select: &BoundSelect| read_query(first_query(select)).columns[0].affinity;
+    let affinity_of_value = |value: &BoundExpression| value.subquery().map(affinity_of);
     let query = |row: &str| format!("(SELECT x FROM (SELECT i AS x FROM n UNION ALL SELECT {}))", row);
     let insert = connection.insert(&format!("INSERT INTO src VALUES (1, 2) RETURNING {}", query("a")));
     let returned = insert.returning.map(|returning| returning.results).unwrap_or_default();
-    assert_eq!(affinity_of_value(&returned[0]), Some(Affinity::Integer));
+    assert_eq!(affinity_of_value(&returned[0]), Some(Some(Affinity::Integer)));
 
     let update = format!("INSERT INTO src VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = {}", query("excluded.a"));
     let insert = connection.insert(&update);
-    let assignment = insert.upserts[0].update.as_ref().map(|update| &update.assignments[0]);
-    let update = assignment.map(|assignment| affinity_of_value(given_value(assignment)));
-    assert_eq!(update, Some(Some(Affinity::Integer)));
+    let assigned = insert.upserts[0].update.as_ref().and_then(|update| update.assignments[0].expression());
+    assert_eq!(assigned.and_then(affinity_of_value), Some(Some(Affinity::Integer)));
 
     let BoundStep::Select(select) = connection.program_step("DELETE FROM src") else { panic!("no SELECT") };
     assert_eq!(affinity_of(&select), Some(Affinity::Integer));
@@ -699,11 +826,9 @@ fn check_raised_distance() {
         "CREATE TRIGGER r AFTER DELETE ON t BEGIN SELECT sum(a) OVER (ROWS RAISE(IGNORE) PRECEDING) FROM t; END",
     ]);
     let BoundStep::Select(select) = connection.program_step("DELETE FROM t") else { panic!("no SELECT") };
-    let BoundCore::Query(query) = &select.first else {
-        panic!("no query: {:?}", select);
-    };
-    let BoundExpressionKind::Window(call) = &query.results[0].kind else {
-        panic!("no window: {:?}", query.results);
+    let results = &first_query(&select).results;
+    let BoundExpressionKind::Window(call) = &results[0].kind else {
+        panic!("no window: {:?}", results);
     };
     let start = &call.window.frame.start;
     let is_null = matches!(start, BoundFrameBound::Preceding(distance)
@@ -780,7 +905,8 @@ fn check_foreign_keys() {
         panic!("{:?}", prepared.row_programs[0]);
     };
     assert_eq!(shown_columns(&action.assignments), ["0"]);
-    assert!(matches!(given_value(&action.assignments[0]).kind, BoundExpressionKind::Literal(Value::Null)));
+    let assigned = action.assignments[0].expression().map(|value| &value.kind);
+    assert!(matches!(assigned, Some(BoundExpressionKind::Literal(Value::Null))), "{:?}", assigned);
 
     let insert = connection.insert("INSERT INTO child VALUES (1, 2)");
     let [key] = &insert.effects.child_keys[..] else {
@@ -1129,14 +1255,6 @@ fn holds_null_test(expression: &BoundExpression) -> bool {
 
 fn column(position: usize) -> ColumnIndex {
     ColumnIndex::new(position)
-}
-
-/// The expression that an assignment gives its columns.
-fn given_value(assignment: &BoundAssignment) -> &BoundExpression {
-    match &assignment.value {
-        AssignedValue::Given(value) => value,
-        AssignedValue::Default => panic!("no expression: {:?}", assignment),
-    }
 }
 
 /// The columns of each assignment by their places, with `-` for one that stays as it is.

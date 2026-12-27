@@ -92,9 +92,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     of the query. A COLLATE around a term that is a result by its name or its text stands twice there, as in SQLite.
   - `OrderedValue::Result` has the named fields `column`, the `ColumnIndex` it held, and `is_collated`, whether a
     COLLATE stands around the term, written there or by the alias of a query around this one.
-  - `BoundSelect` has the field `is_ordered_outside`, whether SQLite reads the compound through `SELECT * FROM (…)` to
-    order it. Whoever builds a `BoundSelect` sets it to `false` for a query that is no such compound.
-    `BoundSelect::of_source` is public and builds one over one source from its results and its filter.
+  - `BoundSelect` has the field `names_inside`. Where SQLite reads a compound through `SELECT * FROM (…)` to order it, it
+    holds what the columns are called there, and `is_ordered_outside` answers `true`. Whoever builds a `BoundSelect` sets
+    it to `None` for a query that is no such compound. `BoundSelect::of_source` is public and builds one over one source
+    from its results and its filter.
 - answer what a planner asks of a change and of a folded number (#50)
   - `BoundExpression` has the field `is_folded`, whether it is a 0 or a 1 that the parser of SQLite has in place of a
     condition, such as `x IN ()`. `likeness` does not ask for it. `BoundExpression::plain` sets it to `false`.
@@ -178,6 +179,16 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - let what an authorizer is asked about grow without breaking it (#100)
   - `Action` and `Access` are `#[non_exhaustive]`: a `match` over an `Action` needs an arm for the rest, and an `Access`
     is made by the new `Access::new`.
+- tell what a planner asks of the queries in a change (#103)
+  - `AssignedValue` has the variant `OfRow`, the query that an UPDATE assigns to a list of columns in parentheses, also to
+    a list of one column. `Given` held it.
+  - `BoundCommonTable` has the field `is_of_change`, whether its WITH stands in front of an INSERT, an UPDATE, or a
+    DELETE. What ON CONFLICT and RETURNING read of such a table is no part of its `use_count` any more, since SQLite
+    writes a copy of these for each place that asks for them. `BoundUpsertUpdate` and `BoundReturning` have it in the
+    field `common_tables`, a list of `CommonTableUses`, for one copy.
+  - `BoundQuery` has the field `gives_other_rows`, whether it can give other rows each time that it runs in one statement.
+    Whoever builds one sets it to `false` for a query that names no row around it.
+  - `BoundInsert` has the field `is_in_order`, whether its values stand in the order of the columns of the table.
 
 ### Features
 
@@ -232,9 +243,22 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundSelect::of_core` is public and builds a query with nothing behind it. `BoundSource::new` builds a source that
     nothing is joined to, and `Table::of_columns`, which is public too, a table without constraints and indexes.
   - `numbered_column` is public and gives the name of a column that has none, such as `column1`.
+- tell what a planner asks of the queries in a change (#103)
+  - `BoundRowProgram::descent` goes through all that stands in the condition and in the steps of a trigger.
+  - `BoundSelect::last_result`, which gives the result that the type of a subquery is of, `BoundAssignment::expression`,
+    which gives what an assignment assigns, and `BoundCore::nothing`, a query without a row, are public.
 
 ### Fixes
 
+- tell what a planner asks of the queries in a change (#103)
+  - A query in `x IN ()` or in an AND that is always false counts for nothing, as in SQLite, so no table is looked up in
+    there: `SELECT (SELECT 1 FROM lost) IN (), gone` is `no such column: gone`, and
+    `SELECT 1 FROM t WINDOW w AS (ORDER BY 0 AND (SELECT 1 FROM lost))` is taken. Both were `no such table: lost`.
+  - An UPDATE with RETURNING of a view whose own trigger changes the view once more is taken, since RETURNING counts as a
+    trigger there too. It was refused with `cannot modify v because it is a view` where no other trigger waits for that
+    second change.
+  - The queries in the WHERE of an UPDATE or a DELETE of a view have the `original` of the first copy that SQLite makes of
+    that condition. Each copy had numbers of its own.
 - know the functions that SQLite has for itself alone (#87)
   - ALTER TABLE ADD COLUMN refuses a column whose CHECK or value calls one, such as `sqlite_fail` or `affinity`, with
     `error in table t after add column: no such function: sqlite_fail`. It took a generated column of that kind, and for

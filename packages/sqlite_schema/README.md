@@ -123,7 +123,8 @@ What a planner does with a bound statement:
 - `parts` gives what stands right below a `BoundExpression` or a `BoundSelect`, each as a `TreePart`: an expression or a
   query. `operands`, `subquery`, and `levels` say more of an expression.
 - `descent` of either is an iterator over the whole tree, the `Descent`, with the `ExpressionPosition` of each part, and
-  `Descent::expressions` leaves the queries out. `expressions_outside_queries` enters none and takes any form of them.
+  `Descent::expressions` leaves the queries out. `BoundRowProgram::descent` goes through the condition and the steps of a
+  trigger. `expressions_outside_queries` enters no query and takes any form of them.
 - `try_rewrite` of either changes the whole tree where it stands, by one closure over each `TreePartMut`. `parts_mut`
   gives the parts of one step. A copy of a tree shares what no change reaches.
 - `Element` and `IfMatched` are kinds of expressions that a planner makes and `prepare` never gives.
@@ -139,9 +140,10 @@ What a planner does with a bound statement:
 - `OrderedValue::Result` names the result that a term of ORDER BY stands for, and says in `is_collated` whether a
   COLLATE stands around the term. `BoundExpression::is_collated` answers that for any expression, and `collated` puts
   one there.
-- `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it.
-  `BoundSelect::of_source` builds a query over one source with nothing but results and a filter, as a planner adds one,
-  and `of_core` one of rows of VALUES or of any other query that stands alone.
+- `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it,
+  and `names_inside`, by which it goes, what the columns are called there. `BoundSelect::of_source` builds a query over one source with
+  nothing but results and a filter, as a planner adds one, and `of_core` one of rows of VALUES or of any other query
+  that stands alone. `BoundCore::nothing` is a query without a row in place of another one.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
@@ -151,12 +153,13 @@ What a planner does with a bound statement:
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `BoundQuery::original` is the number that EXPLAIN QUERY PLAN shows for a query. It is that of another one where SQLite
   makes a copy: of what stands behind an alias, of the lists of a window with a name, and of a common table for each
-  time that it is read, but not within a view. `Numbering::renew` keeps it.
+  time that it is read, but not within a view. `Numbering::renew` keeps it. Rows of VALUES have one too, and
+  `BoundCore::original` gives that of either.
 - `BoundSource::original` is the number of the source that `Numbering::renew` made a copy of, or its own. A copy of a
   bound query shares with the first one what SQLite knows of the rows of a source.
-- `BoundSelect::result_type` is what the query brings to a comparison in the expression that it stands in, and
-  `BoundExpression::collation_for_compound` the collation by which a compound compares its rows, which lacks a COLLATE
-  that stands behind the first value of a row.
+- `BoundSelect::result_type` is what the query brings to a comparison in the expression that it stands in, `last_result`
+  the result that this type is of, if it is that of one, and `BoundExpression::collation_for_compound` the collation by
+  which a compound compares its rows, which lacks a COLLATE that stands behind the first value of a row.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
   decides an AND or an OR, `conjuncts` what the ANDs of a condition join, each of which SQLite writes a program for,
   `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin,
@@ -183,9 +186,18 @@ What a planner does with a bound statement:
   place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
   over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`), and whether
   the entry in an index is written again (`touches`).
-- `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, or `Default`, by which SET DEFAULT of a
-  foreign key names the DEFAULT of its column. That stands once, in the `BoundTable` of the target, however many keys
-  set it.
+- `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, a query `OfRow` for a list of columns in
+  parentheses, or `Default`, by which SET DEFAULT of a foreign key names the DEFAULT of its column. That stands once, in
+  the `BoundTable` of the target, however many keys set it. `BoundAssignment::expression` gives either of the first two.
+- `BoundUpsertUpdate::common_tables` and `BoundReturning::common_tables` say how often a copy of that part reads each
+  common table in front of the change. SQLite writes the part for every place that asks for it, so
+  `BoundCommonTable::use_count` leaves it out, and a planner adds it for each copy.
+- `BoundQuery::gives_other_rows` tells that a query can give other rows each time it runs in one statement, for which
+  SQLite makes no Bloom filter in a change: it names a row around it, or it stands in RETURNING and reads the changed
+  table. `BoundSubquery::is_correlated` says the same of a query within an expression as a whole, while that of a source
+  says only that its query names a row around it.
+- `BoundInsert::is_in_order` says that the values of a row stand in the order of the columns, so that SQLite computes
+  them right where the row is written from.
 - `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
   are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
   for it. Where it has not, SQLite reads nothing else of the statement, so its HAVING and its ON CONFLICT clauses are
