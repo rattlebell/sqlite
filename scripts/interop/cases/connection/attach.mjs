@@ -368,6 +368,21 @@ const topics = [
     ],
   },
   {
+    name: 'URIs that only read and name no file',
+    statements: [
+      "ATTACH 'file::memory:?mode=ro' AS memory",
+      'CREATE TABLE memory.made(a)',
+      'SELECT count(*) FROM memory.sqlite_schema',
+      "ATTACH 'file:?mode=ro' AS nameless",
+      'CREATE TABLE nameless.made(a)',
+      'SELECT count(*) FROM nameless.sqlite_schema',
+      "ATTACH 'file::memory:?mode=ro&mode=memory' AS written",
+      'CREATE TABLE written.made(a)',
+      "VACUUM INTO 'file::memory:?mode=ro'",
+      "VACUUM INTO 'file:?mode=ro'",
+    ],
+  },
+  {
     name: 'a file whose tables are gone beside a new encoding',
     files: { 'side.db': { setup: ['CREATE TABLE t(a)', 'DROP TABLE t'] } },
     statements: ["ATTACH 'side.db' AS side", "PRAGMA encoding = 'UTF-16be'", 'SELECT 1', 'DETACH side'],
