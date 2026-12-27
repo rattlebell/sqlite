@@ -506,6 +506,7 @@ const sideTopics = [
     name: 'a lock on another database',
     files: { 'side.db': { setup: ['CREATE TABLE item(a UNIQUE)', 'INSERT INTO item VALUES (1)'] } },
     statements: [
+      'CREATE TEMP TABLE draft(a UNIQUE REFERENCES draft)',
       ...attachSide,
       byOtherConnection('BEGIN EXCLUSIVE'),
       ...mainQuestions.flatMap(([name, argument]) => [
@@ -522,6 +523,10 @@ const sideTopics = [
         `SELECT * FROM pragma_${name}('missing')`,
         `PRAGMA ${name}`,
       ]),
+      ...namedQuestions.flatMap(([name]) => {
+        const argument = name.endsWith('info') ? 'sqlite_autoindex_draft_1' : 'draft';
+        return [`PRAGMA temp.${name}(${argument})`, `SELECT * FROM pragma_${name}('${argument}', 'temp')`];
+      }),
       'PRAGMA index_list(item)',
       'PRAGMA side.cache_spill',
       "SELECT * FROM pragma_cache_spill('side')",
