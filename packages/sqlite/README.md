@@ -224,9 +224,9 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
   change a second one, also one in memory, is `ErrorKind::SeveralDatabases` before it changes it, where SQLite commits
   them together. It is undone, and what the transaction did before stands and can be committed. What a savepoint takes
   back was no change, and neither is what finds nothing to change, such as a DELETE from an empty table, or a row that
-  breaks a constraint. A change of a virtual table is one of the database it is in, whatever the table writes and when.
-  An ANALYZE without a name changes every database, so it fails so while one is attached, and a REINDEX without a name
-  does where two of them have an index with an entry.
+  breaks a constraint before anything is written, such as a taken key. A change of a virtual table is one of the
+  database it is in, whatever the table writes and when. An ANALYZE without a name changes every database, so it fails
+  so while one is attached, and a REINDEX without a name does where two of them have an index with an entry.
 - **A transaction locks each of them that it is to write**, as in SQLite: `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` take
   the lock of every one but those that are only read. So a lock on a second file keeps other processes out, over many
   transactions with `PRAGMA other.locking_mode = EXCLUSIVE`. Where another connection holds one of the locks, the call
