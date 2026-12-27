@@ -75,7 +75,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     database would get. It ran in any.
   - A program over an attached database of another encoding fails with `VmError::EncodingDiffers` also where the schema
     cookie is another one too, which was `VmError::SchemaChanged`, though no new program helps there.
-- say as values which constraint was broken
+- say as values which constraint was broken (#91)
   - `Failure::Constraint` holds a `BrokenConstraint`, which `unique`, `primary_key`, `rowid`, `not_null`, `named_check`,
     and their siblings make of names of the schema, in place of a kind and the end of the message. `Failure::ForeignKey`
     is the key that points nowhere, `Failure::Restrict` the one kept by RESTRICT, and `Failure::Unspecified` the bare
