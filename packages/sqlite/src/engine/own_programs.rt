@@ -8,13 +8,16 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{PageNumber, SchemaFormat, TextEncoding, Value, ValueRef};
 use rattlebell__sqlite_schema::{DatabaseSchema, SchemaHeader};
 use rattlebell__sqlite_vm::{
-    BuildError, CallError, Condition, CountedStep, DatabaseId, DatabaseUse, Direction, HeaderField, HostStatement,
-    Instruction, Machine, Program, ProgramBuilder, Register, RegisterRange, Root, RoutineBuilder, Row, SeekBound,
-    TableSource, TransactionAction, VirtualTable, WriteIntent,
+    BuildError, CallError, Condition, CountedStep, DatabaseFact, DatabaseId, DatabaseUse, Direction, HeaderField,
+    HostStatement, Instruction, Machine, Program, ProgramBuilder, Register, RegisterRange, Root, RoutineBuilder, Row,
+    SeekBound, TableSource, TransactionAction, VirtualTable, WriteIntent,
 };
 
 use crate::core::blob_place::BlobAccess;
+use crate::core::parameter_slots::encode_slots;
 use crate::engine::deep_stack::Stack;
+use crate::engine::state::CompileFailure;
+use crate::engine::tasks::Rows;
 
 /// The columns of a schema table: `type`, `name`, `tbl_name`, `rootpage`, and `sql`.
 const SCHEMA_COLUMN_COUNT: usize = 5;
@@ -28,6 +31,30 @@ pub(crate) trait RunProgram {
     /// Runs `program` to its end, and hands each row to `take_row`. The first failure counts, with its message as the
     /// text.
     fn run(&mut self, program: Arc<Program>, take_row: &mut TakeRow<'_>) -> Result<(), CallError>;
+
+    /// Runs a program, whose texts are in `encoding`, for a statement of the program that has none of its own, and
+    /// answers its rows. So a transaction begun by hand keeps the databases that it opens and what it writes, as behind
+    /// any other statement. Within a statement every program is one of that.
+    fn run_as_statement(&mut self, program: Arc<Program>, encoding: TextEncoding) -> Result<Rows, CallError> {
+        let mut rows = Vec::new();
+        self.run(program, &mut |row| {
+            rows.push(in_utf8(row.to_values(), encoding));
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// The bytes of a page of a database, whose texts are in `encoding`, as far as they are known without a look at its
+    /// file. Within a statement that is what the statement finds there.
+    fn known_page_bytes(&mut self, database: DatabaseId, encoding: TextEncoding) -> Result<usize, CallError> {
+        let program = fact_program(encoding, database, DatabaseFact::PageSize).map_err(CompileFailure::from)?;
+        let mut page_bytes = 0;
+        self.run(program, &mut |row| {
+            page_bytes = integer_of(row, 0).unwrap_or(0) as usize;
+            Ok(())
+        })?;
+        Ok(page_bytes)
+    }
 
     /// The machine of the connection, or `None` where a statement stands around the program. That can be in the middle
     /// of changing a schema or of a call of a virtual table, and it ends with a failure of the program behind a row.
@@ -51,26 +78,9 @@ pub(crate) struct OwnRunner<'e> {
 }
 
 impl OwnRunner<'_> {
-    /// Runs a program, whose texts are in `encoding`, for a statement of the program that has none of its own, and
-    /// answers its rows. So a transaction begun by hand keeps the databases that it opens and what it writes, as behind
-    /// any other statement.
-    pub(crate) fn run_as_statement(
-        &mut self,
-        program: Arc<Program>,
-        encoding: TextEncoding,
-    ) -> Result<Vec<Vec<Value>>, CallError> {
-        let rows = self.run_with_values(program, &[])?;
-        let in_utf8 = |row: Vec<Value>| row.into_iter().map(|value| value.into_utf8(encoding)).collect();
-        Ok(rows.into_iter().map(in_utf8).collect())
-    }
-
-    /// The same with the values of the parameters, whose texts are in the encoding of the program, as those of the
-    /// rows are.
-    pub(crate) fn run_with_values(
-        &mut self,
-        program: Arc<Program>,
-        values: &[Value],
-    ) -> Result<Vec<Vec<Value>>, CallError> {
+    /// Runs a program as `run_as_statement`, with the values of its parameters, whose texts are in the encoding of the
+    /// program, as those of the rows are.
+    pub(crate) fn run_with_values(&mut self, program: Arc<Program>, values: &[Value]) -> Result<Rows, CallError> {
         let mut rows = Vec::new();
         let statement = self.machine.prepare(program);
         if let Err(error) = self.machine.bind_all(statement, values.iter().cloned()) {
@@ -92,6 +102,15 @@ impl RunProgram for OwnRunner<'_> {
             let statement = machine.prepare(program);
             machine.run_each(statement, take_row)
         })
+    }
+
+    fn run_as_statement(&mut self, program: Arc<Program>, encoding: TextEncoding) -> Result<Rows, CallError> {
+        let rows = self.run_with_values(program, &[])?;
+        Ok(rows.into_iter().map(|row| in_utf8(row, encoding)).collect())
+    }
+
+    fn known_page_bytes(&mut self, database: DatabaseId, _: TextEncoding) -> Result<usize, CallError> {
+        Ok(self.machine.known_geometry(database)?.page_size())
     }
 
     fn idle_machine(&self) -> Option<&Machine> {
@@ -180,36 +199,34 @@ pub(crate) fn schema_program(encoding: TextEncoding, database: DatabaseId) -> Re
     })
 }
 
-/// Opens the databases of `schemas` to read them, and gives no row. It is `VmError::SchemaChanged` where one has another
-/// schema by now.
-pub(crate) fn opening_program(
+/// Opens databases, and gives these rows, whose texts are in UTF-8. It is `VmError::SchemaChanged` where a database that
+/// it uses `under_schema` has another one by now.
+pub(crate) fn rows_program(
     encoding: TextEncoding,
-    schemas: &[&Arc<DatabaseSchema>],
+    databases: &[DatabaseUse],
+    rows: &[Vec<Value>],
 ) -> Result<Arc<Program>, BuildError> {
-    let under_schema = |schema: &&Arc<DatabaseSchema>| DatabaseUse {
-        schema_cookie: Some(schema.header().cookie),
-        ..reading(schema.database())
-    };
-    build(encoding, &schemas.iter().map(under_schema).collect::<Vec<_>>(), |_| ())
+    build(encoding, databases, |routine| {
+        let values = routine.registers(rows.first().map_or(0, Vec::len));
+        for row in rows {
+            for (value, into) in encode_slots(row, encoding).iter().zip(registers_of(values)) {
+                routine.push(Instruction::Load { value: value.clone(), into: into.into() });
+            }
+            routine.push(Instruction::EmitRow { values });
+        }
+    })
 }
 
-/// Opens a database to read it whatever its schema is, and gives no row.
-pub(crate) fn holding_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[reading(database)], |_| ())
-}
-
-/// Gives a field of the header of a database.
-pub(crate) fn field_program(
+/// Gives a number of a database.
+pub(crate) fn fact_program(
     encoding: TextEncoding,
     database: DatabaseId,
-    field: HeaderField,
+    fact: DatabaseFact,
 ) -> Result<Arc<Program>, BuildError> {
     build(encoding, &[reading(database)], |routine| {
-        let values = routine.registers(1);
-        for into in registers_of(values) {
-            routine.push(Instruction::ReadHeader { database, field, into });
-        }
-        routine.push(Instruction::EmitRow { values });
+        let into = routine.register();
+        routine.push(Instruction::ReadDatabase { database, fact, into });
+        routine.push(Instruction::EmitRow { values: into.into() });
     })
 }
 
@@ -238,9 +255,9 @@ pub(crate) fn vacuum_mode_program(
 ) -> Result<Arc<Program>, BuildError> {
     build(encoding, &[writing(database)], |routine| {
         let (value, end) = (routine.register(), routine.label());
-        routine.push(Instruction::LargestRoot { database, into: value });
-        let has_no_map = Condition::IsFalse { register: value, if_null: false };
-        routine.push(Instruction::JumpIf { condition: has_no_map, to: end });
+        routine.push(Instruction::ReadDatabase { database, fact: DatabaseFact::AutoVacuum, into: value });
+        let is_off = Condition::IsFalse { register: value, if_null: false };
+        routine.push(Instruction::JumpIf { condition: is_off, to: end });
         routine.push(Instruction::Load { value: Value::Integer(is_incremental.into()), into: value.into() });
         routine.push(Instruction::WriteHeader { database, field: HeaderField::IncrementalVacuum, value });
         routine.place(end);
@@ -323,10 +340,7 @@ pub(crate) fn value_program(place: &ValueColumn, access: BlobAccess) -> Result<A
 /// What a row of the header says of a database whose texts are in `encoding`, or `None` for a row that is no such one.
 /// An empty database has the cookie 0, no format, and no page.
 pub(crate) fn header_of(row: Row<'_>, encoding: TextEncoding) -> Option<StoredHeader> {
-    let integer = |place| match row.get(place) {
-        Some(ValueRef::Integer(integer)) => Some(integer),
-        _ => None,
-    };
+    let integer = |place| integer_of(row, place);
     let number = |place| u32::try_from(integer(place)?).ok();
     // `OP_ReadCookie` gives the four bytes of a field with a sign, and every number is a cookie.
     let cookie = i32::try_from(integer(0)?).ok()? as u32;
@@ -337,8 +351,20 @@ pub(crate) fn header_of(row: Row<'_>, encoding: TextEncoding) -> Option<StoredHe
 
 /// The rowid of a row of a schema table and its columns, or `None` for a row that is no such one.
 pub(crate) fn schema_row_of(row: Row<'_>) -> Option<(i64, [ValueRef<'_>; SCHEMA_COLUMN_COUNT])> {
-    let Some(ValueRef::Integer(rowid)) = row.get(0) else { return None };
+    let rowid = integer_of(row, 0)?;
     Some((rowid, [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?]))
+}
+
+/// The integer at a place of a row, or `None` where there is none.
+fn integer_of(row: Row<'_>, place: usize) -> Option<i64> {
+    match row.get(place) {
+        Some(ValueRef::Integer(integer)) => Some(integer),
+        _ => None,
+    }
+}
+
+fn in_utf8(row: Vec<Value>, encoding: TextEncoding) -> Vec<Value> {
+    row.into_iter().map(|value| value.into_utf8(encoding)).collect()
 }
 
 /// A program of one routine without parameters, which `write` writes up to its last `Halt`.
@@ -370,8 +396,13 @@ fn build_with_parameters(
 }
 
 /// Reads a database whatever its schema is.
-fn reading(database: DatabaseId) -> DatabaseUse {
+pub(crate) fn reading(database: DatabaseId) -> DatabaseUse {
     DatabaseUse { database, write: None, schema_cookie: None }
+}
+
+/// Reads the database of a schema as long as it has that one.
+pub(crate) fn under_schema(schema: &DatabaseSchema) -> DatabaseUse {
+    DatabaseUse { schema_cookie: Some(schema.header().cookie), ..reading(schema.database()) }
 }
 
 /// Writes it whatever its schema is.
@@ -380,15 +411,16 @@ fn writing(database: DatabaseId) -> DatabaseUse {
 }
 
 fn push_header(routine: &mut RoutineBuilder, database: DatabaseId) {
-    let values = routine.registers(5);
-    for (place, into) in registers_of(values).enumerate() {
-        routine.push(match place {
-            0 => Instruction::ReadHeader { database, field: HeaderField::SchemaCookie, into },
-            1 => Instruction::ReadHeader { database, field: HeaderField::SchemaFormat, into },
-            2 => Instruction::PageCount { database, into },
-            3 => Instruction::PageSize { database, into },
-            _ => Instruction::ReadHeader { database, field: HeaderField::TextEncoding, into },
-        });
+    let facts = [
+        DatabaseFact::Header(HeaderField::SchemaCookie),
+        DatabaseFact::Header(HeaderField::SchemaFormat),
+        DatabaseFact::PageCount,
+        DatabaseFact::PageSize,
+        DatabaseFact::Header(HeaderField::TextEncoding),
+    ];
+    let values = routine.registers(facts.len());
+    for (fact, into) in facts.into_iter().zip(registers_of(values)) {
+        routine.push(Instruction::ReadDatabase { database, fact, into });
     }
     routine.push(Instruction::EmitRow { values });
 }
