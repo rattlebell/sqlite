@@ -72,3 +72,11 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     argument.
   - `pragma_optimize` is `ErrorKind::Unsupported` where its mask asks for an ANALYZE, which SQLite runs within the
     SELECT.
+- hold the file system apart from the settings, and share a database in memory
+  - `Connection::open_on` takes the settings and a file system, which `Settings::vfs` was before. `open_with` is over the
+    files of Linux alone and `#[unconfined]` now. `Settings::default`, `hardened`, and `image` are confined, so a
+    confined program builds its settings from them.
+  - `DatabasePlace::from_uri` reads a path, `:memory:`, or a URI and opens nothing. It is in the place of
+    `Settings::from_uri`, and fits any settings, such as those of `Settings::hardened()`.
+  - Connections over clones of one `MemoryVfs::with_clock_of` share the databases in it, by the clock and the random bytes
+    of the machine.
