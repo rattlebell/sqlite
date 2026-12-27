@@ -17,16 +17,13 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{PageGeometry, PageNumber, PageSize};
-use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedMemory, SharedVfs};
-use rattlebell__sqlite_wal::{CheckpointMode, Wal, WalSync};
+use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedVfs};
+use rattlebell__sqlite_wal::{CheckpointMode, IndexPlace, Wal, WalSync};
 
 let vfs: SharedVfs = Arc::new(MemoryVfs::new(1, 0));
 let mut database = vfs.open("/notes", OpenMode::ReadWriteCreate).unwrap();
 // Each connection holds the shared lock on the database file by now.
-let open = || {
-    let memory = SharedMemory::open(&vfs, "/notes-shm", "/notes").unwrap();
-    Wal::open(vfs.clone(), "/notes-wal", "/notes", memory).unwrap()
-};
+let open = || Wal::open(vfs.clone(), "/notes-wal", "/notes", IndexPlace::Shared("/notes-shm")).unwrap();
 let (mut writer, mut reader) = (open(), open());
 
 let geometry = PageGeometry::new(PageSize::new(512).unwrap(), 0).unwrap();
@@ -59,8 +56,9 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
 ## API
 
 - `Wal`, the log of a database as one connection has it, with one transaction at most.
-  `Wal::open(vfs: SharedVfs, path, database_path, memory: SharedMemory)` creates an empty file where none is, and looks
-  at no content yet. It holds open files, so it has no comparison and no `Debug`. Dropping it gives up its locks and
+  `Wal::open(vfs: SharedVfs, path, database_path, index: IndexPlace) -> Result<Wal, VfsError>` opens the log and then its
+  index, creates an empty file where one is missing, and looks at no content yet. So the log is there already where the
+  index is refused. It holds open files, so it has no comparison and no `Debug`. Dropping it gives up its locks and
   leaves the files as a crash would, which loses no commit; `close(database, sync)` copies everything into the database
   file and deletes the log and its index.
   - Reading: `begin_read() -> Result<bool, WalError>` begins a transaction that sees the last commit until `end_read()`,
@@ -77,6 +75,7 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
     backfilled }`. Above `Passive` it calls `wait` while a transaction is in its way, and goes on without that lock from
     the first `false` on.
   - `frame_count` and `page_size` tell of the committed frames as the connection last saw them.
+- `IndexPlace`: `Shared(path)`, the file that all connections share, or `Private`, the memory of one connection alone.
 - `WalSync`: `Never`, `Checkpoints`, `Commits`, which are `PRAGMA synchronous` `OFF`, `NORMAL`, and `FULL` with `EXTRA`.
 - `CheckpointMode`: `Passive`, `Full`, `Restart`, `Truncate`, and `Noop`, which copies nothing, as `PRAGMA
   wal_checkpoint` names them.
@@ -99,8 +98,8 @@ Every public type but `Wal` has the lawful `Eq`, `Ord`, and `Hash`.
 - **The caller locks the database file.** It holds the shared lock from before `open` until after the drop. Whoever gets
   the exclusive lock knows that nobody else has the log, and may `close` it. This package takes the locks of the index
   alone, and `close` does not ask for the one on the file.
-- **A connection that has the database for itself** gives `SharedMemory::open_private()` and holds the exclusive lock
-  from before `open` until after the drop. There is no `<database>-shm` then, as in SQLite under `PRAGMA locking_mode =
+- **A connection that has the database for itself** gives `IndexPlace::Private` and holds the exclusive lock from
+  before `open` until after the drop. There is no `<database>-shm` then, as in SQLite under `PRAGMA locking_mode =
   EXCLUSIVE`.
 - **What programs may share a log** is what the README of `sqlite_vfs` says of `SharedMemory`: a local file system of
   Linux, and never this package and the C library in one process.

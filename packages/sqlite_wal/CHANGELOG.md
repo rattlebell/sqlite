@@ -8,8 +8,8 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
 
 - share the log between connections (#79)
   - A `Wal` is the log as one connection has it, beside others of the same process, of other processes, and of programs
-    with the C library. `Wal::open` takes the `SharedMemory` of its index, and the caller holds the shared lock on the
-    database file. With `SharedMemory::open_private` and the exclusive lock the log belongs to one connection, as before.
+    with the C library. `Wal::open` takes the place of its index, and the caller holds the shared lock on the database
+    file. With `IndexPlace::Private` and the exclusive lock the log belongs to one connection, as before.
   - `Wal::open` looks at no content. The first `begin_read` recovers what a crash left, and answers its faults.
   - `WalTransaction` is gone, since a `Wal` has one transaction. `begin_read` begins it and tells whether somebody else
     changed the log, `end_read` in the place of `end` ends it, and every other call goes without it.
@@ -23,6 +23,9 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
   - `Wal::open` takes a `SharedVfs` of this version.
 - tell how far a checkpoint is without one (#74)
   - `CheckpointMode` has the new variant `Noop`.
+- open the log before its index (#92)
+  - `Wal::open` takes an `IndexPlace` and opens the index itself, behind the log, as SQLite does: a refused log leaves no
+    index behind. Its error is the `VfsError` of the file that could not be opened.
 
 ### Features
 

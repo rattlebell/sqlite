@@ -52,11 +52,15 @@ export const openBench = async (programs, { timeoutMs } = {}) =>
   const paths = toDatabasePaths(join(folder, DATABASE_NAME));
   const steps = [];
   const started = [];
+  let commandPrefix = [];
 
   const startProgram = (params) =>
   {
+    const [file, ...words] = [...commandPrefix, params.file, ...params.arguments];
     const program = startLiveProgram({
       ...params,
+      file: file,
+      arguments: words,
       folder: folder,
       timeoutMs: timeoutMs,
       note: (step) => steps.push(step),
@@ -102,6 +106,12 @@ export const openBench = async (programs, { timeoutMs } = {}) =>
     },
 
     ...paths,
+
+    // The permissions of a file hold for every program that starts behind this, also where root runs the cases.
+    obeyPermissions: () =>
+    {
+      commandPrefix = process.getuid() === 0 ? ['setpriv', '--bounding-set=-dac_override,-dac_read_search'] : [];
+    },
 
     // Copies the database, and its journal and its log where there is one, and gives the paths of the copy. A copy has
     // no index of the log, so that sqlite3 reads the log itself.
