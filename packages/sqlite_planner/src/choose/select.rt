@@ -19,12 +19,12 @@ use rattlebell__sqlite_schema::{
 };
 use rattlebell__sqlite_vm::{Affinity, Comparison};
 
-use crate::access::solver::{known_limit, rows_before_loops, ASSUMED_RESULT_ROWS};
-use crate::access::LimitReach;
+use crate::access::row_limits::{known_limit, rows_before_loops, LimitReach, ASSUMED_RESULT_ROWS};
 use crate::choose::select::core::{CoreLimit, CoreQuestion};
-use crate::choose::select::derived::{JoinedSources, ROWS_OF_UNKNOWN};
+use crate::choose::select::derived::JoinedSources;
 use crate::choose::Chooser;
 use crate::cost::estimate::LogEstimate;
+use crate::cost::table::assumed_row_count;
 use crate::error::{refuse_if, PlanError, PlanErrorKind};
 use crate::expression::computed_row::ExpressionPlace;
 use crate::expression::definition::rule_between;
@@ -85,10 +85,28 @@ impl Chooser<'_> {
         wanted: WantedRows,
     ) -> Result<(SelectPlan, LogEstimate), PlanError> {
         refuse_if(query.recursion.is_some(), "a common table that reads itself")?;
-        if query.is_ordered_outside {
-            let query = self.ordered_outside(query)?;
-            return self.counted_select(&query, wanted);
-        }
+        self.refuse_derived_in(query)?;
+        if query.is_ordered_outside { self.select_outside(query, wanted) } else { self.ordered_select(query, wanted) }
+    }
+
+    /// The same for a compound whose order another query around it sees to. A frame of its own keeps that query off the
+    /// stack of all others.
+    #[inline(never)]
+    fn select_outside(
+        &mut self,
+        compound: &BoundSelect,
+        wanted: WantedRows,
+    ) -> Result<(SelectPlan, LogEstimate), PlanError> {
+        let query = self.ordered_outside(compound)?;
+        self.ordered_select(&query, wanted)
+    }
+
+    /// The same for a query that has its own ORDER BY, also for the one that is made up around a compound.
+    fn ordered_select(
+        &mut self,
+        query: &BoundSelect,
+        wanted: WantedRows,
+    ) -> Result<(SelectPlan, LogEstimate), PlanError> {
         let to_one = wanted.is_one().then(|| limit_to_one(query.limit.as_ref()));
         let limit = to_one.as_ref().or(query.limit.as_ref());
         let order_by = if wanted == WantedRows::Any { &[] } else { &query.order_by[..] };
@@ -96,15 +114,17 @@ impl Chooser<'_> {
             return self.compound(query, (order_by, limit), wanted);
         }
         let limit = CoreLimit::of(limit, LimitReach::Query);
-        let (mut plan, row_count) = self.select_one(&query.first, order_by, limit, wanted)?;
+        let core = (&query.first, query.columns.len());
+        let (mut plan, row_count) = self.select_one(core, order_by, limit, wanted)?;
         plan.clears_subtype = self.clears_subtype(&query.first, &plan.body);
         Ok((plan, row_count))
     }
 
-    /// How one query gives its rows, whether it stands alone or in a compound.
+    /// How one query with so many columns gives its rows, whether it stands alone or in a compound. One that the
+    /// authorizer leaves out has no row that tells the columns.
     fn select_one(
         &mut self,
-        core: &BoundCore,
+        (core, column_count): (&BoundCore, usize),
         order_by: &[ResultOrder],
         limit: CoreLimit<'_>,
         wanted: WantedRows,
@@ -123,14 +143,14 @@ impl Chooser<'_> {
                     CoreQuestion { query: &core, order_by, written_order: order_by, limit, wanted },
                 )
             }
-            BoundCore::Values { form, rows } => {
+            BoundCore::Values { original, form, rows } => {
                 let (body, row_count) = if order_by.is_empty() || rows.len() < 2 {
-                    self.values_body((*form, rows), limit, wanted)?
+                    self.values_body((*form, rows, column_count), limit, wanted)?
                 } else {
                     self.sorted_values(core, order_by, limit, wanted)?
                 };
                 let limit = limit.computed().map(|limit| self.limit(limit)).transpose()?;
-                let name = QueryName { shown: own, own };
+                let name = QueryName { shown: *original, own };
                 Ok((SelectPlan { limit, ..SelectPlan::of_rows(name, body) }, row_count))
             }
         }
@@ -140,7 +160,7 @@ impl Chooser<'_> {
     #[inline(never)]
     fn values_body(
         &mut self,
-        (form, rows): (RowForm, &[Vec<BoundExpression>]),
+        (form, rows, column_count): (RowForm, &[Vec<BoundExpression>], usize),
         limit: CoreLimit<'_>,
         wanted: WantedRows,
     ) -> Result<(SelectBody, LogEstimate), PlanError> {
@@ -155,14 +175,14 @@ impl Chooser<'_> {
         let (before_loops, most) = (rows_before_loops(self.rows_around), self.most_rows(limit));
         let row_count = match form {
             _ if rows.len() == 1 => before_loops.min(most),
-            RowForm::Routine => ROWS_OF_UNKNOWN.times(before_loops).min(most),
+            RowForm::Routine => assumed_row_count().times(before_loops).min(most),
             // SQLite has the bare number of rows here, and takes it for a logarithm.
             RowForm::Queries => LogEstimate::from_log(i16::try_from(rows.len()).unwrap_or(i16::MAX)),
         };
         let body = match <[_; 1]>::try_from(planned) {
             Ok([row]) if rows.len() == 1 => SelectBody::of_row(row),
-            Ok(first) => SelectBody::Values { form, rows: first.into() },
-            Err(planned) => SelectBody::Values { form, rows: planned },
+            Ok(first) => SelectBody::Values { form, column_count, rows: first.into() },
+            Err(planned) => SelectBody::Values { form, column_count, rows: planned },
         };
         Ok((body, row_count))
     }
@@ -227,10 +247,10 @@ impl Chooser<'_> {
 
     /// `computeLimitRegisters` in `select.c`.
     #[inline(never)]
-    fn limit(&mut self, limit: &BoundLimit) -> Result<BoundLimit<SelectPlan>, PlanError> {
+    fn limit(&mut self, limit: &BoundLimit) -> Result<Box<BoundLimit<SelectPlan>>, PlanError> {
         let count = self.expression(&limit.count)?;
         let offset = limit.offset.as_ref().map(|offset| self.expression(offset)).transpose()?;
-        Ok(BoundLimit { count, offset })
+        Ok(Box::new(BoundLimit { count, offset }))
     }
 }
 

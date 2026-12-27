@@ -4,7 +4,7 @@ import { FAILING } from '../../planner/sql-parts.mjs';
 // The rows and the plans of queries that stand behind FROM: as a routine that gives its rows one at a time, as a table
 // that is filled before its loop, and as a table that is filled anew for each row around it.
 
-export const setup = [
+const setup = [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c TEXT COLLATE NOCASE, r REAL)',
   `WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM s WHERE n < 30)
     INSERT INTO t SELECT n, n % 7, char(65 + n % 9 + n % 2 * 32), n FROM s`,

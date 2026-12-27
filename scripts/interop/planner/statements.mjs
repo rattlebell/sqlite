@@ -308,11 +308,19 @@ export const innerQueriesOver = (tables, pickSource = pickTable, levels = MOST_L
 {
   const writeInnerQuery = levels === 1 ? null : innerQueriesOver(tables, pickSource, levels - 1);
 
-  return (random, outer, resultCount) =>
+  return (random, outer, resultCount, { canBeRows = false } = {}) =>
   {
     const isCorrelated = outer.columns.length > 0 && random.pickBelow(2) === 0;
     const read = Array.from({ length: isCorrelated ? 1 + random.pickBelow(3) : 0 }, () =>
       random.pickFrom(outer.columns));
+
+    // Rows of VALUES, which SQLite numbers and copies as it does queries.
+    if (outer.statement.takesCompounds && canBeRows && resultCount === 1 && isPicked(random, 4))
+    {
+      const rows = writeValues(random, { ...outer, writeInnerQuery: null }, resultCount);
+
+      return isCorrelated ? rows.replace('VALUES ', `VALUES (${random.pickFrom(read)}), `) : rows;
+    }
 
     if (random.pickBelow(10) === 0)
     {

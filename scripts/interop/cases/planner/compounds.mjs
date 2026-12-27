@@ -174,6 +174,73 @@ const copied = [
   'SELECT a FROM t WHERE b IN (SELECT a FROM c UNION SELECT 3)',
 ].map((sql) => `WITH c AS (SELECT a FROM t LIMIT 3) ${sql}`);
 
+const withPlaced = [...setup, 'CREATE TABLE placed(n)', 'INSERT INTO placed VALUES (1), (2), (3)'];
+
+// What the LIMIT names is looked for before the common tables of the compound are known, so none of them is meant.
+const outsideLimits = operators.flatMap((operator) => ['LIMIT', 'LIMIT 1 OFFSET'].flatMap((clause) =>
+{
+  const compound = `SELECT b FROM t ${operator} SELECT x FROM u`;
+  const limited = `WITH named AS (SELECT 1 AS n UNION ALL SELECT 2)
+    ${compound} ORDER BY 1 COLLATE NOCASE ${clause} (SELECT count(*) FROM named)`;
+  const placed = `WITH placed AS (SELECT 1 AS n UNION ALL SELECT 2)
+    ${compound} ORDER BY 1 COLLATE NOCASE ${clause} (SELECT count(*) FROM placed)`;
+
+  return [
+    limited,
+    placed,
+    `WITH named AS (SELECT 5) SELECT * FROM (${limited})`,
+    `WITH placed AS (SELECT 5) SELECT * FROM (${placed})`,
+    `SELECT (${placed}), a FROM t`,
+    `WITH named AS (SELECT 5) SELECT a FROM t WHERE b IN (${limited})`,
+  ];
+}));
+
+const limitViews = [
+  `CREATE VIEW limited AS WITH placed AS (SELECT 1 AS n UNION ALL SELECT 2)
+    SELECT b FROM t UNION SELECT x FROM u ORDER BY 1 COLLATE NOCASE LIMIT (SELECT count(*) FROM placed)`,
+  'SELECT * FROM limited',
+  'WITH placed AS (SELECT 5) SELECT * FROM limited AS p, limited AS q',
+];
+
+// The last pass of the join checks the condition of WHERE once more, whose queries keep their numbers. No loop searches
+// by a NOT IN.
+const rowsAlone = [
+  'VALUES (a), (1), (7)',
+  'VALUES (1), (3), (7)',
+  'VALUES (1), (3) UNION VALUES (7), (4)',
+  'VALUES (3), (abs(1)), (7)',
+];
+
+const overQueries = [
+  'SELECT a UNION ALL VALUES (1), (7)',
+  'SELECT 8 UNION SELECT a UNION VALUES (1), (7)',
+  'SELECT b FROM t AS q EXCEPT SELECT a',
+  'SELECT b FROM t AS q INTERSECT SELECT x FROM u ORDER BY 1 COLLATE NOCASE',
+  'SELECT column1 + a FROM (VALUES (1), (7))',
+  'SELECT * FROM (VALUES (1), (7) UNION VALUES (3), (4))',
+];
+
+const writtenTwice = ['FULL', 'RIGHT'].flatMap((join) => [
+  ...[...rowsAlone, ...overQueries].map((query) =>
+    `SELECT * FROM t ${join} JOIN u ON a = x WHERE x NOT IN (${query})`),
+  ...overQueries.map((query) => `SELECT * FROM t ${join} JOIN u ON a = x WHERE x > (${query})`),
+]);
+
+const repeatedValues = [
+  'SELECT (VALUES (1), (2)) AS z FROM t WHERE z = 1',
+  'SELECT (VALUES (1), (2)) AS z, count(*) FROM t GROUP BY z',
+  'SELECT a IN (VALUES (1), (2)) AS z FROM t ORDER BY z + 1',
+  'WITH c AS (SELECT a IN (VALUES (1), (2)) AS z FROM t) SELECT * FROM c, c AS d WHERE c.z = d.z',
+];
+
+const orderedOutside = [
+  'CREATE TABLE kept(p INTEGER PRIMARY KEY, q)',
+  'INSERT INTO kept(q) SELECT b FROM t UNION SELECT x FROM u ORDER BY 1 COLLATE NOCASE',
+  'SELECT * FROM kept',
+  'INSERT INTO kept(q) SELECT b FROM t EXCEPT SELECT q FROM kept WHERE p > 2 ORDER BY 1 COLLATE NOCASE LIMIT 4',
+  'SELECT * FROM kept',
+];
+
 const changes = [
   'CREATE TABLE kept(p INTEGER PRIMARY KEY, q TEXT, s)',
   'CREATE TRIGGER noted AFTER INSERT ON kept BEGIN INSERT INTO r VALUES (new.p, new.q), (3, 4); END',
@@ -196,5 +263,10 @@ export const plannerCompoundCases = createPlannerCases([
   { name: 'compounds within an expression', statements: inExpressions, setup: setup },
   { name: 'compounds behind FROM', statements: behindFrom, setup: setup },
   { name: 'copies that a compound makes of a read of a common table', statements: copied, setup: setup },
+  { name: 'compounds ordered outside with a query in their LIMIT', statements: outsideLimits, setup: withPlaced },
+  { name: 'compounds in a view with a query in their LIMIT', statements: limitViews, setup: withPlaced },
+  { name: 'compounds in a condition that a join writes twice', statements: writtenTwice, setup: setup },
+  { name: 'compounds of VALUES that stand twice', statements: repeatedValues, setup: setup },
+  { name: 'rows of compounds ordered outside for a table', statements: orderedOutside, setup: setup },
   { name: 'rows of compounds for a table', statements: changes, setup: setup },
 ]);
