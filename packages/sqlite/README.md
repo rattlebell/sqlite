@@ -980,13 +980,17 @@ fn run_text(connection: &Connection, sql: &str) -> Result<(Vec<Row>, bool), Erro
   PRAGMA that sets a flag, such as `foreign_keys`, costs a compile of each text, and once more behind the reset, so say
   in `Settings` what every request needs. A lock that `locking_mode` kept goes with a transaction that reads the header.
 - **Drop a connection whose `reset` fails.** Only a part was done then. It is `ErrorKind::Misuse` where `Rows` or a
-  `Blob` went to `mem::forget`, and that of the file system where a rollback failed, which the next open finishes.
+  `Blob` went to `mem::forget`, and that of the file system where a rollback failed, which the next open finishes. A
+  file system that refuses the call which gives a lock up is no failure, as in SQLite, but the lock can then stay until
+  the connection is closed.
 - **End a request that takes too long** by its `InterruptHandle`, as "Ending a statement from another thread" above
   shows. An `interrupt` ends what runs at that moment and nothing later, but it does not know whose statement that is. So
   end or join whoever may call it before the connection is lent again.
 - **`Rows::is_read_only`** tells of the statement that runs what `Statement::is_read_only` tells of a prepared one, so
   `stream` does alone. As in SQLite a `BEGIN` only reads and a `BEGIN IMMEDIATE` does not.
-- **Decide by `Error::kind`** what to do with a failure: try a `Busy` again, and begin the transaction of a `Stale` anew.
+- **Decide by `Error::kind`** what to do with a failure: try a `Busy` again, begin the transaction of a `Stale` anew, and
+  split that of a `SeveralDatabases`. `Error::broken_constraint` says which table, columns, and index or CHECK a
+  `Constraint` is about, so no driver has to read the message, which can hold data of a row, as [Errors](#errors) says.
   `Error::code` is the extended result code of SQLite, for a driver whose errors have one.
 - **Start the thread of a connection by `spawn_with_deep_stack`**, as "Threads and async" above does, so that a text that
   is new costs no thread.
