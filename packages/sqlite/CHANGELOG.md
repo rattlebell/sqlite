@@ -110,4 +110,5 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
 - make a connection as new for the next one who uses it
   - `Connection::reset` rolls back, detaches, drops the temporary tables, takes back what a PRAGMA set, gives up a lock
     that `locking_mode` kept, and sets the counters to 0. The page cache, the schemas, and the compiled statements stay.
+    It waits for no lock of another connection.
   - `Rows::is_read_only` tells whether the statement that runs changes no database.

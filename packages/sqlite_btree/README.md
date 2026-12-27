@@ -73,6 +73,7 @@ The whole database, past its trees. `FormatVersion` comes from `sqlite_format`, 
   of an empty one, so that stays as it is.
 - `set_waiting(waiting: Waiting)` says how long each later call tries for a lock of another program.
 - `release_cache()` gives the memory of every page back that the file has as it is.
+- `release_lock()` gives up, outside of a transaction, every lock that the settings of the pager do not keep.
 - `copy_pages(copy: &mut PageCopy, source: &mut Btree, pages) -> CopyProgress` puts the next `pages` pages of `source`
   in place of those of this database, in a write transaction that the first call begins and the caller commits. Between
   two calls the database holds a part of either. So until the copy `is_done` every change, a savepoint, a commit, and

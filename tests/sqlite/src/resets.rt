@@ -14,15 +14,17 @@ use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal};
 use sqlite_vm_tests::journal::Journal;
 
 use crate::support::{
-    connect, connect_to, connect_to_file, failure, locked, open_on, open_watched, rows, settings_at, shop_settings,
-    shown, threads_started_by, PATH,
+    ask_up_to, connect, connect_to, connect_to_file, failure, locked, names, open_on, open_watched, rows, settings_at,
+    shop_settings, shown, threads_started_by, MODES, PATH,
 };
 
 pub fn run() {
     a_pool_lends_a_connection_to_one_request_after_another();
     a_transaction_that_was_left_open_goes();
     a_lock_that_was_kept_goes();
+    a_lock_that_is_not_there_is_nothing_to_wait_for();
     a_lock_that_the_program_wants_stays();
+    a_schema_that_was_edited_by_hand_is_read_again();
     a_statement_that_was_forgotten_is_a_failure();
     a_backup_that_was_forgotten_goes();
     attached_databases_go_in_any_state();
@@ -99,9 +101,6 @@ fn a_pool_lends_a_connection_to_one_request_after_another() {
 const SCRIPT: &str = "CREATE TABLE t(a); INSERT INTO t VALUES(1)";
 
 const READ: &str = "SELECT a FROM t";
-
-/// The two ways to keep a database whole, of which each has locks of its own.
-const MODES: [JournalMode; 2] = [JournalMode::Delete, JournalMode::Wal];
 
 /// Two connections to the file with the table `t`, which wait for no lock.
 fn two_over(files: &MemoryVfs, journal_mode: JournalMode) -> (Connection, Connection) {
@@ -192,6 +191,58 @@ fn a_lock_that_was_kept_goes() {
             check_as_new(&connection, &other);
         }
     });
+}
+
+/// The PRAGMA alone takes no lock, so there is nothing to look at, whoever has the file by then and whatever is in it.
+fn a_lock_that_is_not_there_is_nothing_to_wait_for() {
+    let scripts = [
+        "PRAGMA locking_mode = EXCLUSIVE",
+        // One that was taken went again with the last statement.
+        "PRAGMA locking_mode = EXCLUSIVE; UPDATE t SET a = 1; PRAGMA locking_mode = NORMAL; SELECT a FROM t",
+    ];
+    for script in scripts {
+        for journal_mode in MODES {
+            let files = MemoryVfs::new(1, 0);
+            let (first, other) = two_over(&files, journal_mode);
+            drop(first);
+            let (watched, mut connection) = open_watched(&files, shop_settings());
+            let journal = ask_up_to(&connection, 0);
+            connection.run_script(script).unwrap();
+            other.run_script("BEGIN EXCLUSIVE; UPDATE t SET a = 2").unwrap();
+            let before = watched.calls();
+            assert_eq!(connection.reset(), Ok(()), "{journal_mode:?}: {script}");
+            assert_eq!((watched.calls(), journal.take_calls()), (before, vec![]), "{journal_mode:?}: {script}");
+            other.execute("COMMIT", ()).unwrap();
+            assert_eq!(rows(&connection, READ), ["2"]);
+            connection.reset().unwrap();
+            check_as_new(&connection, &other);
+        }
+    }
+
+    let files = MemoryVfs::new(1, 0);
+    plant_file(&files, PATH, &[7; 5000]);
+    let mut connection = connect(&files);
+    connection.execute("PRAGMA locking_mode = EXCLUSIVE", ()).unwrap();
+    assert_eq!(connection.reset(), Ok(()));
+}
+
+/// Nobody is told of such a change, as in SQLite, so the user before saw the columns that the table had.
+fn a_schema_that_was_edited_by_hand_is_read_again() {
+    for ending in ["", "PRAGMA writable_schema = OFF"] {
+        let files = MemoryVfs::new(1, 0);
+        let mut connection = connect(&files);
+        let columns = |connection: &Connection| {
+            names(connection.prepare("SELECT * FROM t").unwrap().columns()).join(", ")
+        };
+        connection.run_script("CREATE TABLE t(a, b); PRAGMA writable_schema = ON").unwrap();
+        let edit = "UPDATE sqlite_schema SET sql = 'CREATE TABLE t(renamed)' WHERE name = 't'";
+        connection.execute(edit, ()).unwrap();
+        connection.run_script(ending).unwrap();
+        assert_eq!(columns(&connection), "a, b");
+        connection.reset().unwrap();
+        assert_eq!(columns(&connection), "renamed", "behind {ending:?}");
+        assert_eq!(columns(&connect(&files)), "renamed");
+    }
 }
 
 fn a_lock_that_the_program_wants_stays() {
@@ -418,19 +469,20 @@ fn every_refused_call_leaves_a_new_connection_or_a_failure() {
     }
 }
 
+/// Runs the texts of a program that a connection is lent to again and again.
+fn use_all(connection: &Connection) {
+    for sql in [READ, "INSERT INTO t VALUES(?1)", "SELECT a FROM t WHERE a LIKE '1%'"] {
+        let statement = connection.prepare(sql).unwrap();
+        statement.query(vec![Value::Integer(1); statement.parameter_count()]).unwrap();
+    }
+}
+
 fn a_reset_reads_and_compiles_nothing_anew() {
-    let texts = [READ, "INSERT INTO t VALUES(?1)", "SELECT a FROM t WHERE a LIKE '1%'"];
     for journal_mode in MODES {
         let files = MemoryVfs::new(1, 0);
         let (first, other) = two_over(&files, journal_mode);
         drop((first, other));
         let (watched, mut connection) = open_watched(&files, shop_settings());
-        let use_all = |connection: &Connection| {
-            for sql in texts {
-                let statement = connection.prepare(sql).unwrap();
-                statement.query(vec![Value::Integer(1); statement.parameter_count()]).unwrap();
-            }
-        };
         use_all(&connection);
         assert_eq!(threads_started_by(|| use_all(&connection)), 0);
 
@@ -446,14 +498,43 @@ fn a_reset_reads_and_compiles_nothing_anew() {
         }
         assert_eq!(pages_read(&connection), before, "{journal_mode:?}");
 
-        // What a PRAGMA set costs one compile of each text, and no second reset costs any.
-        connection.execute("PRAGMA foreign_keys = ON", ()).unwrap();
-        use_all(&connection);
-        connection.reset().unwrap();
-        assert!(threads_started_by(|| use_all(&connection)) > 0);
-        connection.reset().unwrap();
-        assert_eq!(threads_started_by(|| use_all(&connection)), 0);
-        assert_eq!(pages_read(&connection), before, "{journal_mode:?}");
+        // What a user leaves that the texts go by costs a compile of each, and no second reset costs any.
+        let costly = [
+            "PRAGMA foreign_keys = ON",
+            "PRAGMA case_sensitive_like = ON",
+            "PRAGMA analysis_limit = 7",
+            "ATTACH ':memory:' AS x",
+            "CREATE TEMP TABLE v(a)",
+            "ANALYZE",
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql; PRAGMA writable_schema = OFF",
+        ];
+        for script in costly {
+            connection.run_script(script).unwrap();
+            use_all(&connection);
+            assert_eq!(threads_started_by(|| use_all(&connection)), 0, "{script}");
+            let before = pages_read(&connection);
+            connection.reset().unwrap();
+            assert!(threads_started_by(|| use_all(&connection)) > 0, "{script}");
+            connection.reset().unwrap();
+            assert_eq!(threads_started_by(|| use_all(&connection)), 0, "{script}");
+            // The pages stay in the cache. Those that were read of a database that is closed count no more.
+            assert!(pages_read(&connection) <= before, "{journal_mode:?}: {script}");
+        }
+
+        // A table settled the encoding, so that PRAGMA changes nothing.
+        let free = [
+            "PRAGMA cache_size = 77",
+            "PRAGMA busy_timeout = 7",
+            "PRAGMA synchronous = OFF",
+            "PRAGMA encoding = 'UTF-16be'",
+            "CREATE TABLE IF NOT EXISTS u(a)",
+        ];
+        for script in free {
+            connection.run_script(script).unwrap();
+            use_all(&connection);
+            connection.reset().unwrap();
+            assert_eq!(threads_started_by(|| use_all(&connection)), 0, "{script}");
+        }
     }
 
     // A connection that never read its file does not begin to by a reset, so one of a file that is none can be reset.
