@@ -949,8 +949,8 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 323,361      | 17,481              |
-| unsupported | 0            | 2,274               |
+| passed      | 323,361      | 17,510              |
+| unsupported | 0            | 2,245               |
 | left out    | 0            | 29,017              |
 
 - **Failed:** three records. The lists in `scripts/public-tests/known-failures/` name each one with the package it belongs
