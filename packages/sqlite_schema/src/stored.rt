@@ -12,6 +12,7 @@ use rattlebell__sqlite_syntax::{
     TableBody, Text, TextSource,
 };
 
+use crate::alter::in_object;
 use crate::bind::check_stored;
 use crate::define::{
     check_indexable, check_trigger_target, define_index, define_table, define_trigger, define_view,
@@ -28,9 +29,10 @@ use crate::definition::table::{Relation, RelationKind, Table};
 use crate::definition::trigger::Trigger;
 use crate::definition::virtual_table::VirtualTable;
 use crate::environment::Environment;
+use crate::error::alter::AlterFault;
 use crate::error::definition::DefinitionFault;
 use crate::error::name::NameFault;
-use crate::error::{SchemaError, SchemaErrorKind};
+use crate::error::{AlterStage, SchemaError, SchemaErrorKind};
 use crate::protection::{is_shadow_of, keeps_shadows, names_shadow};
 
 impl DatabaseSchema {
@@ -49,32 +51,21 @@ impl DatabaseSchema {
         rows: SchemaRows,
         environment: &Environment,
     ) -> Result<DatabaseSchema, SchemaError> {
-        DatabaseSchema::empty(database, rows.header).with_stored_rows(rows.rows, environment)
+        DatabaseSchema::empty(database, rows.header).with_stored_rows(rows.rows, environment, None)
     }
 
     /// Puts the objects of these rows into a schema that has nothing but its schema table, as `from_rows` does. The rows
-    /// are some that a schema took already, so nobody has to bound them again.
+    /// are some that a schema took already, so nobody has to bound them again. `stage` is the change of ALTER TABLE behind
+    /// which they are read once more, if they are.
     pub(crate) fn with_stored_rows(
-        self,
-        rows: Vec<SchemaRow>,
-        environment: &Environment,
-    ) -> Result<DatabaseSchema, SchemaError> {
-        self.with_rows(rows, environment, |row, detail| {
-            SchemaErrorKind::Malformed { name: row.name.clone(), detail: detail.map(Box::new) }.into()
-        })
-    }
-
-    /// The same with other words for a damaged row than those of whoever reads a schema for the first time, which ALTER
-    /// TABLE has. `describe` makes the error out of what SQLite says about the row, if anything.
-    pub(crate) fn with_rows(
         mut self,
         rows: Vec<SchemaRow>,
         environment: &Environment,
-        describe: impl Fn(&SchemaRow, Option<SchemaErrorKind>) -> SchemaError,
+        stage: Option<AlterStage>,
     ) -> Result<DatabaseSchema, SchemaError> {
         let environment = &environment.for_stored_texts();
         let mut damaged_rows = Vec::new();
-        let mut reader = SchemaReader::new(&self, environment);
+        let mut reader = SchemaReader::new(&self, environment, stage);
         reader.check_size()?;
         let is_writable = self.access() == DatabaseAccess::ReadWrite;
         for row in rows.iter().filter(|row| is_writable || is_read_without_writing(row)) {
@@ -82,7 +73,7 @@ impl DatabaseSchema {
                 Ok(()) => {}
                 Err(RowFault::Unbounded(error)) => return Err(error),
                 Err(RowFault::Damaged(_)) if environment.settings.allows_schema_writes => damaged_rows.push(row.rowid),
-                Err(RowFault::Damaged(detail)) => return Err(describe(row, detail)),
+                Err(RowFault::Damaged(detail)) => return Err(damage(row, detail, stage)),
             }
             reader.check_size()?;
         }
@@ -95,6 +86,14 @@ impl DatabaseSchema {
         self.rows = rows;
         self.damaged_rows = damaged_rows;
         Ok(self)
+    }
+}
+
+/// What a damaged row is refused with. `detail` is what SQLite says about it, if anything. `corruptSchema` in `prepare.c`.
+fn damage(row: &SchemaRow, detail: Option<SchemaErrorKind>, stage: Option<AlterStage>) -> SchemaError {
+    match stage {
+        Some(stage) => in_object(row, Some(stage), detail.unwrap_or(AlterFault::Misfit.into()).into()),
+        None => SchemaErrorKind::Malformed { name: row.name.clone(), detail: detail.map(Box::new) }.into(),
     }
 }
 
@@ -127,6 +126,8 @@ struct SchemaReader<'a> {
     opened: &'a OpenDatabase,
     header: SchemaHeader,
     environment: &'a Environment,
+    /// The change of ALTER TABLE behind which the rows are read again, if they are.
+    stage: Option<AlterStage>,
     /// The schema table first, then in the order of their rows.
     relations: Vec<StoredRelation>,
     relation_places: BTreeMap<NameKey, usize>,
@@ -174,7 +175,7 @@ struct StoredIndex {
 
 impl<'a> SchemaReader<'a> {
     /// The reader of a schema that has nothing but its schema table yet.
-    fn new(empty: &'a DatabaseSchema, environment: &'a Environment) -> SchemaReader<'a> {
+    fn new(empty: &'a DatabaseSchema, environment: &'a Environment, stage: Option<AlterStage>) -> SchemaReader<'a> {
         let names = schema_table_names(empty.database());
         let (schema_table, tables) = match &empty.schema_table {
             Relation::Table(table) => (StoredRelation::Table(0), vec![StoredTable::new((**table).clone(), Vec::new())]),
@@ -184,6 +185,7 @@ impl<'a> SchemaReader<'a> {
             opened: &empty.opened,
             header: empty.header,
             environment,
+            stage,
             relations: vec![schema_table],
             relation_places: names.iter().map(|name| (NameKey::new(&known_text(name)), 0)).collect(),
             shadows: BTreeSet::new(),
@@ -240,6 +242,11 @@ impl<'a> SchemaReader<'a> {
             source: TextSource::StoredSchema,
             is_renaming: false,
             reads_checks: self.opened.access == DatabaseAccess::ReadWrite,
+            refuses_internal_calls: match self.stage {
+                // `sqlite3InitOne` asks for the bits of ADD COLUMN, of which a rename and DROP COLUMN have one each.
+                Some(AlterStage::Rename | AlterStage::DropColumn | AlterStage::AddColumn) => true,
+                Some(AlterStage::DropConstraint) | None => false,
+            },
             format: self.header.format,
             catalog: None,
         };
