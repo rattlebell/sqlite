@@ -34,6 +34,7 @@ const reasons = {
   build: 'depends on how the test program of SQLite is built, such as on its page size',
   otherFile: 'attaches a second file',
   module: 'needs a virtual table that is no part of the port',
+  hour: 'has an answer that depends on the hour of the day',
 };
 
 const missingModules = ['fts3', 'fts4', 'fts3tokenize', 'fts4aux', 'geopoly', 'rtree', 'rtree_i32'].join('|');
@@ -100,6 +101,9 @@ const isFactMet = (fact) =>
 const isCapable = (expression) => expression.split('||').some((term) => term.split(/&+/u).every(isFactMet));
 
 const findSqlReason = (sql) => sqlNeeds.find(([, isNeeded]) => isNeeded(sql))?.[0] ?? null;
+
+// As a number the time is 0 between midnight and one o'clock.
+const isReadingHour = (sql) => /\bcurrent_time\b/iu.test(sql);
 
 // { sql, isCaught } for a command that runs a constant SQL, { reason } for one that runs another, or null for any other
 // command.
@@ -346,6 +350,14 @@ const createReader = () =>
     if (reason !== null)
     {
       return leaveOut(command, reason);
+    }
+
+    if (type === 'rows' && isReadingHour(sqlWord.value))
+    {
+      // Later tests may need what its statements leave, so they still run.
+      steps.push({ type: 'leftOut', line: command.line, count: 1, reason: reasons.hour, isChanging: false });
+
+      return addRecord(command.line, sqlWord.value, { type: 'taken' });
     }
 
     const text = type === 'rows' ? normalizeList(expected) : expected;
