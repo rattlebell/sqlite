@@ -220,10 +220,20 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
 }
 ```
 
-- **A transaction writes one of them**, whatever it reads, and beside it the temporary one. A second one, also one in
-  memory, is the error `a transaction cannot write several databases`, where SQLite commits them together. `BEGIN
-  IMMEDIATE`, `BEGIN EXCLUSIVE`, and an ANALYZE or a REINDEX without a name mean every database, so while one is attached
-  they fail with it too.
+- **A transaction changes one of them**, whatever it reads, and beside it the temporary one. The statement that would
+  change a second one, also one in memory, is `ErrorKind::SeveralDatabases` before it changes it, where SQLite commits
+  them together. It is undone, and what the transaction did before stands and can be committed. What a savepoint takes
+  back was no change, and neither is what finds nothing to change, such as a DELETE from an empty table, or a row that
+  breaks a constraint before anything is written, such as a taken key. A change of a virtual table is one of the
+  database it is in, whatever the table writes and when. An ANALYZE without a name changes every database, so it fails
+  so while one is attached, and a REINDEX without a name does where two of them have an index with an entry.
+- **A transaction locks each of them that it is to write**, as in SQLite: `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` take
+  the lock of every one but those that are only read. So a lock on a second file keeps other processes out, over many
+  transactions with `PRAGMA other.locking_mode = EXCLUSIVE`. Where another connection holds one of the locks, the call
+  is `ErrorKind::Busy` and gives back those it took.
+- **The database that changed decides the commit.** Another connection may read one that the transaction locked and did
+  not change: the COMMIT succeeds beside it unless a commit hook is set, where SQLite answers `database is locked`. If a
+  savepoint took back a change of that one, a `Rows` of this connection over it can end as behind a rollback.
 - **What the connection may, the file may**: the one of a connection that only reads is attached to be read. It comes
   through `Settings::vfs`, a new one gets the encoding of the main one, and one with another encoding is refused, as in
   SQLite. One that gets another encoding later, from another connection, is in the way of the statements that name it
@@ -632,7 +642,9 @@ These differ from the library of SQLite:
 | `move_to` of a `Blob` in a new schema    | looks its names up again          | keeps the place of the column    |
 | a length asked of a `Blob` that ended    | 0 behind a rollback at once       | 0 once `move_to` failed          |
 | `close` of a `Blob` behind a rollback    | an error                          | only where a call met it before  |
-| a transaction that writes two databases  | an error                          | commits both                     |
+| a transaction that changes two databases | an error                          | commits both                     |
+| COMMIT beside a reader of a locked file  | succeeds where it is unchanged    | `database is locked`             |
+| DELETE from an empty table               | leaves the file                   | counts in the `data_version`     |
 | a URI behind ATTACH                      | a path, until a setting is on     | as the open of the main one says |
 | `last_insert_rowid()` behind a VACUUM    | stays                             | counts views and triggers in     |
 
@@ -878,6 +890,9 @@ What the planner refuses is `ErrorKind::Unsupported`, whose message names it. Th
 but a SELECT is on it, so the file behind ATTACH and `VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
+
+A transaction that changes two databases is `ErrorKind::SeveralDatabases`, since a commit that is whole in both after a
+crash needs the super-journal of SQLite, which this version does not write. "Several databases" above says what works.
 
 Many CREATE statements in a row take long in a database that has thousands of tables, since each of them reads the whole
 schema.

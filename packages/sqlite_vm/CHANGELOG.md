@@ -89,6 +89,17 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     text is `machine.failure(statement).map(CallError::message)`. `Machine::describe` gives the same for the `VmError`
     of a call.
   - `ConstraintKind` has the new variant `Restrict`, whose code is that of `Trigger`, and is `#[non_exhaustive]`.
+- lock several databases in one transaction (#93)
+  - A program can name several databases to write them, and the transaction holds the lock of each. It changes at most one
+    durable database, so `VmError::SeveralDatabasesWritten` is `VmError::SeveralDatabasesChanged` and comes with the
+    first change of a second one, where it came before the first lock.
+  - Such a program rolls back a copy of `Machine::copy_pages` that stands by half in a database it names, also where it
+    is refused later.
+  - `Instruction::VirtualCreate`, `VirtualDestroy`, `VirtualRename`, and `VirtualUpdate` have the new field `database`,
+    the one that the table is in. It counts as changed before the module is called.
+  - `HostStatement` has the new method `note_held_change`. A module with constraint support that keeps changes back until
+    the commit calls it before the first of them, and a layer around a host hands it on.
+  - `Instruction::ClearTree` leaves an empty tree as it is, and changes no database there.
 
 ### Features
 

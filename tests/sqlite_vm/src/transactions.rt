@@ -15,7 +15,7 @@ use rattlebell__sqlite_vm::{
     ViolationTiming, VmError, WriteIntent,
 };
 use sqlite_test_support::databases::{new_database, open_btree};
-use sqlite_test_support::files::{plant_file, read_file};
+use sqlite_test_support::files::{overwrite_bytes, read_file};
 use sqlite_test_support::pages::geometry;
 
 use super::stored_table::{
@@ -49,6 +49,7 @@ pub fn run() {
     check_postponed_violations();
     check_temporary_database();
     check_two_durable_databases();
+    check_commit_beside_a_locked_database();
     check_attach_and_detach();
     check_copy_beside_a_durable_database();
     check_busy_at_begin();
@@ -109,6 +110,16 @@ fn durable_rowids(vfs: &MemoryVfs, table: StoredTable) -> Vec<i64> {
 /// The integers a statement still gives.
 fn rest(machine: &mut Machine, statement: StatementId) -> Result<Vec<i64>, VmError> {
     remaining_rows(machine, statement).map(integers_of_rows)
+}
+
+/// Commits `rowid` in `kept` behind a savepoint that took it back in `undone`, a table of another database.
+fn commit_beside_an_undone_change(machine: &mut Machine, undone: StoredTable, kept: StoredTable, rowid: i64) {
+    begin(machine);
+    savepoint(machine, "a");
+    execute(machine, insert(undone, &[rowid])).unwrap();
+    roll_back_to(machine, "a");
+    execute(machine, insert(kept, &[rowid])).unwrap();
+    commit(machine).unwrap();
 }
 
 fn check_autocommit() {
@@ -698,15 +709,51 @@ fn check_two_durable_databases() {
     begin(&mut machine);
     execute(&mut machine, insert(table, &[2])).unwrap();
     assert_eq!(rowids(&mut machine, other), [1]);
-    assert_eq!(execute(&mut machine, insert(other, &[3])), Err(VmError::SeveralDatabasesWritten));
+    assert_eq!(execute(&mut machine, insert(other, &[3])), Err(VmError::SeveralDatabasesChanged));
     assert!(machine.is_in_transaction());
     commit(&mut machine).unwrap();
     assert_eq!((rowids(&mut machine, table), rowids(&mut machine, other)), (vec![2], vec![1]));
     execute(&mut machine, insert(other, &[3])).unwrap();
 
-    let write_both = build_program(&[WRITING, DatabaseUse { database: other.database, ..WRITING }], |_| {});
-    assert_eq!(execute(&mut machine, write_both), Err(VmError::SeveralDatabasesWritten));
+    // A program that names both to write them takes both locks, and under autocommit none outlives it.
+    let lock_both = build_program(&[WRITING, DatabaseUse { database: other.database, ..WRITING }], |_| {});
+    execute(&mut machine, lock_both).unwrap();
+    let write_both = || inserting_into(&[(table, &[5]), (other, &[5])], |_| {});
+    assert_eq!(execute(&mut machine, write_both()), Err(VmError::SeveralDatabasesChanged));
     execute(&mut connect(&vfs), insert(table, &[4])).unwrap();
+
+    // The undo of a statement and a rollback to a savepoint take back which one the transaction changed.
+    begin(&mut machine);
+    assert_eq!(execute(&mut machine, write_both()), Err(VmError::SeveralDatabasesChanged));
+    execute(&mut machine, insert(other, &[6])).unwrap();
+    assert_eq!(execute(&mut machine, insert(table, &[6])), Err(VmError::SeveralDatabasesChanged));
+    roll_back(&mut machine);
+    commit_beside_an_undone_change(&mut machine, table, other, 7);
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, other)), (vec![2, 4], vec![1, 3, 7]));
+}
+
+/// The database that the transaction did not change ends with it, whoever is in its way.
+fn check_commit_beside_a_locked_database() {
+    let (vfs, mut machine, table) = open_with_table();
+    execute(&mut machine, insert(table, &[1, 2])).unwrap();
+    let other = attach(&vfs, &mut machine, "/other");
+    let other = create_table(&mut machine, other);
+    let mut second = connect(&vfs);
+    let reader = start(&mut second, select(table));
+
+    let own_reader = start(&mut machine, select(table));
+    commit_beside_an_undone_change(&mut machine, table, other, 3);
+    assert!(!machine.is_in_transaction());
+    assert_eq!(rest(&mut machine, own_reader), Err(VmError::AbortedByRollback));
+
+    assert_eq!(rest(&mut second, reader), Ok(vec![2]));
+    execute(&mut second, insert(table, &[4])).unwrap();
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, other)), (vec![1, 2, 4], vec![3]));
+
+    // Where nobody is in the way it commits, and the statement that reads there goes on.
+    let own_reader = start(&mut machine, select(table));
+    commit_beside_an_undone_change(&mut machine, table, other, 5);
+    assert_eq!(rest(&mut machine, own_reader), Ok(vec![2, 4]));
 }
 
 fn check_attach_and_detach() {
@@ -797,8 +844,9 @@ fn check_copy_beside_a_durable_database() {
     let trees = machine.detach(copy).unwrap();
     let attached = machine.attach(trees).unwrap();
     assert_eq!(attached, DatabaseId::attached(5));
-    let write_both = build_program(&[WRITING, DatabaseUse { database: attached, ..WRITING }], |_| {});
-    assert_eq!(execute(&mut machine, write_both), Err(VmError::SeveralDatabasesWritten));
+    let copied = StoredTable { database: attached, ..copied };
+    let write_both = inserting_into(&[(table, &[5]), (copied, &[5])], |_| {});
+    assert_eq!(execute(&mut machine, write_both), Err(VmError::SeveralDatabasesChanged));
 }
 
 fn check_busy_at_begin() {
@@ -993,10 +1041,8 @@ fn check_damage() {
     let damaged = create_table(&mut machine, MAIN);
     execute(&mut machine, insert(table, &[1])).unwrap();
     drop(machine);
-    let mut file = read_file(&*vfs, DATABASE);
     // No page of a tree begins with this byte.
-    file[(damaged.root.get() as usize - 1) * 512] = 0x77;
-    plant_file(&*vfs, DATABASE, &file);
+    overwrite_bytes(&*vfs, DATABASE, (damaged.root.get() as usize - 1) * 512, &[0x77]);
 
     let mut machine = connect(&vfs);
     let is_damage = |answer: Result<(), VmError>| answer.unwrap_err().code().number() == 11;

@@ -1,0 +1,469 @@
+//! What a transaction over several files locks, which one it may change, and how it ends in each of them.
+
+use rattlebell__sqlite::{BlobAccess, BlobPlace, Connection, ErrorKind, MemoryVfs};
+use sqlite_test_support::files::{overwrite_bytes, read_file};
+use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal};
+
+use crate::hooks::notes::Listener;
+use crate::support::{connect, connect_to_file, failure, locked, open_watched, rows, PATH};
+
+pub fn run() {
+    a_migrator_keeps_the_others_out();
+    a_begin_locks_every_file();
+    a_lock_in_the_way_leaves_none_behind();
+    a_transaction_changes_one_file();
+    what_is_undone_was_no_change();
+    a_blob_is_open_behind_a_refusal();
+    a_change_of_a_virtual_table_is_one_of_its_file();
+    half_a_row_of_a_virtual_table_is_a_change();
+    what_finds_nothing_is_no_change();
+    a_reader_of_an_empty_file_keeps_no_commit_back();
+    a_reader_of_an_unchanged_file_keeps_no_commit_back();
+    a_reader_of_a_changed_file_keeps_the_commit_back();
+    a_vacuum_at_the_commit_keeps_no_commit_back();
+    a_commit_hook_waits_for_every_lock();
+    a_fault_of_a_file_beside_loses_nothing();
+}
+
+const SIDE: &str = "side.db";
+
+/// Has the file `side.db` attached beside the main one, each with the table `t`.
+fn connect_beside_side(files: &MemoryVfs) -> Connection {
+    let connection = connect(files);
+    connection.run_script("CREATE TABLE t(a); ATTACH 'side.db' AS side; CREATE TABLE side.t(a)").unwrap();
+    connection
+}
+
+/// A connection to the file at `path` with a transaction that reads it.
+fn read_from(files: &MemoryVfs, path: &str) -> Connection {
+    let reader = connect_to_file(files, path);
+    reader.run_script("BEGIN; SELECT count(*) FROM sqlite_schema").unwrap();
+    reader
+}
+
+fn refused() -> (ErrorKind, i32, String) {
+    (ErrorKind::SeveralDatabases, 1, String::from("a transaction cannot write several databases"))
+}
+
+/// The statements are those of a web framework: a lock on a second file, held over all of its transactions.
+fn a_migrator_keeps_the_others_out() {
+    let lock = "attach 'shop.db-migration-lock' as migration_lock; \
+        pragma migration_lock.locking_mode = exclusive; \
+        pragma migration_lock.user_version = 1";
+    let files = MemoryVfs::new(1, 0);
+    let one = connect(&files);
+    let two = connect(&files);
+    one.run_script(lock).unwrap();
+    let is_kept_out = || failure(two.run_script(lock)) == locked();
+    for step in [
+        "begin immediate",
+        "create table migration(name)",
+        "commit",
+        "begin immediate",
+        "insert into migration values('first')",
+        "commit",
+        "begin immediate",
+        "rollback",
+    ] {
+        assert!(is_kept_out(), "before {step}");
+        one.execute(step, ()).unwrap();
+    }
+    assert!(is_kept_out());
+    assert_eq!(rows(&two, "select name from main.migration"), ["first"]);
+    one.execute("detach migration_lock", ()).unwrap();
+    two.run_script(&format!("{lock}; begin immediate; commit")).unwrap();
+}
+
+fn a_begin_locks_every_file() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    one.run_script("ATTACH 'more.db' AS more; CREATE TABLE more.t(a)").unwrap();
+    for (begin, may_read) in [("BEGIN IMMEDIATE", true), ("BEGIN EXCLUSIVE", false)] {
+        for changed in ["main", "side", "more"] {
+            one.execute(begin, ()).unwrap();
+            for path in [PATH, SIDE, "more.db"] {
+                let other = connect_to_file(&files, path);
+                assert_eq!(failure(other.execute("BEGIN IMMEDIATE", ())), locked(), "{begin} {path}");
+                assert_eq!(other.query("SELECT * FROM t", ()).is_ok(), may_read, "{begin} {path}");
+            }
+            one.run_script(&format!("INSERT INTO {changed}.t VALUES('{begin}'); COMMIT")).unwrap();
+            for path in [PATH, SIDE, "more.db"] {
+                connect_to_file(&files, path).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
+            }
+            let inserted = rows(&one, &format!("SELECT count(*) FROM {changed}.t WHERE a = '{begin}'"));
+            assert_eq!(inserted, ["1"], "{begin} {changed}");
+        }
+    }
+}
+
+fn a_lock_in_the_way_leaves_none_behind() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    let other = connect_to_file(&files, SIDE);
+    other.execute("BEGIN IMMEDIATE", ()).unwrap();
+    for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+        assert_eq!(failure(one.execute(begin, ())), locked(), "{begin}");
+        assert_eq!(one.is_autocommit(), Ok(true), "{begin}");
+        connect(&files).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
+    }
+    // A transaction that has the main one already keeps it, and goes on once the other one is free.
+    one.run_script("BEGIN; INSERT INTO main.t VALUES(1)").unwrap();
+    assert_eq!(failure(one.execute("INSERT INTO side.t VALUES(1)", ())), locked());
+    other.execute("COMMIT", ()).unwrap();
+    assert_eq!(failure(one.execute("INSERT INTO side.t VALUES(1)", ())), refused());
+    one.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&one, "SELECT a FROM main.t"), ["1"]);
+}
+
+fn a_transaction_changes_one_file() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    for (begin, first, second) in [("BEGIN", "main", "side"), ("BEGIN IMMEDIATE", "side", "main")] {
+        one.run_script(&format!("DELETE FROM main.t; DELETE FROM side.t; {begin}")).unwrap();
+        one.execute(&format!("INSERT INTO {first}.t VALUES(1)"), ()).unwrap();
+        for sql in ["INSERT INTO @.t VALUES(1)", "CREATE TABLE @.u(a)", "PRAGMA @.user_version = 5", "DROP TABLE @.t"] {
+            let sql = sql.replace("@", second);
+            assert_eq!(failure(one.execute(&sql, ())), refused(), "{begin} {sql}");
+        }
+        // What finds no row to change is no change, and the temporary one does not count.
+        one.execute(&format!("UPDATE {second}.t SET a = 2"), ()).unwrap();
+        one.run_script("CREATE TEMP TABLE IF NOT EXISTS u(a)").unwrap();
+        one.run_script(&format!("INSERT INTO {first}.t VALUES(3); COMMIT")).unwrap();
+        assert_eq!(rows(&one, &format!("SELECT a FROM {first}.t")), ["1", "3"], "{begin}");
+        assert!(rows(&one, &format!("SELECT a FROM {second}.t")).is_empty(), "{begin}");
+        assert!(rows(&one, &format!("SELECT name FROM {second}.sqlite_schema WHERE name = 'u'")).is_empty());
+    }
+    // One in memory counts too.
+    one.run_script("ATTACH ':memory:' AS memory; CREATE TABLE memory.t(a); BEGIN; DELETE FROM main.t").unwrap();
+    one.execute("INSERT INTO main.t VALUES(1)", ()).unwrap();
+    assert_eq!(failure(one.execute("INSERT INTO memory.t VALUES(1)", ())), refused());
+    one.run_script("COMMIT; DETACH memory").unwrap();
+
+    // Without a transaction the whole statement is undone, and no lock outlives it. An empty index is not made anew.
+    one.run_script("DELETE FROM side.t; CREATE INDEX main.i ON t(a); CREATE INDEX side.i ON t(a); REINDEX").unwrap();
+    one.execute("INSERT INTO side.t VALUES(1)", ()).unwrap();
+    assert_eq!(failure(one.execute("REINDEX", ())), refused());
+    connect(&files).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
+}
+
+fn what_is_undone_was_no_change() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    for begin in ["BEGIN", "BEGIN IMMEDIATE"] {
+        one.run_script(&format!("{begin}; SAVEPOINT s; INSERT INTO main.t VALUES(1); ROLLBACK TO s")).unwrap();
+        one.run_script("INSERT INTO side.t VALUES(2)").unwrap();
+        // The savepoint knows of a change from before it.
+        one.run_script("SAVEPOINT later; INSERT INTO side.t VALUES(3); ROLLBACK TO later").unwrap();
+        assert_eq!(failure(one.execute("INSERT INTO main.t VALUES(3)", ())), refused(), "{begin}");
+        one.execute("COMMIT", ()).unwrap();
+        // The savepoint that began the transaction commits it.
+        one.run_script("SAVEPOINT s; DELETE FROM side.t; ROLLBACK TO s; INSERT INTO main.t VALUES(4); RELEASE s").unwrap();
+    }
+    assert_eq!(rows(&one, "SELECT a FROM main.t"), ["4", "4"]);
+    assert_eq!(rows(&one, "SELECT a FROM side.t"), ["2", "2"]);
+
+    // A trigger refuses the statement in its middle, which gives back the change that came first.
+    let trigger = "CREATE TEMP TRIGGER r AFTER INSERT ON side.t BEGIN INSERT INTO main.t VALUES(new.a); END";
+    one.run_script(&format!("{trigger}; BEGIN")).unwrap();
+    assert_eq!(failure(one.execute("INSERT INTO side.t VALUES(5)", ())), refused());
+    one.run_script("INSERT INTO main.t VALUES(6); COMMIT").unwrap();
+    assert_eq!(rows(&one, "SELECT a FROM main.t"), ["4", "4", "6"]);
+    assert_eq!(rows(&one, "SELECT a FROM side.t"), ["2", "2"]);
+}
+
+fn a_blob_is_open_behind_a_refusal() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    one.run_script("INSERT INTO side.t VALUES(x'0102'); BEGIN; SAVEPOINT s; INSERT INTO main.t VALUES(1)").unwrap();
+    let place = BlobPlace { database: "side", table: "t", column: "a", rowid: 1 };
+    let mut blob = one.open_blob(place, BlobAccess::ReadWrite).unwrap();
+    assert_eq!(failure(blob.write_at(0, &[9])), refused());
+    let mut bytes = [0; 2];
+    blob.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [1, 2]);
+    blob.close().unwrap();
+    one.execute("ROLLBACK TO s", ()).unwrap();
+    let mut blob = one.open_blob(place, BlobAccess::ReadWrite).unwrap();
+    blob.write_at(0, &[9]).unwrap();
+    blob.close().unwrap();
+    assert_eq!(failure(one.execute("INSERT INTO main.t VALUES(1)", ())), refused());
+    one.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&one, "SELECT hex(a) FROM side.t"), ["0902"]);
+}
+
+/// The table holds some of these back until the COMMIT, so it is not asked for any of them.
+fn a_change_of_a_virtual_table_is_one_of_its_file() {
+    let insert = "INSERT INTO f(rowid, a) VALUES(1, 'word')";
+    for (options, change) in [
+        (", content=''", insert),
+        (", content='t'", insert),
+        (", content='', columnsize=0", insert),
+        ("", "INSERT OR REPLACE INTO f(rowid, a) VALUES(1, 'word')"),
+        ("", "INSERT INTO f(f) VALUES('optimize')"),
+        ("", "UPDATE f SET a = 'word' WHERE rowid = 7"),
+        ("", "DELETE FROM f WHERE a = 'other'"),
+        ("", "ALTER TABLE main.f RENAME TO g"),
+        ("", "DROP TABLE main.f"),
+        ("", "CREATE VIRTUAL TABLE main.g USING fts5(a)"),
+    ] {
+        let files = MemoryVfs::new(1, 0);
+        let one = connect_beside_side(&files);
+        one.execute(&format!("CREATE VIRTUAL TABLE main.f USING fts5(a{options})"), ()).unwrap();
+        one.run_script("INSERT INTO f(rowid, a) VALUES(7, 'other'); BEGIN; INSERT INTO side.t VALUES(1)").unwrap();
+        assert_eq!(failure(one.execute(change, ())), refused(), "{options} {change}");
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&one, "SELECT a FROM side.t"), ["1"], "{options} {change}");
+        assert!(rows(&one, "SELECT rowid FROM f('word')").is_empty(), "{options} {change}");
+
+        // It counts from the call on, though the table may have written nothing yet.
+        one.run_script(&format!("BEGIN; {change}")).unwrap();
+        assert_eq!(failure(one.execute("INSERT INTO side.t VALUES(2)", ())), refused(), "{options} {change}");
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&one, "SELECT a FROM side.t"), ["1"], "{options} {change}");
+    }
+
+    // One of the temporary database never counts.
+    let one = connect_beside_side(&MemoryVfs::new(1, 0));
+    one.run_script("CREATE VIRTUAL TABLE temp.f USING fts5(a); BEGIN; INSERT INTO side.t VALUES(1)").unwrap();
+    one.run_script(&format!("{insert}; COMMIT")).unwrap();
+    assert_eq!(rows(&one, "SELECT rowid FROM f('word')"), ["1"]);
+
+    // A row whose key is taken changed nothing. One before it did.
+    for (table, columns, others) in [("fts5(a)", "(rowid, a)", "'word'"), ("rtree(a, b, c)", "", "2, 3")] {
+        let one = connect_beside_side(&MemoryVfs::new(1, 0));
+        let taken = format!("INTO f{columns} VALUES(1, {others})");
+        one.run_script(&format!("CREATE VIRTUAL TABLE main.f USING {table}; INSERT {taken}")).unwrap();
+        one.run_script(&format!("BEGIN; INSERT OR IGNORE {taken}")).unwrap();
+        assert_eq!(failure(one.execute(&format!("INSERT {taken}"), ())).1 & 0xFF, 19, "{table}");
+        one.run_script("INSERT INTO side.t VALUES(1); COMMIT").unwrap();
+        assert_eq!(rows(&one, "SELECT count(*) FROM f"), ["1"], "{table}");
+
+        let change = format!("INSERT INTO f{columns} VALUES(2, {others})");
+        one.run_script(&format!("BEGIN; {change}; INSERT OR IGNORE {taken}")).unwrap();
+        assert_eq!(failure(one.execute("INSERT INTO side.t VALUES(2)", ())), refused(), "{table}");
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&one, "SELECT a FROM side.t"), ["1"], "{table}");
+    }
+}
+
+/// The table writes its own tables one after another, so an index over the last one breaks behind the others. What it
+/// wrote stays in a transaction begun by hand, as in SQLite, with the keys that it violates.
+fn half_a_row_of_a_virtual_table_is_a_change() {
+    for clause in ["INSERT OR IGNORE", "INSERT"] {
+        let one = connect_beside_side(&MemoryVfs::new(1, 0));
+        one.run_script(
+            "CREATE VIRTUAL TABLE main.f USING rtree(id, b, c, +d); \
+            CREATE UNIQUE INDEX main.u ON f_rowid(a0); \
+            INSERT INTO f VALUES(1, 2, 3, 'x'); \
+            BEGIN",
+        )
+        .unwrap();
+        let answer = one.execute(&format!("{clause} INTO f VALUES(2, 2, 3, 'x')"), ());
+        assert_eq!(answer.is_ok(), clause == "INSERT OR IGNORE", "{clause}");
+        assert_eq!(failure(one.execute("INSERT INTO side.t VALUES(1)", ())), refused(), "{clause}");
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&one, "SELECT id FROM f ORDER BY id"), ["1", "2"], "{clause}");
+    }
+
+    let one = connect(&MemoryVfs::new(1, 0));
+    one.run_script(
+        "PRAGMA foreign_keys = ON; \
+        CREATE VIRTUAL TABLE f USING fts5(a); \
+        CREATE UNIQUE INDEX u ON f_content(c0); \
+        CREATE TABLE child(x REFERENCES f_content(id) DEFERRABLE INITIALLY DEFERRED); \
+        INSERT INTO f(rowid, a) VALUES(1, 'one'), (2, 'two'); \
+        INSERT INTO child VALUES(1); \
+        BEGIN",
+    )
+    .unwrap();
+    assert_eq!(failure(one.execute("INSERT OR REPLACE INTO f(rowid, a) VALUES(1, 'two')", ())).1 & 0xFF, 19);
+    assert_eq!(rows(&one, "SELECT id FROM f_content"), ["2"]);
+    assert_eq!(failure(one.execute("COMMIT", ())).1, 787);
+    one.execute("ROLLBACK", ()).unwrap();
+    assert_eq!(rows(&one, "SELECT id FROM f_content"), ["1", "2"]);
+
+    // The first program of this one fails, but the end of the terms of the row waits in memory for the COMMIT by then.
+    // The other table waits too, so neither hears of the other.
+    let one = connect_beside_side(&MemoryVfs::new(1, 0));
+    one.run_script(
+        "PRAGMA foreign_keys = ON; \
+        CREATE VIRTUAL TABLE main.f USING fts5(a, columnsize=0); \
+        CREATE TABLE main.child(x REFERENCES f_content(id)); \
+        INSERT INTO f(rowid, a) VALUES(1, 'one'); \
+        INSERT INTO child VALUES(1); \
+        CREATE VIRTUAL TABLE side.g USING fts5(a, content='', columnsize=0); \
+        BEGIN",
+    )
+    .unwrap();
+    assert_eq!(failure(one.execute("INSERT OR REPLACE INTO f(rowid, a) VALUES(1, 'two')", ())).1, 787);
+    assert_eq!(failure(one.execute("INSERT INTO side.g(rowid, a) VALUES(1, 'x')", ())), refused());
+    one.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&one, "SELECT a FROM f"), ["one"]);
+}
+
+fn what_finds_nothing_is_no_change() {
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).execute("PRAGMA auto_vacuum = INCREMENTAL", ()).unwrap();
+    let one = connect_beside_side(&files);
+    let (nothing, insert) = ("DELETE FROM main.t; PRAGMA main.incremental_vacuum", "INSERT INTO side.t VALUES(1)");
+    for script in [format!("{nothing}; {insert}"), format!("{insert}; {nothing}")] {
+        one.run_script(&format!("BEGIN; {script}; COMMIT")).unwrap();
+    }
+    assert_eq!(rows(&one, "SELECT a FROM side.t"), ["1", "1"]);
+
+    // With a row to delete, and with a page to give up, each is a change.
+    one.run_script("INSERT INTO main.t VALUES(zeroblob(50000))").unwrap();
+    one.run_script(&format!("BEGIN; {insert}")).unwrap();
+    assert_eq!(failure(one.execute("DELETE FROM main.t", ())), refused());
+    one.run_script(&format!("COMMIT; DELETE FROM main.t; BEGIN; {insert}")).unwrap();
+    assert_eq!(failure(one.execute("PRAGMA main.incremental_vacuum", ())), refused());
+    one.execute("COMMIT", ()).unwrap();
+}
+
+/// The first page that the BEGIN gives an empty file is not made then, and no change that anybody asked for.
+fn a_reader_of_an_empty_file_keeps_no_commit_back() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect(&files);
+    one.run_script("CREATE TABLE t(a); ATTACH 'side.db' AS side").unwrap();
+    let reader = read_from(&files, SIDE);
+    one.run_script("BEGIN IMMEDIATE; INSERT INTO t VALUES(1); COMMIT").unwrap();
+    assert_eq!(one.is_autocommit(), Ok(true));
+    assert_eq!(read_file(&files, SIDE), []);
+    assert_eq!(rows(&connect(&files), "SELECT a FROM t"), ["1"]);
+    reader.run_script("COMMIT; CREATE TABLE u(a)").unwrap();
+    one.run_script("INSERT INTO side.u VALUES(2); BEGIN IMMEDIATE; COMMIT").unwrap();
+    assert_eq!(rows(&reader, "SELECT a FROM u"), ["2"]);
+}
+
+/// A page that a savepoint brought back is written again, for which the reader is in the way.
+fn a_reader_of_an_unchanged_file_keeps_no_commit_back() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    one.run_script("INSERT INTO main.t VALUES(1), (2); INSERT INTO side.t VALUES(1), (2)").unwrap();
+    let before = read_file(&files, PATH);
+    let undone = "BEGIN; SAVEPOINT s; INSERT INTO main.t VALUES(3); ROLLBACK TO s; INSERT INTO side.t VALUES(4)";
+
+    // A statement of the connection that still reads there ends as behind a ROLLBACK.
+    let reader = read_from(&files, PATH);
+    let mut own = one.stream("SELECT a FROM main.t", ()).unwrap();
+    assert!(own.next().unwrap().is_ok());
+    let mut elsewhere = one.stream("SELECT a FROM side.t", ()).unwrap();
+    assert!(elsewhere.next().unwrap().is_ok());
+    one.run_script(&format!("{undone}; COMMIT")).unwrap();
+    assert_eq!(one.is_autocommit(), Ok(true));
+    let ended = (ErrorKind::Aborted, 516, String::from("abort due to ROLLBACK"));
+    assert_eq!(failure(own.next().unwrap()), ended);
+    assert!(elsewhere.next().unwrap().is_ok());
+    drop((own, elsewhere));
+    assert!(read_file(&files, PATH) == before);
+    assert_eq!(rows(&connect_to_file(&files, SIDE), "SELECT a FROM t"), ["1", "2", "4"]);
+    reader.run_script("COMMIT; INSERT INTO t VALUES(5)").unwrap();
+
+    // With nobody in the way it goes on.
+    let mut own = one.stream("SELECT a FROM main.t", ()).unwrap();
+    assert!(own.next().unwrap().is_ok());
+    one.run_script(&format!("{undone}; COMMIT")).unwrap();
+    assert_eq!(own.count(), 2);
+    assert_eq!(rows(&one, "SELECT a FROM main.t"), ["1", "2", "5"]);
+}
+
+/// The file that changed is the first one, wherever it stands among them, so its failure leaves everything open.
+fn a_reader_of_a_changed_file_keeps_the_commit_back() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    for (changed, path, other, other_path) in [("main", PATH, "side", SIDE), ("side", SIDE, "main", PATH)] {
+        let reader = read_from(&files, path);
+        one.run_script(&format!("BEGIN IMMEDIATE; INSERT INTO {changed}.t VALUES(1)")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(failure(one.execute("COMMIT", ())), locked(), "{changed}");
+            assert_eq!(one.is_autocommit(), Ok(false), "{changed}");
+            let locked_out = connect_to_file(&files, other_path).execute("BEGIN IMMEDIATE", ());
+            assert_eq!(failure(locked_out), locked(), "{changed}");
+        }
+        assert_eq!(failure(one.execute(&format!("INSERT INTO {other}.t VALUES(1)"), ())), refused(), "{changed}");
+        reader.execute("COMMIT", ()).unwrap();
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&connect_to_file(&files, path), "SELECT a FROM t"), ["1"], "{changed}");
+        connect_to_file(&files, other_path).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
+    }
+}
+
+/// The first byte of the number in the header that tells an incremental auto-vacuum from a full one.
+const INCREMENTAL_VACUUM_OFFSET: usize = 64;
+
+/// A full auto-vacuum gives up the free pages with each commit, also one that holds the lock alone.
+fn a_vacuum_at_the_commit_keeps_no_commit_back() {
+    for is_read in [false, true] {
+        let files = MemoryVfs::new(1, 0);
+        let script = "PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(a); INSERT INTO t VALUES(zeroblob(50000))";
+        connect(&files).run_script(&format!("{script}; DELETE FROM t")).unwrap();
+        // The PRAGMA would give them up itself, so the header is told that each commit does.
+        overwrite_bytes(&files, PATH, INCREMENTAL_VACUUM_OFFSET, &[0; 4]);
+        let one = connect(&files);
+        one.run_script("ATTACH 'side.db' AS side; CREATE TABLE side.t(a)").unwrap();
+        let free_pages = rows(&one, "PRAGMA main.freelist_count");
+        assert_ne!(free_pages, ["0"]);
+        let reader = is_read.then(|| read_from(&files, PATH));
+        one.run_script("BEGIN IMMEDIATE; INSERT INTO side.t VALUES(1); COMMIT").unwrap();
+        drop(reader);
+        let left = rows(&one, "PRAGMA main.freelist_count");
+        assert_eq!(left, if is_read { free_pages } else { vec![String::from("0")] });
+        assert_eq!(rows(&one, "PRAGMA main.integrity_check"), ["ok"]);
+        assert_eq!(rows(&connect_to_file(&files, SIDE), "SELECT a FROM t"), ["1"]);
+    }
+}
+
+/// As SQLite: the hook is asked once every file that the transaction writes can be locked, whichever one it changed.
+fn a_commit_hook_waits_for_every_lock() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect_beside_side(&files);
+    let journal = Listener::on(&one).journal;
+    let questions = || journal.take_calls().iter().filter(|line| *line == "commit?").count();
+    for (path, changed) in [(SIDE, "main"), (PATH, "side")] {
+        let reader = read_from(&files, path);
+        one.run_script(&format!("BEGIN IMMEDIATE; INSERT INTO {changed}.t VALUES(1)")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(failure(one.execute("COMMIT", ())), locked(), "{changed}");
+            assert_eq!(one.is_autocommit(), Ok(false), "{changed}");
+            assert_eq!(rows(&one, &format!("SELECT a FROM {changed}.t")), ["1"], "{changed}");
+        }
+        assert_eq!(questions(), 0, "{changed}");
+        reader.execute("COMMIT", ()).unwrap();
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(questions(), 1, "{changed}");
+        connect_to_file(&files, PATH).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
+        connect_to_file(&files, SIDE).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
+    }
+}
+
+/// Each call of the file system fails in turn, in either file, while main changed and the empty one gets its first page.
+/// The commit tells a fault only where main can be without the change, and no file stays locked.
+fn a_fault_of_a_file_beside_loses_nothing() {
+    let mut hidden = 0;
+    let calls = refuse_every_call(|refusal: Refusal| {
+        let files = MemoryVfs::new(1, 0);
+        connect(&files).execute("CREATE TABLE t(a)", ()).unwrap();
+        let (watched, one) = open_watched(&files, |_| {});
+        one.run_script("ATTACH 'side.db' AS side; BEGIN IMMEDIATE; INSERT INTO t VALUES(1)").unwrap();
+        watched.refuse(refusal);
+        let committed = one.execute("COMMIT", ());
+        let was_refused = watched.lift_refusal();
+        assert!(was_refused || committed.is_ok(), "{refusal:?}");
+        assert_eq!(one.is_autocommit(), Ok(true), "{refusal:?}");
+
+        let kept = rows(&one, "SELECT a FROM t");
+        assert_eq!(rows(&connect(&files), "SELECT a FROM t"), kept, "{refusal:?}");
+        if committed.is_ok() {
+            hidden += usize::from(was_refused);
+            assert_eq!(kept, ["1"], "{refusal:?}");
+        }
+        one.run_script("CREATE TABLE side.u(a); BEGIN IMMEDIATE; COMMIT").unwrap();
+        for path in [PATH, SIDE] {
+            let other = connect_to_file(&files, path);
+            other.run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
+            assert_eq!(rows(&other, "PRAGMA integrity_check"), ["ok"], "{refusal:?} {path}");
+        }
+        was_refused
+    });
+    assert!(calls > 20 && hidden > 10, "{calls} calls, {hidden} hidden");
+}

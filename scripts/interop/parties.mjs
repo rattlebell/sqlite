@@ -12,6 +12,7 @@ import { formatRow } from './values.mjs';
 // - read and write are transactions of their own.
 // - checkpoint gives the row of PRAGMA wal_checkpoint, and changeMode the journal mode that the database has then.
 // - finish ends the program.
+// - run takes any statements, of a party that works by SQL.
 // - staleOutcome is what a change answers in a transaction that is behind a commit.
 
 export const BUSY = 'busy';
@@ -45,6 +46,7 @@ const createSqlParty = ({ name, staleOutcome, ask, finish }) =>
     write: change,
     checkpoint: (mode) => ask(`PRAGMA wal_checkpoint(${mode});`),
     changeMode: (mode) => ask(`PRAGMA journal_mode = ${mode};`),
+    run: ask,
     finish: finish,
   };
 };
@@ -234,10 +236,23 @@ export const expectOutcome = async (outcome, expected, what) =>
 
 // The two ways in which a party of the package and one of sqlite3 meet: the names of the one that holds something and
 // of the other one, and the parties in that order, out of a list with that of the package first.
-export const buildSides = (packageParty) =>
+const buildSides = (packageParty) =>
 {
   return [
     { holder: packageParty, other: 'sqlite3', toHolderFirst: (parties) => parties },
     { holder: 'sqlite3', other: packageParty, toHolderFirst: (parties) => parties.toReversed() },
   ];
+};
+
+// A case for each check and for each side that is the holder. checks has them by the words that the name of a case has
+// for what the holder does, and packageParty is how the names call the party of the package. run(bench, check,
+// toHolderFirst) starts the parties and hands them to the check, the holder first.
+export const createSideCases = ({ subject, packageParty, mode = '', checks, run }) =>
+{
+  const sides = buildSides(packageParty);
+
+  return Object.entries(checks).flatMap(([what, check]) => sides.map(({ holder, other, toHolderFirst }) => ({
+    name: `${subject}: ${holder} ${what} beside ${other}${mode}`,
+    run: (bench) => run(bench, check, toHolderFirst),
+  })));
 };
