@@ -106,7 +106,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - tell within a statement whether the temporary database is open, and the size of the pages of a database (#94)
   - `HostStatement` has the new methods `has_temporary` and `known_geometry`, which one that stands around another one
     hands on. They answer as those of `Machine` do.
-- end the transaction with a full disk where SQLite does
+- end the transaction with a full disk where SQLite does (#97)
   - A full disk and a value that is too long cost the whole transaction, also one begun by hand, unless the program can
     write several rows and fail by itself. They undid the statement alone wherever it had a savepoint.
   - The new `ProgramBuilder::set_writes_several_rows` says whether it can write several, which counts as so without a

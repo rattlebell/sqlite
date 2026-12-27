@@ -156,7 +156,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     was `BoundRaise::Error` with a text.
   - `Check::label` is gone. `name` and `condition` say the same, and `BrokenConstraint` of `sqlite_vm` makes the text of
     SQLite of them.
-- tell which foreign keys a change cannot leave broken
+- tell which foreign keys a change cannot leave broken (#97)
   - `BoundForeignKey` has the field `holds_for_sure`: CASCADE or SET NULL mends the key and no trigger of the child
     could come between, or the change is the SET NULL of that very key.
   - `RowEffects::parent_keys` holds a key whose columns the authorizer hides too, with a `parent` of `None`. Its action
