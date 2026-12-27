@@ -17,6 +17,15 @@ import { createTopicCases } from '../../topics.mjs';
 // More trees than pages that the long rows of a topic leave.
 const createdTables = Array.from({ length: 16 }, (_, i) => `CREATE TABLE created_${i}(a)`);
 
+// A trigger that assigns two lists of columns, 1000 of them in the first one.
+const createWideTrigger = (name, secondCount, from) =>
+{
+  const lists = [1000, secondCount].map((count) =>
+    `(${Array(count).fill('a').join(', ')}) = (SELECT ${Array(count).fill('1').join(', ')})`);
+
+  return `CREATE TRIGGER ${name} AFTER INSERT ON t BEGIN UPDATE t SET ${lists.join(', ')}${from}; END`;
+};
+
 const topics = [
   {
     name: 'tables',
@@ -182,6 +191,27 @@ const topics = [
       'ALTER TABLE sqlite_schema RENAME TO w',
       'ALTER TABLE u RENAME TO "new ""name"',
       'SELECT * FROM "new ""name"',
+    ],
+  },
+  {
+    // ALTER TABLE reads the values of an UPDATE in a trigger as a query, which has at most 2000 columns. SQLite writes
+    // the long row of such a trigger to other pages though its text stays, so some are free beforehand: the file grows
+    // on neither side.
+    name: 'names that change beside a trigger at the limit on columns',
+    statements: [
+      'CREATE TABLE t(a)',
+      'CREATE TABLE u(a)',
+      `INSERT INTO t VALUES (${buildLongText(80_000)})`,
+      'DELETE FROM t',
+      ...['', ' FROM u'].flatMap((from) => [
+        createWideTrigger('fits', 1000, from),
+        'ALTER TABLE u RENAME COLUMN a TO b',
+        'ALTER TABLE u RENAME COLUMN b TO a',
+        createWideTrigger('exceeds', 1001, from),
+        'ALTER TABLE u RENAME COLUMN a TO b',
+        'DROP TRIGGER exceeds',
+        'DROP TRIGGER fits',
+      ]),
     ],
   },
   {

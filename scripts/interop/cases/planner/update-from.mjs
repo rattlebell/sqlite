@@ -3,6 +3,8 @@ import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner
 // UPDATE with FROM, on both sides: the ways to the joined rows, and the rows of each table behind the change. Left out
 // until the planner plans a query behind FROM: more than one table there, which SQLite reads as such a query.
 
+const writeRepeatedAssignments = (count) => Array.from({ length: count }, (_, i) => `b = w + ${i}`).join(', ');
+
 const topics = [
   {
     name: 'UPDATE FROM over a table with a rowid',
@@ -187,6 +189,28 @@ const topics = [
       'SELECT changes(), total_changes()',
       'UPDATE t SET b = total_changes() FROM s',
     ],
+  },
+  {
+    // The query of such an UPDATE has at most 2000 columns: what finds the row, and each assigned value.
+    name: 'UPDATE FROM at the limit on columns',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (2, 2)',
+      'CREATE TABLE keyed(a, b, c, PRIMARY KEY (a, c)) WITHOUT ROWID', 'INSERT INTO keyed VALUES (1, 1, 1), (2, 2, 2)',
+      'CREATE VIEW v AS SELECT a, b FROM t', 'CREATE TRIGGER changes_v INSTEAD OF UPDATE ON v BEGIN SELECT 1; END',
+      'CREATE TABLE s(k, w)', 'INSERT INTO s VALUES (1, 10), (2, 20)',
+    ],
+    tables: ['t', 'keyed'],
+    statements: takeBack([
+      `UPDATE t SET ${writeRepeatedAssignments(1999)} FROM s WHERE k = a`,
+      `UPDATE t SET ${writeRepeatedAssignments(2000)} FROM s WHERE k = a`,
+      `UPDATE keyed SET ${writeRepeatedAssignments(1998)} FROM s WHERE k = a`,
+      `UPDATE keyed SET ${writeRepeatedAssignments(1999)} FROM s WHERE k = a`,
+      `UPDATE v SET ${writeRepeatedAssignments(1999)} FROM s WHERE k = a`,
+      `UPDATE t SET ${writeRepeatedAssignments(1999)}, missing = 1 FROM s`,
+      `UPDATE t SET ${writeRepeatedAssignments(2000)} FROM missing`,
+      `UPDATE t SET ${writeRepeatedAssignments(1999)}, b = missing FROM s`,
+      `UPDATE t SET ${writeRepeatedAssignments(2000)}`.replaceAll('w', 'a'),
+    ]),
   },
 ];
 

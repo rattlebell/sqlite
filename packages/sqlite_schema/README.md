@@ -210,10 +210,10 @@ What a planner does with a bound statement:
   not there and no fault in them counts.
 - `InsertedRows::Row` holds the values of `VALUES (…)` with one row, which is no query, and `BoundInsert::is_alone` says
   that nothing but the one row changes in the whole statement, whatever REPLACE takes out of its way.
-- `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null` for a
-  field of a row that is there. `BoundTable::own_index` is the index that holds the rows of a table WITHOUT ROWID,
-  `BoundTable::column` a column of it as an expression over a row, and `BoundExpression::can_be_null` asks its caller
-  about each column.
+- `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, `can_be_null` for a
+  field of a row that is there, and `key_fields`, the fields that find a row. `BoundTable::own_index` is the index that
+  holds the rows of a table WITHOUT ROWID, `BoundTable::column` a column of it as an expression over a row, and
+  `BoundExpression::can_be_null` asks its caller about each column.
 - `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it, and `statistics_queries` the
   statements that read what ANALYZE left: one for the rows of `sqlite_stat1` where that table is there, then one for the
   samples in `sqlite_stat4`, which only a SQLite with `SQLITE_ENABLE_STAT4` writes.
