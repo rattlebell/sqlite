@@ -23,7 +23,7 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
   - `Wal::open` takes a `SharedVfs` of this version.
 - tell how far a checkpoint is without one (#74)
   - `CheckpointMode` has the new variant `Noop`.
-- open the log before its index
+- open the log before its index (#92)
   - `Wal::open` takes an `IndexPlace` and opens the index itself, behind the log, as SQLite does: a refused log leaves no
     index behind. Its error is the `VfsError` of the file that could not be opened.
 

@@ -78,11 +78,11 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     argument.
   - `pragma_optimize` is `ErrorKind::Unsupported` where its mask asks for an ANALYZE, which SQLite runs within the
     SELECT.
-- tell a log that needs write access from a missing file
+- tell a log that needs write access from a missing file (#92)
   - `ErrorKind::LogNeedsWrite` stands for a database in WAL mode whose files `-wal` and `-shm` the user may not create
     or write, where a connection cannot read without them. It was `ErrorKind::CannotOpen`, as for a missing file, or
     `ErrorKind::ReadOnly`. Where there is no `-wal`, the code is 1544 as in SQLite, which was 14.
-- tell a folder that takes no journal from a missing file
+- tell a folder that takes no journal from a missing file (#92)
   - A write is `ErrorKind::ReadOnly` where the user may write the file, but may not create the journal beside it. It was
     `ErrorKind::CannotOpen`. As in SQLite, the code is 1544, or still 14 where nobody may, as in an immutable folder.
   - Outside of WAL mode an empty `-journal` or `-wal` that the user may not read keeps nobody from the database. A
