@@ -1,12 +1,10 @@
 //! What a transaction over several files locks, which one it may change, and how it ends in each of them.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-
 use rattlebell__sqlite::{BlobAccess, BlobPlace, Connection, ErrorKind, MemoryVfs};
-use sqlite_test_support::files::{plant_file, read_file};
+use sqlite_test_support::files::{overwrite_bytes, read_file};
 use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal};
 
+use crate::hooks::notes::Listener;
 use crate::support::{connect, connect_to_file, failure, locked, open_watched, rows, PATH};
 
 pub fn run() {
@@ -16,11 +14,12 @@ pub fn run() {
     a_transaction_changes_one_file();
     what_is_undone_was_no_change();
     a_blob_is_open_behind_a_refusal();
-    what_a_table_holds_back_can_come_too_late();
+    a_change_of_a_virtual_table_is_one_of_its_file();
+    what_finds_nothing_is_no_change();
     a_reader_of_an_empty_file_keeps_no_commit_back();
     a_reader_of_an_unchanged_file_keeps_no_commit_back();
     a_reader_of_a_changed_file_keeps_the_commit_back();
-    a_vacuum_at_the_commit_keeps_it_not_back();
+    a_vacuum_at_the_commit_keeps_no_commit_back();
     a_commit_hook_waits_for_every_lock();
     a_fault_of_a_file_beside_loses_nothing();
 }
@@ -133,9 +132,15 @@ fn a_transaction_changes_one_file() {
         assert!(rows(&one, &format!("SELECT a FROM {second}.t")).is_empty(), "{begin}");
         assert!(rows(&one, &format!("SELECT name FROM {second}.sqlite_schema WHERE name = 'u'")).is_empty());
     }
-    // Without a transaction the whole statement is undone, and no lock outlives it.
-    one.run_script("DELETE FROM main.t; DELETE FROM side.t; CREATE INDEX main.i ON t(a); REINDEX").unwrap();
-    one.execute("CREATE INDEX side.i ON t(a)", ()).unwrap();
+    // One in memory counts too.
+    one.run_script("ATTACH ':memory:' AS memory; CREATE TABLE memory.t(a); BEGIN; DELETE FROM main.t").unwrap();
+    one.execute("INSERT INTO main.t VALUES(1)", ()).unwrap();
+    assert_eq!(failure(one.execute("INSERT INTO memory.t VALUES(1)", ())), refused());
+    one.run_script("COMMIT; DETACH memory").unwrap();
+
+    // Without a transaction the whole statement is undone, and no lock outlives it. An empty index is not made anew.
+    one.run_script("DELETE FROM side.t; CREATE INDEX main.i ON t(a); CREATE INDEX side.i ON t(a); REINDEX").unwrap();
+    one.execute("INSERT INTO side.t VALUES(1)", ()).unwrap();
     assert_eq!(failure(one.execute("REINDEX", ())), refused());
     connect(&files).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
 }
@@ -185,16 +190,59 @@ fn a_blob_is_open_behind_a_refusal() {
     assert_eq!(rows(&one, "SELECT hex(a) FROM side.t"), ["0902"]);
 }
 
-/// A table that writes nothing before the COMMIT meets the change of the other file there, before anything is durable.
-fn what_a_table_holds_back_can_come_too_late() {
+/// The table holds some of these back until the COMMIT, so it is not asked for any of them.
+fn a_change_of_a_virtual_table_is_one_of_its_file() {
+    let insert = "INSERT INTO f(rowid, a) VALUES(1, 'word')";
+    for (options, change) in [
+        (", content=''", insert),
+        (", content='t'", insert),
+        (", content='', columnsize=0", insert),
+        ("", "INSERT OR REPLACE INTO f(rowid, a) VALUES(1, 'word')"),
+        ("", "INSERT INTO f(f) VALUES('optimize')"),
+        ("", "ALTER TABLE main.f RENAME TO g"),
+        ("", "DROP TABLE main.f"),
+        ("", "CREATE VIRTUAL TABLE main.g USING fts5(a)"),
+    ] {
+        let files = MemoryVfs::new(1, 0);
+        let one = connect_beside_side(&files);
+        one.execute(&format!("CREATE VIRTUAL TABLE main.f USING fts5(a{options})"), ()).unwrap();
+        one.run_script("BEGIN; INSERT INTO side.t VALUES(1)").unwrap();
+        assert_eq!(failure(one.execute(change, ())), refused(), "{options} {change}");
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&one, "SELECT a FROM side.t"), ["1"], "{options} {change}");
+        assert!(rows(&one, "SELECT rowid FROM f('word')").is_empty(), "{options} {change}");
+
+        // It counts from the call on, though the table may have written nothing yet.
+        one.run_script(&format!("BEGIN; {change}")).unwrap();
+        assert_eq!(failure(one.execute("INSERT INTO side.t VALUES(2)", ())), refused(), "{options} {change}");
+        one.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&one, "SELECT a FROM side.t"), ["1"], "{options} {change}");
+    }
+
+    // One of the temporary database never counts.
+    let one = connect_beside_side(&MemoryVfs::new(1, 0));
+    one.run_script("CREATE VIRTUAL TABLE temp.f USING fts5(a); BEGIN; INSERT INTO side.t VALUES(1)").unwrap();
+    one.run_script(&format!("{insert}; COMMIT")).unwrap();
+    assert_eq!(rows(&one, "SELECT rowid FROM f('word')"), ["1"]);
+}
+
+fn what_finds_nothing_is_no_change() {
     let files = MemoryVfs::new(1, 0);
+    connect(&files).execute("PRAGMA auto_vacuum = INCREMENTAL", ()).unwrap();
     let one = connect_beside_side(&files);
-    one.execute("CREATE VIRTUAL TABLE main.f USING fts5(a, content='', columnsize=0)", ()).unwrap();
-    one.run_script("BEGIN; INSERT INTO f(rowid, a) VALUES(1, 'word'); INSERT INTO side.t VALUES(1)").unwrap();
-    assert_eq!(failure(one.execute("COMMIT", ())), refused());
-    assert_eq!(one.is_autocommit(), Ok(true));
-    assert!(rows(&one, "SELECT a FROM side.t").is_empty());
-    assert!(rows(&one, "SELECT rowid FROM f('word')").is_empty());
+    let (nothing, insert) = ("DELETE FROM main.t; PRAGMA main.incremental_vacuum", "INSERT INTO side.t VALUES(1)");
+    for script in [format!("{nothing}; {insert}"), format!("{insert}; {nothing}")] {
+        one.run_script(&format!("BEGIN; {script}; COMMIT")).unwrap();
+    }
+    assert_eq!(rows(&one, "SELECT a FROM side.t"), ["1", "1"]);
+
+    // With a row to delete, and with a page to give up, each is a change.
+    one.run_script("INSERT INTO main.t VALUES(zeroblob(50000))").unwrap();
+    one.run_script(&format!("BEGIN; {insert}")).unwrap();
+    assert_eq!(failure(one.execute("DELETE FROM main.t", ())), refused());
+    one.run_script(&format!("COMMIT; DELETE FROM main.t; BEGIN; {insert}")).unwrap();
+    assert_eq!(failure(one.execute("PRAGMA main.incremental_vacuum", ())), refused());
+    one.execute("COMMIT", ()).unwrap();
 }
 
 /// The first page that the BEGIN gives an empty file is not made then, and no change that anybody asked for.
@@ -266,18 +314,16 @@ fn a_reader_of_a_changed_file_keeps_the_commit_back() {
 }
 
 /// The first byte of the number in the header that tells an incremental auto-vacuum from a full one.
-const IS_INCREMENTAL_VACUUM: usize = 64;
+const INCREMENTAL_VACUUM_OFFSET: usize = 64;
 
 /// A full auto-vacuum gives up the free pages with each commit, also one that holds the lock alone.
-fn a_vacuum_at_the_commit_keeps_it_not_back() {
+fn a_vacuum_at_the_commit_keeps_no_commit_back() {
     for is_read in [false, true] {
         let files = MemoryVfs::new(1, 0);
         let script = "PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(a); INSERT INTO t VALUES(zeroblob(50000))";
         connect(&files).run_script(&format!("{script}; DELETE FROM t")).unwrap();
         // The PRAGMA would give them up itself, so the header is told that each commit does.
-        let mut database = read_file(&files, PATH);
-        database[IS_INCREMENTAL_VACUUM + 3] = 0;
-        plant_file(&files, PATH, &database);
+        overwrite_bytes(&files, PATH, INCREMENTAL_VACUUM_OFFSET, &[0; 4]);
         let one = connect(&files);
         one.run_script("ATTACH 'side.db' AS side; CREATE TABLE side.t(a)").unwrap();
         let free_pages = rows(&one, "PRAGMA main.freelist_count");
@@ -296,11 +342,9 @@ fn a_vacuum_at_the_commit_keeps_it_not_back() {
 fn a_commit_hook_waits_for_every_lock() {
     let files = MemoryVfs::new(1, 0);
     let one = connect_beside_side(&files);
-    let asked = Arc::new(AtomicU32::new(0));
-    let count = Arc::clone(&asked);
-    connection_asks(&one, count);
+    let journal = Listener::on(&one).journal;
+    let questions = || journal.take_calls().iter().filter(|line| *line == "commit?").count();
     for (path, changed) in [(SIDE, "main"), (PATH, "side")] {
-        asked.store(0, Ordering::Relaxed);
         let reader = read_from(&files, path);
         one.run_script(&format!("BEGIN IMMEDIATE; INSERT INTO {changed}.t VALUES(1)")).unwrap();
         for _ in 0..2 {
@@ -308,22 +352,13 @@ fn a_commit_hook_waits_for_every_lock() {
             assert_eq!(one.is_autocommit(), Ok(false), "{changed}");
             assert_eq!(rows(&one, &format!("SELECT a FROM {changed}.t")), ["1"], "{changed}");
         }
-        assert_eq!(asked.load(Ordering::Relaxed), 0, "{changed}");
+        assert_eq!(questions(), 0, "{changed}");
         reader.execute("COMMIT", ()).unwrap();
         one.execute("COMMIT", ()).unwrap();
-        assert_eq!(asked.load(Ordering::Relaxed), 1, "{changed}");
+        assert_eq!(questions(), 1, "{changed}");
         connect_to_file(&files, PATH).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
         connect_to_file(&files, SIDE).run_script("BEGIN EXCLUSIVE; COMMIT").unwrap();
     }
-}
-
-/// Counts each question of the commit hook, and lets every commit go on.
-fn connection_asks(connection: &Connection, count: Arc<AtomicU32>) {
-    let ask = move || {
-        count.fetch_add(1, Ordering::Relaxed);
-        false
-    };
-    connection.set_commit_hook(Some(Box::new(ask))).unwrap();
 }
 
 /// Each call of the file system fails in turn, in either file, while main changed and the empty one gets its first page.
