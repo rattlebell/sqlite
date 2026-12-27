@@ -7,26 +7,27 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundColumn, BoundCore, BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, BoundResultColumn,
-    BoundSelect, BoundSource, BoundSourceKind, ColumnIndex, OrderedValue, QueryId, QueryOrigin, ResultOrder, RowField,
-    RowReference, SourceName, TreePart,
+    numbered_column, BoundCollation, BoundColumn, BoundCore, BoundExpression, BoundExpressionKind, BoundLimit,
+    BoundQuery, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, ColumnIndex, OrderedValue, QueryId,
+    QueryOrigin, ResultOrder, RowField, RowReference, SortOrder, SourceName,
 };
-use rattlebell__sqlite_syntax::{CompoundOperator, JoinKind, Text};
+use rattlebell__sqlite_syntax::{CompoundOperator, Text};
 
-use crate::access::derived::{table_of, DerivedRows};
-use crate::access::solver::rows_within;
-use crate::access::LimitReach;
+use crate::access::derived::{columns_of, table_of, DerivedRows};
+use crate::access::row_limits::{rows_within, LimitReach};
 use crate::choose::select::core::{CoreLimit, CoreQuestion};
-use crate::choose::select::derived::{JoinedSources, ROWS_OF_UNKNOWN};
+use crate::choose::select::derived::JoinedSources;
 use crate::choose::select::WantedRows;
 use crate::choose::Chooser;
 use crate::cost::estimate::LogEstimate;
-use crate::depth::check_depth;
+use crate::cost::table::assumed_row_count;
 use crate::error::{PlanError, PlanErrorKind};
-use crate::expression::compound::{is_exactly_one, left_count, merge_order, operators};
+use crate::expression::compound::{left_count, merge_order, operators};
+use crate::expression::limit::{is_exactly_one, limit_expressions};
 use crate::plan::compound::{CompoundPlan, CompoundRows, MergePlan};
 use crate::plan::derived::{DerivedPlan, RowPassage};
-use crate::plan::select::{QueryName, SelectBody, SelectPlan};
+use crate::plan::loops::RowDistinction;
+use crate::plan::select::{named_result, DistinctPlan, QueryName, SelectBody, SelectPlan};
 
 /// Queries of a compound that stand behind each other.
 #[derive(Clone, Copy)]
@@ -59,6 +60,36 @@ impl<'q> QueryRun<'q> {
     }
 }
 
+/// The one order that every half of the merges of a compound has.
+struct MergeOrder {
+    /// As the ORDER BY of a query that is a half.
+    terms: Vec<ResultOrder>,
+    /// The columns that the terms name.
+    columns: Arc<[(ColumnIndex, SortOrder)]>,
+}
+
+impl MergeOrder {
+    fn of(terms: Vec<ResultOrder>) -> Result<MergeOrder, PlanError> {
+        let columns = columns_of(&terms);
+        if columns.len() != terms.len() {
+            return Err(PlanErrorKind::Inconsistent.into());
+        }
+        Ok(MergeOrder { terms, columns: columns.into() })
+    }
+
+    /// How equal rows with so many columns are left out of a merge, where they come together. Each column compares as
+    /// the order does.
+    fn distinct_plan(&self, column_count: usize) -> DistinctPlan {
+        let mut collations = vec![BoundCollation::binary(); column_count];
+        for (column, order) in self.columns.iter() {
+            if let Some(collation) = collations.get_mut(column.position()) {
+                *collation = Arc::clone(&order.collation);
+            }
+        }
+        DistinctPlan { distinction: RowDistinction::Together, collations }
+    }
+}
+
 /// The ORDER BY of a compound for the query around it. A term by a column that one of the queries gives a collation has
 /// a COLLATE there. `sqlite3ConvertedOrderByColl`.
 fn order_outside(query: &BoundSelect) -> Vec<ResultOrder> {
@@ -80,14 +111,6 @@ fn order_outside(query: &BoundSelect) -> Vec<ResultOrder> {
     order
 }
 
-/// The number that a compound has in EXPLAIN QUERY PLAN, that of its last query. VALUES have none.
-fn shown_number(query: &BoundSelect) -> Option<QueryId> {
-    match &query.compounds.last()?.core {
-        BoundCore::Query(last) => Some(last.original),
-        BoundCore::Values { .. } => None,
-    }
-}
-
 /// The last query of a compound without its DISTINCT. In an EXISTS SQLite leaves that out of this query alone, since it
 /// has the whole compound by its last query. `IgnorableDistinct` in `sqliteInt.h`.
 fn without_distinct(last: &BoundCore) -> Option<BoundCore> {
@@ -98,17 +121,27 @@ fn without_distinct(last: &BoundCore) -> Option<BoundCore> {
 impl Chooser<'_> {
     /// How a compound gives its rows, and about how many. `order_by` and `limit` are those that count for whoever wants
     /// the rows.
-    #[inline(never)]
     pub(crate) fn compound(
+        &mut self,
+        query: &BoundSelect,
+        order_and_limit: (&[ResultOrder], Option<&BoundLimit>),
+        wanted: WantedRows,
+    ) -> Result<(SelectPlan, LogEstimate), PlanError> {
+        let (body, limit, row_count) =
+            self.within_query(query, |chooser| chooser.compound_body(query, order_and_limit, wanted))?;
+        let name = QueryName { shown: query.last_core().original(), own: self.numbering.next_query()? };
+        // SQLite does not ask each query of it whether its value can have a subtype.
+        Ok((SelectPlan { limit, clears_subtype: true, ..SelectPlan::of_rows(name, body) }, row_count))
+    }
+
+    /// Its queries with the LIMIT that counts the rows of a merge, in a frame of its own.
+    #[inline(never)]
+    fn compound_body(
         &mut self,
         query: &BoundSelect,
         (order_by, limit): (&[ResultOrder], Option<&BoundLimit>),
         wanted: WantedRows,
-    ) -> Result<(SelectPlan, LogEstimate), PlanError> {
-        let is_inside = std::mem::replace(&mut self.inner_queries.is_in_one, true);
-        if !is_inside {
-            check_depth(TreePart::Query(query))?;
-        }
+    ) -> Result<(SelectBody, Option<Box<BoundLimit<SelectPlan>>>, LogEstimate), PlanError> {
         let mut queries: Vec<&BoundCore> = query.cores().collect();
         let is_uncounted = wanted == WantedRows::Any && limit.is_none_or(|limit| limit.offset.is_none());
         let undistinct = queries.last().filter(|_| is_uncounted).and_then(|last| without_distinct(last));
@@ -117,26 +150,20 @@ impl Chooser<'_> {
         }
         let operators = operators(query);
         let run = QueryRun { queries: &queries, operators: &operators, column_count: query.columns.len() };
-        let ((plan, row_count), limit) = match merge_order(query, order_by, limit) {
-            Some(order) => {
-                let order: Arc<[ResultOrder]> = order.into();
-                self.count_ordered_results(&run, &order);
-                let planned = limit.map(|limit| self.limit(limit)).transpose()?;
-                let limit = match limit {
-                    None => MergeLimit::Never,
-                    Some(limit) if is_exactly_one(limit) => MergeLimit::One,
-                    Some(_) => MergeLimit::Counted,
-                };
-                (self.merge(run, &order, limit, wanted.needs_subtype())?, planned)
-            }
-            None => (self.sequence(run, limit, wanted)?, None),
+        let Some(order) = merge_order(query, order_by, limit) else {
+            let (plan, row_count) = self.sequence(run, limit, wanted)?;
+            return Ok((SelectBody::Compound(Box::new(plan)), None, row_count));
         };
-        self.inner_queries.is_in_one = is_inside;
-        let own = self.numbering.next_query()?;
-        let name = QueryName { shown: shown_number(query).unwrap_or(own), own };
-        let body = SelectBody::Compound(Box::new(plan));
-        // SQLite does not ask each query of it whether its value can have a subtype.
-        Ok((SelectPlan { limit, clears_subtype: true, ..SelectPlan::of_rows(name, body) }, row_count))
+        let order = MergeOrder::of(order)?;
+        self.count_ordered_results(&run, &order.terms);
+        let counted = limit.map(|limit| self.limit(limit)).transpose()?;
+        let limit = match limit {
+            None => MergeLimit::Never,
+            Some(limit) if is_exactly_one(limit) => MergeLimit::One,
+            Some(_) => MergeLimit::Counted,
+        };
+        let (plan, row_count) = self.merge(run, &order, limit, wanted.needs_subtype())?;
+        Ok((SelectBody::Compound(Box::new(plan)), counted, row_count))
     }
 
     /// The queries one behind the other. The first one computes the LIMIT, by which all of them count.
@@ -147,7 +174,7 @@ impl Chooser<'_> {
         wanted: WantedRows,
     ) -> Result<(CompoundPlan, LogEstimate), PlanError> {
         // SQLite has a copy of the LIMIT for each query but the last one before it writes any.
-        self.shared_reads.count_in(limit.iter().flat_map(|limit| std::iter::once(&limit.count).chain(&limit.offset)));
+        self.shared_reads.count_in(limit.into_iter().flat_map(limit_expressions));
         let most_rows = limit.and_then(|limit| rows_within(limit, &self.parameters));
         let mut queries = Vec::with_capacity(run.queries.len());
         let mut row_count = LogEstimate::ONE;
@@ -159,6 +186,7 @@ impl Chooser<'_> {
             let reach = if place == 0 { LimitReach::CompoundFromFirst } else { LimitReach::CompoundFromLater };
             let is_last = place + 1 == run.queries.len();
             let wanted = if is_last { wanted } else { wanted.without_subtype() };
+            let core = (*core, run.column_count);
             let (query, own) = self.select_one(core, &[], CoreLimit::of(limit, reach), wanted)?;
             row_count = if place == 0 { own } else { row_count.plus(own) };
             row_count = most_rows.map_or(row_count, |most| row_count.min(most));
@@ -171,7 +199,7 @@ impl Chooser<'_> {
     fn merge(
         &mut self,
         run: QueryRun<'_>,
-        order: &Arc<[ResultOrder]>,
+        order: &MergeOrder,
         limit: MergeLimit,
         needs_subtype: bool,
     ) -> Result<(CompoundPlan, LogEstimate), PlanError> {
@@ -188,7 +216,8 @@ impl Chooser<'_> {
             CompoundOperator::Except => right_rows,
             CompoundOperator::Intersect => right_rows.min(left_rows),
         };
-        let merge = MergePlan { operator, left, right, order: Arc::clone(order), limits_halves };
+        let distinct = (operator != CompoundOperator::UnionAll).then(|| order.distinct_plan(run.column_count));
+        let merge = MergePlan { operator, left, right, order: Arc::clone(&order.columns), distinct, limits_halves };
         Ok((CompoundPlan { column_count: run.column_count, rows: CompoundRows::Merge(merge) }, row_count))
     }
 
@@ -196,16 +225,17 @@ impl Chooser<'_> {
     fn half(
         &mut self,
         run: QueryRun<'_>,
-        order: &Arc<[ResultOrder]>,
+        order: &MergeOrder,
         is_counted: bool,
         needs_subtype: bool,
     ) -> Result<(Box<SelectPlan>, LogEstimate), PlanError> {
         if let [core] = run.queries {
             let limit = if is_counted { CoreLimit::Counted } else { CoreLimit::Never };
-            let (query, row_count) = self.select_one(core, order, limit, WantedRows::Merged { needs_subtype })?;
+            let core = (*core, run.column_count);
+            let (query, row_count) = self.select_one(core, &order.terms, limit, WantedRows::Merged { needs_subtype })?;
             return Ok((Box::new(query), row_count));
         }
-        self.count_ordered_results(&run, order);
+        self.count_ordered_results(&run, &order.terms);
         let limit = if is_counted { MergeLimit::Counted } else { MergeLimit::Never };
         let (plan, row_count) = self.merge(run, order, limit, needs_subtype)?;
         let own = self.numbering.next_query()?;
@@ -219,11 +249,8 @@ impl Chooser<'_> {
         let Some((left, _, right)) = run.halves() else { return };
         for half in [left, right] {
             let Some(BoundCore::Query(last)) = half.queries.last() else { continue };
-            let named = order.iter().filter_map(|term| match &term.value {
-                OrderedValue::Result { column, .. } => last.results.get(column.position()),
-                OrderedValue::Expression(_) => None,
-            });
-            self.shared_reads.count_in(named);
+            let named = order.iter().filter_map(named_result);
+            self.shared_reads.count_in(named.filter_map(|column| last.results.get(column.position())));
         }
     }
 
@@ -232,14 +259,8 @@ impl Chooser<'_> {
         let compound =
             BoundSelect { order_by: Vec::new(), is_ordered_outside: false, limit: None, ..query.clone() };
         let mut around = self.read_through(compound, SourceName::default())?;
-        if let (Some(shown), BoundCore::Query(core)) = (shown_number(query), &mut around.first) {
-            // Both have one number, since SQLite makes one a copy of the other, but in a view it gives each a new one.
-            let core = Arc::make_mut(core);
-            core.original = if self.inner_queries.is_in_view {
-                *self.inner_queries.numbers_outside.entry(shown).or_insert(core.id)
-            } else {
-                shown
-            };
+        if let BoundCore::Query(core) = &mut around.first {
+            Arc::make_mut(core).original = self.number_outside(query.last_core().original())?;
         }
         Ok(BoundSelect { order_by: order_outside(query), limit: query.limit.clone(), ..around })
     }
@@ -255,13 +276,15 @@ impl Chooser<'_> {
         wanted: WantedRows,
     ) -> Result<(SelectBody, LogEstimate), PlanError> {
         let BoundCore::Values { rows, .. } = core else { return Err(PlanErrorKind::Inconsistent.into()) };
-        let named = |text: String| Text::new(text.into_bytes()).ok_or(PlanErrorKind::Inconsistent);
-        let column = |place: usize| {
-            let name = named(format!("column{}", place + 1))?;
-            Ok::<_, PlanError>(BoundResultColumn { name, declared_type: None, affinity: None, collation: None })
-        };
-        let columns = (0..rows.first().map_or(0, Vec::len)).map(column).collect::<Result<Vec<_>, _>>()?;
-        let name = named(format!("{}-ROW VALUES CLAUSE", rows.len()))?;
+        let columns = (0..rows.first().map_or(0, Vec::len)).map(|place| BoundResultColumn {
+            name: numbered_column(place),
+            declared_type: None,
+            affinity: None,
+            collation: None,
+        });
+        let columns: Vec<_> = columns.collect();
+        let name = format!("{}-ROW VALUES CLAUSE", rows.len()).into_bytes();
+        let name = Text::new(name).ok_or(PlanErrorKind::Inconsistent)?;
         let table = Arc::new(table_of(name.clone(), &columns));
         let values = BoundSelect::of_core(columns, core.clone());
         let around = self.read_through(values, SourceName::of(&name))?;
@@ -269,7 +292,7 @@ impl Chooser<'_> {
         let source = query.sources.first().ok_or(PlanErrorKind::Inconsistent)?.id;
         let of_routine = DerivedRows {
             table,
-            row_count: ROWS_OF_UNKNOWN,
+            row_count: assumed_row_count(),
             order: Vec::new(),
             is_coroutine: true,
             is_correlated: false,
@@ -303,15 +326,7 @@ impl Chooser<'_> {
         // Without a condition over the rows nobody asks whether they are others for each row around them.
         let kind =
             BoundSourceKind::Query { query: Arc::new(query), is_correlated: true, origin: QueryOrigin::Subquery };
-        let source = BoundSource {
-            id: source,
-            original: source,
-            name,
-            kind,
-            join: JoinKind::Inner,
-            conditions: Vec::new(),
-            named_columns,
-        };
+        let source = BoundSource { named_columns, ..BoundSource::new(source, name, kind) };
         Ok(BoundSelect::of_source(id, source, columns, results, None))
     }
 }

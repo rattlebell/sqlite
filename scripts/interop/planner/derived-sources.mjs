@@ -1,7 +1,7 @@
 import { isPicked, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
-import { buildJoin, joinSources } from './joins.mjs';
-import { buildSource } from './scopes.mjs';
+import { buildJoin, buildQueryOver, joinSources } from './joins.mjs';
+import { buildSource, nameSource } from './scopes.mjs';
 import { innerQueriesOver, writeQuery, writeValues } from './statements.mjs';
 import { buildJoinedTables } from './tables.mjs';
 
@@ -15,28 +15,6 @@ const quote = (name) => (/^\w+$/u.test(name) ? name : `"${name}"`);
 
 // How many queries stand in each other behind one FROM.
 const MOST_LEVELS = 2;
-
-// What gives rows by a query, as a source of scopes.mjs with these columns. A loop can search it by an index over its
-// rows alone, so each column is one that a condition asks for.
-const nameSource = ({ written, names, alias, encoding, statement, writeInnerQuery = null }) =>
-{
-  const columns = names.map((name) => `${alias}.${name}`);
-
-  return {
-    names: names,
-    written: `${written} AS ${alias}`,
-    scope: {
-      table: alias,
-      columns: columns,
-      searched: columns,
-      indexes: [],
-      filters: [],
-      encoding: encoding,
-      statement: statement,
-      writeInnerQuery: writeInnerQuery,
-    },
-  };
-};
 
 const buildRows = (random, source) =>
 {
@@ -149,18 +127,13 @@ const pickSourceBelow = (levels) => (random, { tables, ...source }) =>
 
 const pickSource = pickSourceBelow(MOST_LEVELS);
 
-const buildQueryOverQuery = (random, { tables }, encoding, statement) =>
+const buildQueryOverQuery = (random, database, encoding, statement) =>
 {
-  const { written, scope } = random.pickFrom(derivedKinds)(random, {
-    tables: tables,
-    alias: 's1',
-    earlier: [],
-    encoding: encoding,
+  return buildQueryOver(random, database, encoding, {
+    pickSource: pickSource,
     statement: statement,
-    writeInnerQuery: isPicked(random, 3) ? innerQueriesOver(tables, pickSource) : null,
-  }, pickSourceBelow(MOST_LEVELS - 1));
-
-  return encodeStatement(writeQuery(random, scope, ` FROM ${written}`));
+    buildRead: (source) => random.pickFrom(derivedKinds)(random, source, pickSourceBelow(MOST_LEVELS - 1)),
+  });
 };
 
 const queryKinds = repeatByWeight([
