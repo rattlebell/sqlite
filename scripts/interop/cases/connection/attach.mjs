@@ -2,8 +2,8 @@ import { compareSideStatements } from '../../connection/side-files.mjs';
 import { encodings } from '../../layouts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
-// ATTACH and DETACH: what a name reaches, what is refused, and what the files hold behind it. No transaction here writes
-// two databases, which the package does not do.
+// ATTACH and DETACH: what a name reaches, what is refused, and what the files hold behind it. No transaction here
+// changes two databases, which the package does not do.
 
 const main = ['CREATE TABLE t(a INTEGER PRIMARY KEY, b)', "INSERT INTO t VALUES (1, 'main'), (2, 'more')"];
 
@@ -156,7 +156,6 @@ const topics = [
       'INSERT INTO side.t(b) VALUES (6)',
       'RELEASE s',
       'DETACH side',
-      // With another database beside it, the package refuses this one, since it would write both.
       'BEGIN IMMEDIATE',
       "ATTACH 'side_more.db' AS more",
       'DETACH more',
@@ -164,6 +163,93 @@ const topics = [
       'BEGIN; DETACH missing; COMMIT',
       'ROLLBACK',
     ],
+  },
+  {
+    // Each is locked, one gets its first page by that, and one alone changes.
+    name: 'transactions that hold every database',
+    files: { 'side.db': side, 'side_empty.db': { text: '' } },
+    statements: [
+      "ATTACH 'side.db' AS side",
+      "ATTACH 'side_empty.db' AS nothing",
+      'CREATE TEMP TABLE x(a)',
+      'BEGIN IMMEDIATE',
+      'INSERT INTO main.t(b) VALUES (5)',
+      'INSERT INTO x VALUES (1)',
+      'DETACH side',
+      'DELETE FROM side.t WHERE a = 1000',
+      'COMMIT',
+      COUNTERS,
+      'PRAGMA nothing.page_count',
+      'BEGIN EXCLUSIVE',
+      'INSERT INTO side.t(b) VALUES (6)',
+      'SELECT * FROM main.t, side.t, x',
+      'COMMIT',
+      'BEGIN IMMEDIATE',
+      'CREATE TABLE nothing.new(a)',
+      'ROLLBACK',
+      'BEGIN EXCLUSIVE',
+      'COMMIT',
+      'SELECT * FROM side.t',
+      'VACUUM side',
+      'DETACH side',
+      'DETACH nothing',
+    ],
+  },
+  {
+    name: 'a savepoint that takes back the change of the other database',
+    files: { 'side.db': side },
+    statements: [
+      "ATTACH 'side.db' AS side",
+      'BEGIN',
+      'SAVEPOINT s',
+      'DELETE FROM main.t',
+      'CREATE TABLE main.gone(a)',
+      'ROLLBACK TO s',
+      'DELETE FROM side.t WHERE a = 1',
+      'SAVEPOINT s',
+      'DELETE FROM side.t',
+      'ROLLBACK TO s',
+      'COMMIT',
+      'SELECT * FROM side.t',
+      'SAVEPOINT s',
+      'DELETE FROM side.t',
+      'ROLLBACK TO s',
+      'DELETE FROM main.t WHERE a = 1',
+      'RELEASE s',
+      // A statement that fails takes back what it changed too.
+      'BEGIN IMMEDIATE',
+      "INSERT INTO main.t VALUES (8, 'new'), (2, 'there')",
+      "INSERT INTO side.t VALUES (8, 'new')",
+      'COMMIT',
+      'SELECT * FROM main.t',
+      'SELECT * FROM side.t',
+      'PRAGMA integrity_check',
+    ],
+  },
+  {
+    name: 'transactions beside a database that is only read and one with a log',
+    files: { 'side.db': side, 'side_log.db': { ...side, isWalMode: true } },
+    statements: [
+      "ATTACH 'file:side.db?mode=ro' AS side",
+      "ATTACH 'side_log.db' AS log",
+      'BEGIN IMMEDIATE',
+      'INSERT INTO log.t(b) VALUES (5)',
+      'DELETE FROM side.t',
+      'COMMIT',
+      'BEGIN EXCLUSIVE',
+      'INSERT INTO main.t(b) VALUES (6)',
+      'SELECT * FROM side.t, log.t',
+      'COMMIT',
+      'BEGIN IMMEDIATE',
+      'DELETE FROM log.t',
+      'ROLLBACK',
+      'SELECT * FROM log.t',
+    ],
+  },
+  {
+    name: 'a REINDEX without a name that changes one database',
+    files: { 'side.db': side },
+    statements: ["ATTACH 'side.db' AS side", 'REINDEX', 'REINDEX main.t', 'SELECT * FROM u ORDER BY a'],
   },
   {
     name: 'files that are made',

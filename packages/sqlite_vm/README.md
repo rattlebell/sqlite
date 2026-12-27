@@ -314,12 +314,17 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 - The transaction holds the source of a copy: a program that writes the source begins it, such as one of
   `Instruction::Transaction` with `WriteIntent::Exclusive`. The program that copies only reads the source, so its
   records have the format of the copy.
-- One transaction writes one durable database, and the temporary one beside it. A second durable one is
-  `VmError::SeveralDatabasesWritten` before the first lock, because a commit of two needs a super-journal, which
-  `sqlite_pager` does not write. A database of `attach_copy` does not count here, and is committed first: until the
-  commit of the one it was copied from, nobody misses it.
-- A commit writes the durable database before the temporary one. Where the temporary one fails after that, the answer is
-  `VmError::TemporaryLost`: the durable changes stay, and those of the temporary database are gone.
+- One transaction holds the lock of each database that its programs name to write, and changes one durable database, and
+  the temporary one beside it. The first change of a second durable one is `VmError::SeveralDatabasesChanged` before it
+  happens, because a commit of two needs a super-journal, which `sqlite_pager` does not write. What a savepoint takes
+  back was no change. A database of `attach_copy` does not count here, and is committed first: until the commit of the
+  one it was copied from, nobody misses it.
+- A commit writes the durable database that changed first, then the durable ones of which it holds the lock alone, then
+  the temporary one. The first durable one decides: where it fails, everything is still open. One behind it can have a
+  page to write that is no change, such as the first one of an empty file. Where that fails, by a reader in the way or by
+  its file, that database is rolled back alone, the other statements over it end as below, and the commit stands. Where
+  the temporary one fails, the answer is `VmError::TemporaryLost`: the durable changes stay, and those of the temporary
+  database are gone.
 - A rollback of the whole transaction ends every other running statement that used what it undid. The next step of such
   a statement is `VmError::AbortedByRollback`, once. `ROLLBACK TO` does so to each one that writes, and to those over a
   database whose schema the transaction changed.
