@@ -331,10 +331,14 @@ fn advice(error: &Error) -> Option<String> {
 - A CHECK without a name gives its `condition()` as the schema has it, and none of its columns. An index over an
   expression gives its name alone, and so does SQLite.
 - Where a statement of a trigger or of a virtual table broke it, it names the table that this one changed.
-- `None` is a constraint of which SQLite names nothing: a foreign key, a `RAISE`, the no of a commit hook, one that a
-  module does not name, such as `fts5` for a rowid that is taken, and one that `ALTER TABLE` is to add. The kind tells
-  them apart. `ConstraintKind::Restrict` is a key that `ON DELETE RESTRICT` or `ON UPDATE RESTRICT` keeps, which has the
-  code 1811 of a `RAISE` in SQLite, and `ConstraintKind::ForeignKey` one that points nowhere.
+- A module can say it too, with a kind that is narrower than that of the error: a taken id of an `rtree` is a
+  `ConstraintKind::PrimaryKey` here, and `ConstraintKind::Unspecified` with the plain code 19 in the error, as in
+  SQLite. What a module names in its text alone gives `None`, such as the reversed bounds of an `rtree`, in
+  `rtree constraint failed: r.(x0<=x1)`, and a taken rowid of a `geopoly`, for which SQLite names the column `_shape`.
+- `None` is also a constraint of which SQLite names nothing: a foreign key, a `RAISE`, the no of a commit hook, a rowid
+  of `fts5` that is taken, and one that `ALTER TABLE` is to add. The kind tells them apart. `ConstraintKind::Restrict`
+  is a key that `ON DELETE RESTRICT` or `ON UPDATE RESTRICT` keeps, which has the code 1811 of a `RAISE` in SQLite, and
+  `ConstraintKind::ForeignKey` one that points nowhere.
 
 **The message of an error can hold what a row, an argument, or a path holds**, so mind where it goes. `Display` and
 `Debug` of `Error` show its kind and its code alone, and a `BrokenConstraint` holds names and conditions of the schema

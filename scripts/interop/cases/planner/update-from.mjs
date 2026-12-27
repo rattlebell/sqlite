@@ -157,20 +157,19 @@ const topics = [
   {
     name: 'foreign keys of an UPDATE FROM',
     setup: [
-      'PRAGMA foreign_keys = 1',
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)',
       'CREATE TABLE cascades(x REFERENCES t(b) ON UPDATE CASCADE)', 'INSERT INTO cascades VALUES (1), (2), (2)',
       'CREATE TABLE refuses(x REFERENCES t(a))', 'INSERT INTO refuses VALUES (3)',
       'CREATE TABLE s(k, v)', 'INSERT INTO s VALUES (1, 10), (2, 20), (3, 30)',
     ],
     tables: ['t', 'cascades'],
-    statements: takeBack([
+    statements: ['PRAGMA foreign_keys = 1', ...takeBack([
       'UPDATE t SET b = v FROM s WHERE k = a',
       'UPDATE t SET a = v FROM s WHERE k = a AND k < 3',
       'UPDATE t SET a = v FROM s WHERE k = a',
       'UPDATE cascades SET x = b FROM t WHERE a = 3',
       'UPDATE cascades SET x = v FROM s WHERE k = x',
-    ]),
+    ])],
   },
   {
     name: 'the counters behind an UPDATE FROM',
