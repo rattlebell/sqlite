@@ -143,6 +143,8 @@ const topics = [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (2, 2), (5, 5)',
       'CREATE TABLE keyed(a, b, PRIMARY KEY (b, a)) WITHOUT ROWID', 'INSERT INTO keyed VALUES (1, 1), (2, 2), (5, 5)',
       "CREATE TABLE s(k, v)", "INSERT INTO s VALUES (1, 'one'), (2, 'two'), (2, 'last'), (3, 'none')",
+      'CREATE VIEW shown AS SELECT * FROM t',
+      'CREATE TRIGGER updates INSTEAD OF UPDATE ON shown BEGIN UPDATE t SET b = new.b WHERE a = old.a; END',
     ],
     tables: ['t', 'keyed'],
     statements: takeBack([
@@ -154,6 +156,12 @@ const topics = [
       'UPDATE keyed SET a = max(v) FROM s WHERE k = b',
       'UPDATE keyed SET a = count(*) FROM s WHERE k = b AND b = 5 RETURNING *',
       'UPDATE t SET b = max(k) FROM s WHERE max(k) = a',
+      // Aggregates of the joined rows that nobody computes, so they leave the rows as they are.
+      ...['t', 'shown'].flatMap((target) =>
+        ['(SELECT max(s.k) NOT IN ())', '(SELECT 1 OR max(s.k))', '(SELECT 0 AND max(s.k)) IS 0'].flatMap((condition) => [
+          `UPDATE ${target} SET b = v FROM s WHERE k = a AND ${condition}`,
+          `UPDATE ${target} SET b = max(v) FROM s WHERE k = a AND ${condition} RETURNING *`,
+        ])),
     ]),
   },
   {

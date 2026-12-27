@@ -33,6 +33,9 @@ const listChanges = () =>
     "UPDATE v SET b = '7', c = '8', a = '9' WHERE a = 1 RETURNING typeof(a), typeof(b), typeof(c)",
     'UPDATE v AS w SET b = w.a WHERE w.a < 3 RETURNING w.b',
     'UPDATE v SET b = 1, b = 2',
+    'UPDATE v SET b = (1, 2), b = (SELECT max(z) FROM u), b = 1',
+    'UPDATE v SET (b, c) = (SELECT 1), c = 2, b = 1',
+    'UPDATE v SET (b, c) = (SELECT max(z), min(z) FROM u), b = 1',
     'UPDATE v SET missing = 1',
     'UPDATE v SET b = 1 WHERE missing = 1',
     'UPDATE v SET b = 1 RETURNING missing',
@@ -110,6 +113,41 @@ const topics = [
     ],
     tables: ['t', 'log'],
     statements: takeBack(listChanges()),
+  },
+  {
+    // SQLite writes a copy of the condition into the query of the view and asks the condition itself over the rows. It
+    // counts the reads in there only behind the query, so a common table that the text reads once is a coroutine in the
+    // copy and has its rows gathered behind it.
+    name: 'common tables in the condition of a changed view',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c TEXT)',
+      'INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 30.5, 3), (4, NULL, 4)',
+      ...source, 'CREATE VIEW v AS SELECT * FROM t', LOG, ...passOn,
+    ],
+    tables: ['t', 'log'],
+    statements: takeBack([
+      ...['SELECT z FROM u', 'SELECT z FROM u LIMIT 3', 'SELECT z FROM u GROUP BY z'].flatMap((query) => [
+        'DELETE FROM v WHERE (SELECT count(*) FROM q WHERE e > b) > 1',
+        'DELETE FROM v WHERE b IN (SELECT e FROM q)',
+        'DELETE FROM v WHERE b IN q RETURNING *',
+        'DELETE FROM v WHERE a = 1 RETURNING (SELECT max(e) FROM q)',
+        'DELETE FROM v WHERE b < (SELECT max(e) FROM q) RETURNING a, (SELECT min(e) FROM q)',
+        'DELETE FROM v WHERE b < (SELECT max(e) FROM q) AND b > (SELECT min(e) FROM q)',
+        'DELETE FROM v WHERE EXISTS (SELECT 1 FROM q AS x, q AS y WHERE x.e = b AND y.e > x.e)',
+        'UPDATE v SET b = 0 WHERE EXISTS (SELECT 1 FROM q WHERE e = b)',
+        'UPDATE v SET b = (SELECT max(e) FROM q)',
+        'UPDATE v SET b = (SELECT max(e) FROM q) WHERE b < (SELECT max(e) FROM q)',
+        'UPDATE v SET b = (SELECT max(e) FROM q WHERE e > b) WHERE a IN (SELECT e / 10 FROM q) RETURNING b, (SELECT 1 FROM q)',
+        'UPDATE v SET b = e FROM q WHERE e = b + 10 AND a < (SELECT max(e) FROM q)',
+      ].map((change) => `WITH q(e) AS (${query}) ${change}`)),
+      'WITH q(e) AS (SELECT z FROM u), r(f) AS (SELECT max(e) FROM q) DELETE FROM v WHERE b < (SELECT f FROM r)',
+      `WITH q(e) AS (SELECT z FROM u LIMIT 9), r(f) AS (SELECT e FROM q LIMIT 9)
+        UPDATE v SET b = 0 WHERE (SELECT count(*) FROM r, q WHERE f > b AND e > b) > 1`,
+      'WITH q(e) AS (SELECT z FROM u), r(f) AS (SELECT e FROM q) UPDATE v SET b = (SELECT max(e) FROM q) WHERE b IN r',
+      'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) DELETE FROM v WHERE a IN n',
+      'DELETE FROM v WHERE b < (WITH q(e) AS (SELECT z FROM u LIMIT 9) SELECT max(e) FROM q)',
+      `DELETE FROM v WHERE b < (WITH q(e) AS (SELECT z FROM u LIMIT 9) SELECT max(x.e + y.e) FROM q AS x, q AS y)`,
+    ]),
   },
   {
     // The old row is what the view shows, and the new one is converted to the types of its columns.
