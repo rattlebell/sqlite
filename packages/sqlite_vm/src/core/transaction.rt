@@ -89,8 +89,9 @@ pub enum StatementAccess {
 /// under autocommit needs no savepoint, since a rollback of the whole transaction undoes nothing but it.
 ///
 /// One that `changes_one_virtual_row` gets none in a transaction begun by hand either, so that the table can keep the
-/// rows of many such statements in memory: SQLite keeps no journal of it, as `JournalNeed` says. Beside another
-/// statement under autocommit it gets one here, unlike in SQLite, for the reason that `end_statement` gives.
+/// rows of many such statements in memory: SQLite keeps no journal of it, by what `Program::writes_several_rows` says.
+/// Beside another statement under autocommit it gets one here, unlike in SQLite, for the reason that `end_statement`
+/// gives.
 pub fn access_of(
     is_writing: bool,
     changes_one_virtual_row: bool,
@@ -164,22 +165,54 @@ pub fn hears_of_closing(known: usize, savepoint: usize) -> bool {
     known > savepoint
 }
 
-/// What a program says before it runs of whether SQLite keeps a journal of the statement, by which it can undo the
-/// statement alone: where that can stop in the middle of what it writes. Here every such statement has a savepoint,
-/// so this decides only what a full disk and a value that is too long cost.
+/// How a statement stands in the transaction, which decides what a failure of it costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JournalNeed {
-    /// Whether it can write more than one row. `isMultiWrite` of `Parse`.
-    pub writes_several_rows: bool,
-    /// Whether it can fail by itself, so that the transaction goes on without it. `mayAbort` of `Parse`.
-    pub may_abort: bool,
+pub struct StatementInTransaction {
+    /// What it does to the databases, or was to do where it could not begin.
+    pub access: StatementAccess,
+    /// Whether SQLite keeps a journal of it, by which it can undo the statement alone. Here a savepoint does that, so
+    /// this decides only what a full disk and a value that is too long cost.
+    pub is_journaled: bool,
+    /// Whether no transaction was begun by hand.
+    pub is_autocommit: bool,
+    /// Whether another statement that writes is running.
+    pub is_writer_beside: bool,
 }
 
-impl JournalNeed {
-    /// Whether SQLite keeps one. `usesStmtJournal` of `Vdbe`.
-    pub fn is_given(self) -> bool {
-        self.writes_several_rows && self.may_abort
+impl StatementInTransaction {
+    /// Whether the transaction holds more than the statement, and so goes on after it.
+    fn is_outlived(self) -> bool {
+        !self.is_autocommit || self.is_writer_beside
     }
+
+    /// What `failure` asks to undo. Where the transaction holds nothing but the statement, the savepoint undoes the
+    /// same as a rollback, for the reason that `end_statement` gives.
+    fn undoing_of(self, failure: Option<FailureKind>) -> Undoing {
+        let Some(kind) = failure else { return Undoing::Nothing };
+        let costs_transaction = self.is_outlived() && !self.is_journaled;
+        match (kind, self.access) {
+            (FailureKind::Ordinary(ConflictClause::Fail), _) => Undoing::Nothing,
+            (FailureKind::Ordinary(ConflictClause::Abort) | FailureKind::Damage, _) => Undoing::Statement,
+            (FailureKind::Ordinary(ConflictClause::Rollback) | FailureKind::FileSystem, _) => Undoing::Transaction,
+            (FailureKind::Interrupted | FailureKind::TooLong, StatementAccess::Reads) => Undoing::Statement,
+            (FailureKind::NoRoom | FailureKind::TooLong, StatementAccess::WritesUnderSavepoint)
+                if !costs_transaction =>
+            {
+                Undoing::Statement
+            }
+            // `NoRoom` also of a reader: the cache makes room for its pages by a write of what others changed.
+            (FailureKind::Interrupted | FailureKind::NoRoom | FailureKind::TooLong, _) => Undoing::Transaction,
+        }
+    }
+}
+
+/// What a failure asks to undo.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Undoing {
+    Nothing,
+    /// The statement, where it has a savepoint. SQLite goes on without an undo where it has none.
+    Statement,
+    Transaction,
 }
 
 /// What the end of a statement that could not begin depends on.
@@ -187,14 +220,8 @@ impl JournalNeed {
 pub struct FailedBegin {
     /// What failed.
     pub failure: FailureKind,
-    /// What the statement was to do to the databases.
-    pub access: StatementAccess,
-    /// Whether SQLite would keep a journal of it.
-    pub journal: JournalNeed,
-    /// Whether no transaction was begun by hand.
-    pub is_autocommit: bool,
-    /// Whether another statement that writes is running.
-    pub is_writer_beside: bool,
+    /// The statement.
+    pub statement: StatementInTransaction,
     /// Whether a database that writes takes nothing but a rollback, since its files failed.
     pub is_rollback_due: bool,
 }
@@ -215,12 +242,11 @@ pub enum FailedBeginFate {
 /// `OP_Transaction` like any other, but the statement changed nothing yet, so there is none to undo. Damage is kept in
 /// mind only where a transaction outlives the statement.
 pub fn end_failed_begin(begin: FailedBegin) -> FailedBeginFate {
-    let stays_open = !begin.is_autocommit || begin.is_writer_beside;
-    let undoing = undoing_of(Some(begin.failure), begin.access, begin.journal, stays_open);
-    if begin.is_rollback_due || undoing == Undoing::Transaction {
+    let FailedBegin { failure, statement, is_rollback_due } = begin;
+    if is_rollback_due || statement.undoing_of(Some(failure)) == Undoing::Transaction {
         return FailedBeginFate::RollsBack;
     }
-    FailedBeginFate::GoesOn { is_damaged: stays_open && begin.failure == FailureKind::Damage }
+    FailedBeginFate::GoesOn { is_damaged: statement.is_outlived() && failure == FailureKind::Damage }
 }
 
 /// What the end of a statement depends on.
@@ -228,14 +254,8 @@ pub fn end_failed_begin(begin: FailedBegin) -> FailedBeginFate {
 pub struct Ending {
     /// What failed, or `None` for a statement that came to its end or was reset before.
     pub failure: Option<FailureKind>,
-    /// What the statement does to the databases.
-    pub access: StatementAccess,
-    /// Whether SQLite would keep a journal of it.
-    pub journal: JournalNeed,
-    /// Whether no transaction was begun by hand.
-    pub is_autocommit: bool,
-    /// Whether another statement that writes is still running.
-    pub is_writer_beside: bool,
+    /// The statement.
+    pub statement: StatementInTransaction,
     /// The violations of immediate foreign keys the statement left.
     pub immediate_violations: i64,
     /// Those the transaction left so far.
@@ -293,13 +313,13 @@ pub struct Outcome {
 /// A nested statement never ends the transaction by itself but by a failure that costs it. Where nothing but readers
 /// run, damage it met is not kept in mind, since there is no change the transaction could lose by it.
 pub fn end_statement(ending: Ending) -> Outcome {
-    let outlives_statement = !ending.is_autocommit || ending.is_writer_beside;
-    let undoing = undoing_of(ending.failure, ending.access, ending.journal, outlives_statement);
+    let is_outlived = ending.statement.is_outlived();
+    let undoing = ending.statement.undoing_of(ending.failure);
     if undoing == Undoing::Transaction {
         return Outcome { transaction: TransactionFate::RollsBack, refusal: None, is_damaging: false };
     }
 
-    let stays_open = outlives_statement || ending.is_nested;
+    let stays_open = is_outlived || ending.is_nested;
     let refusal = if undoing == Undoing::Statement {
         None
     } else if ending.immediate_violations != 0 {
@@ -310,7 +330,7 @@ pub fn end_statement(ending: Ending) -> Outcome {
         refusal_of_commit(ending.deferred_violations, ending.is_damaged)
     };
     let is_failed = undoing == Undoing::Statement || refusal.is_some();
-    let is_statement_undone = is_failed && ending.access == StatementAccess::WritesUnderSavepoint;
+    let is_statement_undone = is_failed && ending.statement.access == StatementAccess::WritesUnderSavepoint;
     let has_met_damage = ending.failure == Some(FailureKind::Damage);
     let is_damaged = ending.is_damaged || has_met_damage;
     let transaction = if stays_open {
@@ -320,7 +340,7 @@ pub fn end_statement(ending: Ending) -> Outcome {
     } else {
         TransactionFate::Commits { is_statement_undone }
     };
-    Outcome { transaction, refusal, is_damaging: outlives_statement && has_met_damage }
+    Outcome { transaction, refusal, is_damaging: is_outlived && has_met_damage }
 }
 
 /// What the reach of a failure of a nested statement depends on.
@@ -362,38 +382,6 @@ pub fn reach_of(nested: NestedFailure) -> FailureReach {
 pub fn shown_changes(counted: i64, failure: Option<ConflictClause>, fate: TransactionFate) -> i64 {
     let has_kept_changes = matches!(failure, None | Some(ConflictClause::Fail)) && fate != TransactionFate::RollsBack;
     if has_kept_changes { counted } else { 0 }
-}
-
-/// What a failure asks to undo.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Undoing {
-    Nothing,
-    /// The statement, where it has a savepoint. SQLite goes on without an undo where it has none.
-    Statement,
-    Transaction,
-}
-
-/// What `failure` asks to undo. `outlives_statement` says whether the transaction holds more than the statement. Where
-/// it does not, the savepoint undoes the same as a rollback, for the reason that `end_statement` gives.
-fn undoing_of(
-    failure: Option<FailureKind>,
-    access: StatementAccess,
-    journal: JournalNeed,
-    outlives_statement: bool,
-) -> Undoing {
-    let Some(kind) = failure else { return Undoing::Nothing };
-    let costs_transaction = outlives_statement && !journal.is_given();
-    match (kind, access) {
-        (FailureKind::Ordinary(ConflictClause::Fail), _) => Undoing::Nothing,
-        (FailureKind::Ordinary(ConflictClause::Abort) | FailureKind::Damage, _) => Undoing::Statement,
-        (FailureKind::Ordinary(ConflictClause::Rollback) | FailureKind::FileSystem, _) => Undoing::Transaction,
-        (FailureKind::Interrupted | FailureKind::TooLong, StatementAccess::Reads) => Undoing::Statement,
-        (FailureKind::NoRoom | FailureKind::TooLong, StatementAccess::WritesUnderSavepoint) if !costs_transaction => {
-            Undoing::Statement
-        }
-        // `NoRoom` also of a reader: the cache makes room for its pages by a write of what others changed.
-        (FailureKind::Interrupted | FailureKind::NoRoom | FailureKind::TooLong, _) => Undoing::Transaction,
-    }
 }
 
 /// What keeps a commit back. The keys come before the damage, as in SQLite.
