@@ -86,17 +86,35 @@ export const joinSources = (random, { sourceCount, alias, ...shared }, pickSourc
   }));
 };
 
-// A query over two or more of the tables, or over one of them several times. statement is as in a scope.
-export const buildJoin = (
+// A query over what buildRead makes of the source that it gets, which is as for pickTable of scopes.mjs. pickSource
+// gives the queries within it theirs, and statement is as in a scope.
+export const buildQueryOver = (
   random,
-  { tables, sourceCount },
+  { tables },
   encoding,
-  { pickSource = pickTable, statement = { hasFault: false } } = {},
+  { buildRead, pickSource = pickTable, statement = { hasFault: false } },
 ) =>
 {
-  const writeInnerQuery = isPicked(random, 3) ? innerQueriesOver(tables, pickSource) : null;
-  const shared = { tables: tables, encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery };
-  const { scope, written } = joinSources(random, { ...shared, sourceCount: sourceCount, alias: 's' }, pickSource);
+  const { scope, written } = buildRead({
+    tables: tables,
+    alias: 's',
+    earlier: [],
+    encoding: encoding,
+    statement: statement,
+    writeInnerQuery: isPicked(random, 3) ? innerQueriesOver(tables, pickSource) : null,
+  });
 
   return encodeStatement(writeQuery(random, scope, ` FROM ${written}`));
+};
+
+// A query over two or more of the tables, or over one of them several times.
+export const buildJoin = (random, database, encoding, { pickSource = pickTable, statement } = {}) =>
+{
+  const { sourceCount } = database;
+
+  return buildQueryOver(random, database, encoding, {
+    pickSource: pickSource,
+    statement: statement,
+    buildRead: (source) => joinSources(random, { ...source, sourceCount: sourceCount }, pickSource),
+  });
 };
