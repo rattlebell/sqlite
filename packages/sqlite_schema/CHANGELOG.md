@@ -40,8 +40,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     of the `BoundUpdate` or the `BoundDelete` is asked once more over them. An UPDATE with a FROM clause has no query
     there.
 - build on `rattlebell__sqlite_vm` 0.3.0 and `rattlebell__sqlite_functions` 0.3.0 (#24)
-  - The functions and the virtual tables it takes in are those of these versions, whose `CallError` has an
-    `Option<String>` as its `text`.
+  - The functions and the virtual tables it takes in are those of these versions, whose `CallError` need not have a
+    text.
 - tell a planner what a change touches (#26)
   - `BoundUpdate` and `BoundUpsertUpdate` have the field `changed`, the `ChangedColumns`: which columns change with the
     generated ones that rest on them, whether the row moves or is written again for a foreign key, which expressions
@@ -151,6 +151,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which unique index was made before the value of its column (#75)
   - `Uniqueness` has the field `is_before_value`, whether it is the UNIQUE of a generated column in front of its
     `AS (…)`. SQLite does not look for the expression of the column in the entries of such an index.
+- say as values which constraint was broken (#91)
+  - `BoundRaise` has the new variant `Restricted`, by which the action of a foreign key with RESTRICT keeps its row. It
+    was `BoundRaise::Error` with a text.
+  - `Check::label` is gone. `name` and `condition` say the same, and `BrokenConstraint` of `sqlite_vm` makes the text of
+    SQLite of them.
 
 ### Features
 

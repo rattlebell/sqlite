@@ -2,11 +2,11 @@
 
 //! The checks of a new row, as its plan lists them. `sqlite3GenerateConstraintChecks` in `insert.c`.
 
-use rattlebell__sqlite_format::{in_quotes, Value};
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::SchemaPlace;
 use rattlebell__sqlite_schema::{BoundIndex, BoundTable, ColumnIndex, IndexOrigin, IndexPosition, IndexValue};
 use rattlebell__sqlite_vm::{
-    Condition, ConflictClause, ConflictResolution, ConstraintKind, Failure, Instruction, Label, Register,
+    BrokenConstraint, Condition, ConflictClause, ConflictResolution, Failure, Instruction, Label, Register,
     RegisterRange, SeekBound, TableCursor, TreeCursor,
 };
 
@@ -62,12 +62,6 @@ struct Replacing<'p> {
     count: Option<Register>,
     /// The keys that were looked for in the indexes, by their places in the table.
     checked_keys: Vec<(IndexPosition, RegisterRange)>,
-}
-
-/// A constraint as the message names it.
-struct BrokenConstraint {
-    kind: ConstraintKind,
-    detail: String,
 }
 
 impl NewRow<'_> {
@@ -179,8 +173,8 @@ impl RoutineWriter<'_> {
                 writer.write_value(default, register)
             })?,
             NullAction::Refuse(resolution) => {
-                let detail = self.column_name(row.table(), column)?;
-                self.refuse(row, resolution, BrokenConstraint { kind: ConstraintKind::NotNull, detail });
+                let name = self.column_name(row.table(), column)?;
+                self.refuse(row, resolution, BrokenConstraint::not_null(row.table().table.name.to_string(), name));
             }
         }
         self.code.place(sound);
@@ -201,11 +195,17 @@ impl RoutineWriter<'_> {
         let definition = Definition { row: row.as_row(), place: SchemaPlace::Check };
         let jump = Jump { when: true, if_null: true, to: holds };
         self.write_defined(condition, definition, |writer, condition| writer.jump(condition, jump))?;
-        let declared = row.table().table.checks.get(check.position()).ok_or(PlanErrorKind::Inconsistent)?;
-        let label = declared.label();
-        self.statement.definitions.count_bytes(label.as_bytes().len())?;
-        let detail = label.to_string();
-        self.refuse(row, if_broken, BrokenConstraint { kind: ConstraintKind::Check, detail });
+        let table = &row.table().table;
+        let declared = table.checks.get(check.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        let definitions = &mut self.statement.definitions;
+        let table = definitions.counted_text(&table.name)?;
+        let broken = match &declared.name {
+            Some(name) => BrokenConstraint::named_check(table, definitions.counted_text(name)?),
+            None => {
+                BrokenConstraint::unnamed_check(table, definitions.counted_text(&declared.condition.text)?)
+            }
+        };
+        self.refuse(row, if_broken, broken);
         self.code.place(holds);
         Ok(())
     }
@@ -399,8 +399,7 @@ impl RoutineWriter<'_> {
     }
 
     fn fail(&mut self, clause: ConflictClause, broken: BrokenConstraint) {
-        let failure = Failure::Constraint { kind: broken.kind, detail: Some(broken.detail) };
-        self.code.push(Instruction::Fail { clause, failure });
+        self.code.push(Instruction::Fail { clause, failure: Failure::Constraint(broken) });
     }
 
     /// Ends the statement because a rowid is taken. `sqlite3RowidConstraint` in `build.c`.
@@ -424,48 +423,36 @@ impl RoutineWriter<'_> {
 
     fn rowid_constraint(&mut self, table: &BoundTable) -> Result<BrokenConstraint, PlanError> {
         if let Some(alias) = table.table.rowid_alias() {
-            let detail = self.column_name(table, alias)?;
-            return Ok(BrokenConstraint { kind: ConstraintKind::PrimaryKey, detail });
+            let columns = vec![self.column_name(table, alias)?];
+            return Ok(BrokenConstraint::primary_key(table.table.name.to_string(), columns, None));
         }
-        let name = &table.table.name;
-        self.statement.definitions.count_bytes(name.as_bytes().len())?;
-        Ok(BrokenConstraint { kind: ConstraintKind::Rowid, detail: format!("{}.rowid", name) })
+        Ok(BrokenConstraint::rowid(self.statement.definitions.counted_text(&table.table.name)?))
     }
 
     /// `sqlite3UniqueConstraint` in `build.c`.
     fn key_constraint(&mut self, table: &BoundTable, bound: &BoundIndex) -> Result<BrokenConstraint, PlanError> {
-        let index = &bound.index;
-        let mut columns = Vec::with_capacity(index.key.len());
-        for term in &index.key {
+        let index = self.statement.definitions.counted_text(&bound.index.name)?;
+        let mut columns = Vec::with_capacity(bound.index.key.len());
+        for term in &bound.index.key {
             match &term.value {
-                IndexValue::Column(column) => columns.push(*column),
+                IndexValue::Column(column) => columns.push(self.column_name(table, *column)?),
                 IndexValue::Rowid | IndexValue::Expression(_) => {
-                    self.statement.definitions.count_bytes(index.name.as_bytes().len())?;
-                    let name = in_quotes(index.name.as_bytes(), b'\'');
-                    let detail = format!("index {}", String::from_utf8_lossy(&name));
-                    return Ok(BrokenConstraint { kind: kind_of(bound), detail });
+                    let table = self.statement.definitions.counted_text(&table.table.name)?;
+                    return Ok(BrokenConstraint::unique_expression(table, index));
                 }
             }
         }
-        let names = columns.into_iter().map(|column| self.column_name(table, column));
-        let names = names.collect::<Result<Vec<_>, _>>()?;
-        Ok(BrokenConstraint { kind: kind_of(bound), detail: names.join(", ") })
+        let table = table.table.name.to_string();
+        Ok(match bound.index.origin {
+            IndexOrigin::PrimaryKey => BrokenConstraint::primary_key(table, columns, Some(index)),
+            IndexOrigin::Statement | IndexOrigin::Unique => BrokenConstraint::unique(table, columns, index),
+        })
     }
 
-    /// A column as the messages name it.
+    /// The name of a column. The message names the table with each one, so both count.
     fn column_name(&mut self, table: &BoundTable, column: ColumnIndex) -> Result<String, PlanError> {
-        let table = &table.table;
-        let column = table.columns.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
-        for name in [&table.name, &column.name] {
-            self.statement.definitions.count_bytes(name.as_bytes().len())?;
-        }
-        Ok(format!("{}.{}", table.name, column.name))
-    }
-}
-
-fn kind_of(bound: &BoundIndex) -> ConstraintKind {
-    match bound.index.origin {
-        IndexOrigin::PrimaryKey => ConstraintKind::PrimaryKey,
-        IndexOrigin::Statement | IndexOrigin::Unique => ConstraintKind::Unique,
+        let column = table.table.columns.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        self.statement.definitions.count_bytes(table.table.name.as_bytes().len())?;
+        self.statement.definitions.counted_text(&column.name)
     }
 }

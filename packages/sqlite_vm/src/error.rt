@@ -9,13 +9,13 @@ use rattlebell__sqlite_format::RecordError;
 use rattlebell__sqlite_pager::{PagerError, WalFault};
 use rattlebell__sqlite_vfs::{VfsError, VfsErrorKind, VfsOperation};
 
-use crate::core::conversion::ValueType;
-use crate::core::failure::{ConflictClause, ConstraintKind, FailureKind};
+use crate::core::conversion::{type_name, ValueType};
+use crate::core::failure::{BrokenConstraint, ConflictClause, ConstraintKind, FailureKind};
 use crate::core::operators::ValueTooLong;
 use crate::sorter::SorterError;
 
 /// Why a call of the machine failed. It holds no value of a database: the text for the person who wrote the statement,
-/// which may name one, is `Machine::message`.
+/// which may name one, is that of `Machine::failure`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum VmError {
@@ -359,7 +359,7 @@ fn constraint_code(kind: ConstraintKind) -> ResultCode {
         ConstraintKind::ForeignKey => 787,
         ConstraintKind::NotNull => 1299,
         ConstraintKind::PrimaryKey => 1555,
-        ConstraintKind::Trigger => 1811,
+        ConstraintKind::Restrict | ConstraintKind::Trigger => 1811,
         ConstraintKind::Unique => 2067,
         ConstraintKind::VirtualTable => 2323,
         ConstraintKind::Rowid => 2579,
@@ -464,35 +464,97 @@ impl From<ValueTooLong> for VmError {
 pub struct CallError {
     /// The error the statement ends with.
     pub error: VmError,
-    /// The text for the person who wrote the statement, or `None` where nobody gave one. It may name what the arguments
-    /// hold, so it goes into the message of the statement alone.
-    pub text: Option<String>,
+    /// What there is to say of it, or `None` where nobody said anything.
+    told: Option<Told>,
+}
+
+/// What is said of a failure to the person who wrote the statement.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Told {
+    /// A text that somebody gave. It may name what the arguments hold, so it goes into the message alone.
+    Text(String),
+    /// The constraint that the statement broke.
+    Broken(BrokenConstraint),
+    /// The same of a column of a `STRICT` table, with its type as it is declared and that of the value.
+    WrongType { found: ValueType, declared: String, broken: BrokenConstraint },
 }
 
 impl CallError {
+    /// An error with a text for the person who wrote the statement, which may name what the arguments hold.
+    pub fn new(error: VmError, text: impl Into<String>) -> CallError {
+        CallError { error, told: Some(Told::Text(text.into())) }
+    }
+
+    /// An error for a constraint that is broken, whose text is the one of the constraint. The kind of `broken` can be
+    /// narrower than that of `error`, which keeps its kind and its code: a module says which key is taken, and the code
+    /// that SQLite has for it is the plain 19, `ConstraintKind::Unspecified`.
+    pub fn with_constraint(error: VmError, broken: BrokenConstraint) -> CallError {
+        CallError { error, told: Some(Told::Broken(broken)) }
+    }
+
     /// A call that has no answer for its arguments, with the text SQLite prints.
     pub fn failed(text: impl Into<String>) -> CallError {
-        CallError { error: VmError::Failed, text: Some(text.into()) }
+        CallError::new(VmError::Failed, text)
     }
 
     /// A value that is longer than the limit. `sqlite3_result_error_toobig`.
     pub fn too_long() -> CallError {
-        CallError { error: VmError::TooLong, text: Some(TOO_BIG.to_string()) }
+        CallError::new(VmError::TooLong, TOO_BIG)
+    }
+
+    /// What was said of the error, or `None` where nobody said anything, as for one that `?` makes of another error. It
+    /// may name what the arguments hold.
+    pub fn text(&self) -> Option<Cow<'_, str>> {
+        Some(match self.told.as_ref()? {
+            Told::Text(text) => Cow::Borrowed(text.as_str()),
+            Told::Broken(broken) => Cow::Owned(format!("{}: {}", VmError::Constraint(broken.kind()), broken)),
+            Told::WrongType { found, declared, broken } => {
+                Cow::Owned(format!("cannot store {} value in {}", type_name(*found), broken.typed_column(declared)))
+            }
+        })
+    }
+
+    /// The error itself where something was said of it, and else the same one with `text`.
+    pub fn or_text(self, text: impl FnOnce() -> String) -> CallError {
+        if self.told.is_some() { self } else { CallError::new(self.error, text()) }
     }
 
     /// What to show the person who wrote the statement: the text, or without one, what SQLite prints for a failure of
     /// which it knows the code alone. As the text, it may name what the arguments hold.
     pub fn message(&self) -> Cow<'_, str> {
-        match &self.text {
-            Some(text) => Cow::Borrowed(text),
-            None => self.error.default_message(),
+        self.text().unwrap_or_else(|| self.error.default_message())
+    }
+
+    /// The constraint that a statement broke, by the names of the schema. `None` for every other failure, for a
+    /// constraint of which SQLite names nothing, which is a foreign key, one of `RAISE`, or one of a commit hook, and
+    /// for one that a module names in its text alone.
+    pub fn broken_constraint(&self) -> Option<&BrokenConstraint> {
+        match self.told.as_ref()? {
+            Told::Text(_) => None,
+            Told::Broken(broken) | Told::WrongType { broken, .. } => Some(broken),
         }
     }
 
-    /// A foreign key that is violated as a statement or a transaction ends. `sqlite3VdbeCheckFk` in `vdbeaux.c`.
+    /// A constraint that is broken, which gives the error its kind.
+    pub(crate) fn of_constraint(broken: BrokenConstraint) -> CallError {
+        CallError::with_constraint(VmError::Constraint(broken.kind()), broken)
+    }
+
+    /// A value of the type `found` for the column that `broken` names, which has the type `declared`. `OP_TypeCheck`.
+    pub(crate) fn of_type(found: ValueType, declared: String, broken: BrokenConstraint) -> CallError {
+        let error = VmError::Constraint(broken.kind());
+        CallError { error, told: Some(Told::WrongType { found, declared, broken }) }
+    }
+
+    /// A foreign key that is violated, at once or as a statement or a transaction ends. `sqlite3VdbeCheckFk` in
+    /// `vdbeaux.c`.
     pub(crate) fn violated_key() -> CallError {
-        let error = VmError::Constraint(ConstraintKind::ForeignKey);
-        CallError { error, text: Some(error.to_string()) }
+        CallError::of_error(VmError::Constraint(ConstraintKind::ForeignKey))
+    }
+
+    /// An error with what it says itself as the text, where that is what SQLite says too.
+    pub(crate) fn of_error(error: VmError) -> CallError {
+        CallError::new(error, error.to_string())
     }
 }
 
@@ -513,17 +575,15 @@ impl std::error::Error for CallError {}
 impl<E: Into<VmError>> From<E> for CallError {
     /// An error alone, without a text.
     fn from(error: E) -> CallError {
-        CallError { error: error.into(), text: None }
+        CallError { error: error.into(), told: None }
     }
 }
 
-/// How a statement ends early: why, and what that undoes. The message may name what the statement holds, so it has no
-/// `Debug`.
+/// How a statement ends early: why, and what that undoes.
 #[derive(Clone)]
 pub(crate) struct StatementFailure {
-    pub(crate) error: VmError,
-    /// What `Machine::message` gives.
-    pub(crate) message: String,
+    /// What `Machine::failure` gives, and what a virtual table gets that ran the statement. It has a text.
+    pub(crate) cause: CallError,
     pub(crate) clause: ConflictClause,
     /// Whether the program of the statement itself ended it by `Fail`. A failure that a call within it handed on is
     /// none of these, also where another program ended by one there.
@@ -533,18 +593,16 @@ pub(crate) struct StatementFailure {
 impl StatementFailure {
     /// The failure of a statement in which a call failed.
     pub(crate) fn new(cause: impl Into<CallError>, clause: ConflictClause) -> StatementFailure {
-        let cause = cause.into();
-        StatementFailure { error: cause.error, message: cause.message().into_owned(), clause, is_halt: false }
-    }
-
-    /// What a virtual table gets that ran the statement. A method, since a `From` would overlap with the one below.
-    pub(crate) fn into_call_error(self) -> CallError {
-        CallError { error: self.error, text: Some(self.message) }
+        let cause: CallError = cause.into();
+        let error = cause.error;
+        // Whoever ran the statement hears its message, so a virtual table puts no text of its own in the place of one.
+        let cause = cause.or_text(|| error.default_message().into_owned());
+        StatementFailure { cause, clause, is_halt: false }
     }
 
     /// What it is to the transaction, by its code, as `sqlite3VdbeHalt` in `vdbeaux.c` tells the failures apart.
     pub(crate) fn kind(&self) -> FailureKind {
-        let code = self.error.code();
+        let code = self.cause.error.code();
         match code.primary() {
             ResultCode::INTERRUPTED => FailureKind::Interrupted,
             ResultCode::IO => FailureKind::FileSystem,

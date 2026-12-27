@@ -143,8 +143,10 @@ The machine:
   `drop_temporary` closes the temporary database, so that the next one follows a change of it. `has_temporary` tells
   whether it is open. With `is_query_only` each statement that would write fails.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
-  of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: the text
-  of SQLite for the person who wrote the statement is `message`.
+  of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: `failure`
+  gives the `CallError` with which the last call failed, whose `message` is the text of SQLite for the person who wrote
+  the statement, and whose `broken_constraint` names the table, the columns, and the index or the CHECK as values. It
+  stays until the next step or reset.
 
 A database as a whole, for what no program can say:
 
@@ -174,9 +176,11 @@ Functions, which are closures that the caller hands to the builder with their na
 `WindowAccumulator`, which can take a row out again. Each call gets a `FunctionCall`: the arguments, the collation, and
 a `FunctionContext` with the clock, random bytes, the counters, the limit on the length of a value, and the memory of
 the statement; an accumulator gives its value for the context alone. A function fails with a `CallError`, as a virtual
-table does: the `VmError` that ends the statement, and the text for the person who wrote it. One without a text, such as
-one that `?` makes of another error, gets that of SQLite for the error, which `CallError::message` gives. The text can
-name what the arguments hold, so `Display` and `Debug` print the `VmError` alone.
+table does: the `VmError` that ends the statement, and the text for the person who wrote it, by `CallError::new` or
+`CallError::failed`. `CallError::with_constraint` takes the constraint that a row breaks in place of the text. One
+without a text, such as one that `?` makes of another error, gets that of SQLite for the error, which
+`CallError::message` gives. The text can name what the arguments hold, so `Display` and `Debug` print the `VmError`
+alone.
 
 Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.html):
 
@@ -252,8 +256,14 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   the value of a column of the type REAL for RETURNING. Only a record, a function that hands on its argument, and
   `SubtypedValue::is_stored_as_integer` see the mark: the value stays a real for `typeof`, a comparison, and a text.
   Whatever computes a value gives one without it.
-- `Failure::Constraint` with `ConstraintKind::Unspecified` is the bare `SQLITE_CONSTRAINT`, with which `ALTER TABLE`
-  ends where a row breaks the constraint it adds.
+- A `BrokenConstraint` holds what the program was given of the schema, in a `Failure::Constraint` or by the names in a
+  `StrictColumn`, and the machine adds nothing of a row to it. The type of a value that a STRICT column refuses stands
+  in the message alone. A program names a table and its columns once for each constraint, which counts in the bytes of
+  the program.
+- `Failure::Restrict` is a foreign key kept by RESTRICT, which SQLite carries out as a `RAISE`, so its code is that of
+  `Failure::Raise`. The kind of its error tells the two apart, and `Failure::ForeignKey` is a key that points nowhere.
+- `Failure::Unspecified` is the bare `SQLITE_CONSTRAINT`, with which `ALTER TABLE` ends where a row breaks the
+  constraint it adds.
 - `Failure::Damage` is for a program that finds damage by what it reads, as an upsert does whose index names no row. The
   transaction goes on behind it, unlike behind damage that the machine meets. For a statement around this one, to which
   a function or a virtual table hands the failure on, it is damage like any other.

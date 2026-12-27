@@ -7,8 +7,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 ### Breaking changes
 
 - give the message of SQLite for every failure (#24)
-  - `CallError::text` is an `Option<String>`: `None` for an error that `?` turns into a `CallError`, where it was what
-    the error prints. The new `CallError::message` gives what to show: the text, or without one, that of SQLite.
+  - `CallError::text` gives an `Option`: `None` for an error that `?` turns into a `CallError`, where it was what the
+    error prints. The new `CallError::message` gives what to show: the text, or without one, that of SQLite.
 - find misplaced index entries, pin cursors, and fail by a constraint of no kind (#29)
   - `IndexSource::Stored` takes an `IndexColumn` for each column of its key in place of a `KeyColumn`: that as `order`,
     and with `is_computed` whether the column is an expression or a virtual column.
@@ -75,6 +75,20 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     database would get. It ran in any.
   - A program over an attached database of another encoding fails with `VmError::EncodingDiffers` also where the schema
     cookie is another one too, which was `VmError::SchemaChanged`, though no new program helps there.
+- say as values which constraint was broken (#91)
+  - `Failure::Constraint` holds a `BrokenConstraint`, which `unique`, `primary_key`, `rowid`, `not_null`, `named_check`,
+    and their siblings make of names of the schema, in place of a kind and the end of the message. `Failure::ForeignKey`
+    is the key that points nowhere, `Failure::Restrict` the one kept by RESTRICT, and `Failure::Unspecified` the bare
+    `SQLITE_CONSTRAINT`, which was the kind `Unspecified` without a detail.
+  - `StrictColumn` has the fields `declared_type`, `table`, and `column` in place of `description`.
+  - `CallError` has the field `error` alone, and is made by `CallError::new(error, text)`, by `CallError::failed(text)`,
+    by `CallError::with_constraint(error, broken)` for a module that says which constraint a row breaks, or from a
+    `VmError`, which leaves the message to SQLite. `CallError::text` is a method, `CallError::or_text` gives an error a
+    text where it has none, and `CallError::broken_constraint` gives the constraint that a failed statement broke.
+  - `Machine::failure` gives the whole `CallError` with which a statement failed, in place of `Machine::message`. Its
+    text is `machine.failure(statement).map(CallError::message)`. `Machine::describe` gives the same for the `VmError`
+    of a call.
+  - `ConstraintKind` has the new variant `Restrict`, whose code is that of `Trigger`, and is `#[non_exhaustive]`.
 
 ### Features
 
