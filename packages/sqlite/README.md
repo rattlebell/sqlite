@@ -223,10 +223,10 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
 - **A transaction changes one of them**, whatever it reads, and beside it the temporary one. The statement that would
   change a second one, also one in memory, is `ErrorKind::SeveralDatabases` before it changes it, where SQLite commits
   them together. It is undone, and what the transaction did before stands and can be committed. What a savepoint takes
-  back was no change. An ANALYZE without a name changes every database, so it fails so while one is attached, and a
-  REINDEX without a name does where two of them have an index. A table of the full text search with `content=''` and
-  `columnsize=0` writes nothing before the COMMIT. So it meets the change of another database there, and then the COMMIT
-  fails and all of it is rolled back.
+  back was no change, and neither is what finds nothing to change, such as a DELETE from an empty table. A change of a
+  virtual table is one of the database it is in, whatever the table writes and when. An ANALYZE without a name changes
+  every database, so it fails so while one is attached, and a REINDEX without a name does where two of them have an
+  index with an entry.
 - **A transaction locks each of them that it is to write**, as in SQLite: `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` take
   the lock of every one but those that are only read. So a lock on a second file keeps other processes out, over many
   transactions with `PRAGMA other.locking_mode = EXCLUSIVE`. Where another connection holds one of the locks, the call
@@ -644,6 +644,7 @@ These differ from the library of SQLite:
 | `close` of a `Blob` behind a rollback    | an error                          | only where a call met it before  |
 | a transaction that changes two databases | an error                          | commits both                     |
 | COMMIT beside a reader of a locked file  | succeeds where it is unchanged    | `database is locked`             |
+| DELETE from an empty table               | leaves the file                   | counts in the `data_version`     |
 | a URI behind ATTACH                      | a path, until a setting is on     | as the open of the main one says |
 | `last_insert_rowid()` behind a VACUUM    | stays                             | counts views and triggers in     |
 
