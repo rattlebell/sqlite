@@ -289,6 +289,7 @@ const topics = [
       `UPDATE t SET ${writeRepeatedAssignments(2000)} FROM s WHERE k = a`,
       `UPDATE keyed SET ${writeRepeatedAssignments(1998)} FROM s WHERE k = a`,
       `UPDATE keyed SET ${writeRepeatedAssignments(1999)} FROM s WHERE k = a`,
+      `UPDATE v SET ${writeRepeatedAssignments(1998)} FROM s WHERE k = a RETURNING *`,
       `UPDATE v SET ${writeRepeatedAssignments(1999)} FROM s WHERE k = a`,
       `UPDATE t SET ${writeRepeatedAssignments(1999)}, missing = 1 FROM s`,
       `UPDATE t SET ${writeRepeatedAssignments(2000)} FROM missing`,
