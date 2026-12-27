@@ -141,7 +141,7 @@ What a planner does with a bound statement:
   COLLATE stands around the term. `BoundExpression::is_collated` answers that for any expression, and `collated` puts
   one there.
 - `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it,
-  and `names_inside` what the columns are called there. `BoundSelect::of_source` builds a query over one source with
+  and `names_inside`, by which it goes, what the columns are called there. `BoundSelect::of_source` builds a query over one source with
   nothing but results and a filter, as a planner adds one, and `of_core` one of rows of VALUES or of any other query
   that stands alone. `BoundCore::nothing` is a query without a row in place of another one.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
@@ -188,12 +188,14 @@ What a planner does with a bound statement:
   the entry in an index is written again (`touches`).
 - `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, a query `OfRow` for a list of columns in
   parentheses, or `Default`, by which SET DEFAULT of a foreign key names the DEFAULT of its column. That stands once, in
-  the `BoundTable` of the target, however many keys set it.
+  the `BoundTable` of the target, however many keys set it. `BoundAssignment::expression` gives either of the first two.
 - `BoundUpsertUpdate::common_tables` and `BoundReturning::common_tables` say how often a copy of that part reads each
   common table in front of the change. SQLite writes the part for every place that asks for it, so
   `BoundCommonTable::use_count` leaves it out, and a planner adds it for each copy.
-- `BoundQuery::is_correlated` tells that a query can give other rows each time it runs in one statement, for which SQLite
-  makes no Bloom filter in a change.
+- `BoundQuery::gives_other_rows` tells that a query can give other rows each time it runs in one statement, for which
+  SQLite makes no Bloom filter in a change: it names a row around it, or it stands in RETURNING and reads the changed
+  table. `BoundSubquery::is_correlated` says the same of a query within an expression as a whole, while that of a source
+  says only that its query names a row around it.
 - `BoundInsert::is_in_order` says that the values of a row stand in the order of the columns, so that SQLite computes
   them right where the row is written from.
 - `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
