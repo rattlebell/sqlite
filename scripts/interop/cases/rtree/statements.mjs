@@ -1,8 +1,10 @@
 import { createStatementCases, withoutPlans } from '../../planner/sessions.mjs';
 import { beforeRunning, withExtendedCode } from '../../rtree/failures.mjs';
+import { TABLE_READS } from '../../rtree/table-statements.mjs';
 
-// What a session does with R-trees beside filling and asking them: their names in every database, transactions, writes
-// to shadow tables, shadow tables that are missing or of another form, and the functions that look at a tree.
+// What a session does with R-trees beside filling and asking them: their names in every database, transactions, changes
+// beyond those of the random sessions, writes to shadow tables, shadow tables that are missing or of another form, and
+// the functions that look at a tree.
 
 const NAMES = 'SELECT type, name, tbl_name, sql FROM sqlite_schema';
 
@@ -116,6 +118,38 @@ const topics = [
       'SELECT * FROM q; SELECT * FROM r_node; SELECT * FROM r_rowid; SELECT * FROM r_parent',
     ],
     setup: ['CREATE VIRTUAL TABLE r USING rtree(id, a, b, +d)', `INSERT INTO r VALUES ${buildBoxes(100)}`],
+  },
+  {
+    name: 'changes by the columns of a row, by joins, and by triggers',
+    statements: [
+      ...['UPDATE r SET a = a - 1, b = b + 1, d = a', 'UPDATE r SET id = id + 200 WHERE a > 90 AND b < 97'],
+      ...['UPDATE r SET a = b, b = a WHERE id = 5', 'UPDATE r SET a = b, b = a WHERE a <> b', TABLE_READS],
+      ...['', 'OR IGNORE', 'OR REPLACE'].flatMap((clause) => [
+        ...[`UPDATE ${clause} r SET id = 7 WHERE id = 6`, `UPDATE ${clause} r SET id = 8 WHERE id IN (9, 10)`],
+        TABLE_READS,
+      ]),
+      ...["UPDATE r SET id = 'x' WHERE id = 1", 'UPDATE r SET id = NULL WHERE id = 1', 'UPDATE r SET id = 1.5 WHERE id = 2'],
+      ...['UPDATE r SET d = 1 RETURNING id', 'DELETE FROM r WHERE id = 1 RETURNING id'],
+      // Two entries of s for one row, and one for none.
+      'UPDATE r SET a = a - w, d = s.k FROM s WHERE of = r.id',
+      ...['UPDATE r SET id = r.id + 500, b = max(b, w) FROM s WHERE of = r.id AND w > 1', TABLE_READS],
+      ...['UPDATE s SET w = r.a FROM r WHERE r.id = of AND r.a > 10', 'SELECT * FROM s'],
+      // Triggers of a stored table keep the tree in step with it.
+      ...['INSERT INTO p VALUES (1, 5, 6), (2, 7, 8), (3, 9, 10)', 'UPDATE p SET low = low - 1 WHERE id > 1'],
+      ...['UPDATE p SET id = id + 10, high = high + 1', 'UPDATE OR IGNORE p SET low = 100 WHERE id = 11'],
+      ...['DELETE FROM p WHERE id = 12', 'SELECT * FROM p', 'SELECT * FROM of_p; SELECT * FROM of_p_node'],
+      ...['DELETE FROM r WHERE a > 20 AND a < 60', 'DELETE FROM r WHERE id IN (3, 1, 3)', 'DELETE FROM r WHERE id = 2'],
+      ...[TABLE_READS, "SELECT rtreecheck('r'), rtreecheck('of_p')", 'DELETE FROM r', TABLE_READS],
+    ],
+    setup: [
+      ...['CREATE VIRTUAL TABLE r USING rtree(id, a, b, +d)', `INSERT INTO r VALUES ${buildBoxes(100)}`],
+      ...['CREATE TABLE s(k, of, w)', "INSERT INTO s VALUES ('x', 20, 1), ('y', 21, 2), ('z', 20, 3), ('none', 999, 4)"],
+      ...['CREATE TABLE p(id INTEGER PRIMARY KEY, low, high)', 'CREATE VIRTUAL TABLE of_p USING rtree(id, low, high)'],
+      'CREATE TRIGGER p_new AFTER INSERT ON p BEGIN INSERT INTO of_p VALUES (new.id, new.low, new.high); END',
+      `CREATE TRIGGER p_changed AFTER UPDATE ON p BEGIN
+        UPDATE of_p SET id = new.id, low = new.low, high = new.high WHERE id = old.id; END`,
+      'CREATE TRIGGER p_gone AFTER DELETE ON p BEGIN DELETE FROM of_p WHERE id = old.id; END',
+    ],
   },
   {
     // Nobody but the module writes to these, while the connection is a defensive one.

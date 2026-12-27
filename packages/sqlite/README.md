@@ -769,19 +769,19 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 313,919      | 13,723              |
+| passed      | 313,919      | 13,720              |
 | unsupported | 9,442        | 5,240               |
-| left out    | 0            | 29,796              |
+| left out    | 0            | 29,800              |
 
 - **Failed:** a few records, most of which need the table-valued function of a PRAGMA, such as `pragma_table_info`,
   which this package does not have yet. The lists in `scripts/public-tests/known-failures/` name each one with the
   package it belongs to, and a run fails on any other.
 - **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer or
   has none there.
-- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,944 stand behind one of those that may
-  have changed the database, 2,641 behind a change that is unsupported, and 19 behind one that failed. The other 2,175
-  compare a plan, use a second connection or file, or need what only the test program of SQLite has. A loop counts as
-  the tests that are written in it.
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,941 stand behind one of those that may
+  have changed the database, 2,641 behind a change that is unsupported, and 19 behind one that failed. The other 2,182
+  compare a plan, use a second connection or file, need what only the test program of SQLite has, or have an answer that
+  depends on the hour of the day. A loop counts as the tests that are written in it.
 
 ## How fast it is
 
@@ -831,12 +831,8 @@ against SQLite 3.54.1 in Node 24.24.0.
 ## What is not there yet
 
 What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
-[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. Among it is every UPDATE and DELETE of a
-virtual table. So a row that stands in a table of the full text search of
-[`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) or in an R-tree or a Geopoly table of
-[`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) stays as it is until the table goes, but for `INSERT OR
-REPLACE`. A query within an expression of any statement but a SELECT is on the list too, so the file behind ATTACH and
-`VACUUM INTO` cannot come from one.
+[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. A query within an expression of any statement
+but a SELECT is on it, so the file behind ATTACH and `VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 

@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! An UPDATE and a DELETE of a virtual table, whose module is told of each row once the scan that found it has ended:
+//! of the only row that there can be right where the loops find it, and of others when all of them are gathered.
+
+use rattlebell__sqlite_schema::{BoundTable, RowField, SourceId};
+use rattlebell__sqlite_vm::{
+    Affinity, ConflictResolution, Instruction, JoinCursor, Register, RegisterRange, TableCursor, VirtualChange,
+    VirtualTableId,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::affinity::affinity_in_entry;
+use crate::plan::change::{ChangedRows, NewKey, RowPass, ToldRows, UnassignedColumns, VirtualChangePlan, VirtualWork};
+use crate::plan::loops::key_fields;
+use crate::plan::select::{SelectBody, SelectPlan};
+use crate::plan::statement::PlannedExpression;
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::row_key::RowKeyValues;
+
+/// How many registers of a row that changes stand before its columns: the key that it has, and the one that it gets.
+const KEY_REGISTERS: usize = 2;
+
+/// Whom the changes go to, and what becomes of one that breaks a constraint.
+#[derive(Clone, Copy)]
+struct Receiver {
+    table: VirtualTableId,
+    resolution: ConflictResolution,
+}
+
+impl RoutineWriter<'_> {
+    pub(crate) fn write_virtual_change(&mut self, change: &VirtualChangePlan) -> Result<(), PlanError> {
+        let table = self.code.virtual_table(change.handle.clone());
+        let receiver = Receiver { table, resolution: change.resolution };
+        let (rows, unassigned) = match &change.work {
+            VirtualWork::Update { rows, unassigned } => (rows, unassigned),
+            VirtualWork::Delete(rows) => return self.delete_virtual_rows(&change.target, rows, receiver),
+        };
+        if let Some(alias) = unassigned.alias {
+            self.scope.name_unassigned(alias);
+        }
+        match rows {
+            ToldRows::Joined(query) => self.update_joined_rows(query, unassigned, receiver),
+            ToldRows::Searched { rows, new_key, columns } => {
+                let compute = |writer: &mut Self| {
+                    writer.compute_updated_row(&change.target, rows.source, new_key, columns)
+                };
+                match rows.pass {
+                    RowPass::InPlace => self.change_only_row(rows, receiver, |writer| {
+                        let row = compute(writer)?;
+                        update_of(row, unassigned)
+                    }),
+                    RowPass::Gathered { .. } => {
+                        let gather = |writer: &mut Self, gathered: TableCursor| {
+                            writer.write_loops(&rows.loops, |writer, _| {
+                                let row = compute(writer)?;
+                                writer.append_record(gathered, row, None);
+                                Ok(())
+                            })
+                        };
+                        let column_count = columns.len().saturating_add(KEY_REGISTERS);
+                        self.for_gathered_rows(column_count, gather, |writer, (), row, _| {
+                            writer.tell(receiver, update_of(row, unassigned)?);
+                            Ok(())
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// An UPDATE with FROM. A row that the join gives more than once changes as often.
+    fn update_joined_rows(
+        &mut self,
+        query: &SelectPlan,
+        unassigned: &UnassignedColumns,
+        receiver: Receiver,
+    ) -> Result<(), PlanError> {
+        let may_lack_key = matches!(&query.body, SelectBody::Core(core) if core.rows.is_one_row());
+        self.for_rows_of_query(query, |_| Ok(()), |writer, (), row, next_row| {
+            if !may_lack_key {
+                writer.tell(receiver, update_of(row, unassigned)?);
+                return Ok(());
+            }
+            // Aggregates give a row also over none. To a module a change of the row NULL is a new row.
+            let is_new = writer.code.label();
+            writer.jump_if_null(register_of(row, 0)?, is_new);
+            writer.tell(receiver, update_of(row, unassigned)?);
+            writer.code.push(Instruction::Jump { to: next_row });
+            writer.code.place(is_new);
+            writer.tell(receiver, VirtualChange::Insert { rowid: register_of(row, 1)?, columns: columns_of(row)? });
+            Ok(())
+        })
+    }
+
+    /// The part of `sqlite3DeleteFrom` in `delete.c` for a virtual table.
+    fn delete_virtual_rows(
+        &mut self,
+        target: &BoundTable,
+        rows: &ChangedRows,
+        receiver: Receiver,
+    ) -> Result<(), PlanError> {
+        if matches!(rows.pass, RowPass::InPlace) {
+            return self.change_only_row(rows, receiver, |writer| {
+                Ok(VirtualChange::Delete { key: only_register(writer.read_found_key(target, rows.source)?)? })
+            });
+        }
+        let gathered = self.gather_nothing(target)?;
+        self.write_loops(&rows.loops, |writer, _| {
+            let key = writer.read_found_key(target, rows.source)?;
+            if let RowKeyValues::Key(registers) = key {
+                // The module is told of the key as the index has it that gathers them.
+                let affinities = key_affinities(target)?;
+                writer.code.push(Instruction::ApplyAffinity { registers, affinities });
+            }
+            writer.gather(gathered, key)
+        })?;
+        self.for_gathered_keys(gathered, |writer, key, _| {
+            writer.tell(receiver, VirtualChange::Delete { key: only_register(key)? });
+            Ok(())
+        })
+    }
+
+    /// Tells the module of the only row that the loops can find, once `change` has read all of it.
+    fn change_only_row(
+        &mut self,
+        rows: &ChangedRows,
+        receiver: Receiver,
+        change: impl FnOnce(&mut Self) -> Result<VirtualChange, PlanError>,
+    ) -> Result<(), PlanError> {
+        self.write_loops(&rows.loops, |writer, labels| {
+            let change = change(writer)?;
+            let cursor = writer.scope.source(rows.source)?.cursor()?;
+            let JoinCursor::Virtual(cursor) = cursor else { return Err(PlanErrorKind::Inconsistent.into()) };
+            writer.code.push(Instruction::VirtualClose { cursor });
+            writer.tell(receiver, change);
+            // By this the machine sees that the change does not run again, so that it needs no savepoint.
+            writer.code.push(Instruction::Jump { to: labels.end });
+            Ok(())
+        })
+    }
+
+    /// Computes the row that the loops stand on as the module is told of it: the columns first, and behind them the
+    /// keys, which stand before them.
+    fn compute_updated_row(
+        &mut self,
+        target: &BoundTable,
+        source: SourceId,
+        new_key: &NewKey,
+        columns: &[PlannedExpression],
+    ) -> Result<RegisterRange, PlanError> {
+        let row = self.code.registers(columns.len().saturating_add(KEY_REGISTERS));
+        let values = columns_of(row)?;
+        self.write_values(columns, values)?;
+        let from = only_register(self.read_found_key(target, source)?)?;
+        self.code.push(Instruction::Copy { from: from.into(), into: register_of(row, 0)?.into() });
+        let into = register_of(row, 1)?;
+        match new_key {
+            NewKey::Rowid(rowid) => self.write_value(rowid, into)?,
+            NewKey::Column(column) => self.copy_value_of(values, column.position(), into)?,
+        }
+        Ok(row)
+    }
+
+    /// Reads the key of the row that the loops over a source stand on.
+    fn read_found_key(&mut self, target: &BoundTable, source: SourceId) -> Result<RowKeyValues, PlanError> {
+        let cursor = self.scope.source(source)?.cursor()?;
+        self.read_row_key(target, cursor)
+    }
+
+    fn tell(&mut self, receiver: Receiver, change: VirtualChange) {
+        let Receiver { table, resolution } = receiver;
+        // SQLite keeps no rowid of these, but what a module inserts itself counts.
+        self.code.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: false });
+    }
+}
+
+/// The change of a row that stands in the order in which `compute_updated_row` writes it.
+fn update_of(row: RegisterRange, unassigned: &UnassignedColumns) -> Result<VirtualChange, PlanError> {
+    Ok(VirtualChange::Update {
+        key: register_of(row, 0)?,
+        new_key: register_of(row, 1)?,
+        columns: columns_of(row)?,
+        unassigned: unassigned.columns.iter().map(|column| column.position()).collect(),
+    })
+}
+
+/// The registers of the columns of such a row.
+fn columns_of(row: RegisterRange) -> Result<RegisterRange, PlanError> {
+    let count = row.len().saturating_sub(KEY_REGISTERS);
+    row.part(KEY_REGISTERS, count).ok_or_else(|| PlanErrorKind::Inconsistent.into())
+}
+
+/// The register of a key, which has one column at most where the rows can change.
+fn only_register(key: RowKeyValues) -> Result<Register, PlanError> {
+    match key {
+        RowKeyValues::Rowid(rowid) => Ok(rowid),
+        RowKeyValues::Key(columns) => register_of(columns, 0),
+    }
+}
+
+/// What the columns of a key are converted by in an index. `sqlite3IndexAffinityStr` in `insert.c`.
+fn key_affinities(target: &BoundTable) -> Result<Vec<Affinity>, PlanError> {
+    let fields = key_fields(target).ok_or(PlanErrorKind::Inconsistent)?;
+    let affinities = fields.into_iter().map(|field| {
+        let RowField::Column(column) = field else { return Err(PlanErrorKind::Inconsistent.into()) };
+        let column = target.table.columns.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        Ok(affinity_in_entry(Some(column.affinity)).unwrap_or(Affinity::Blob))
+    });
+    affinities.collect()
+}

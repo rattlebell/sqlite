@@ -20,15 +20,15 @@ that spares it searches for keys that a table lacks. A query can gather its rows
 DISTINCT. Its expressions can hold further queries: for a value or a row of values, in EXISTS, and behind IN, inside of
 each other and with columns and aggregates of the queries around them. It plans INSERT, UPDATE, and DELETE over a stored
 table, with every index, constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with
-foreign keys and their actions where the connection enforces them. It plans an UPDATE with one table behind FROM, stored
-or virtual, an INSERT into a view with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE, DROP,
-and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check,
-quick_check, and foreign_key_check. Where a database has samples in `sqlite_stat4`, a plan goes by them as a SQLite
-built with `SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1` alone, as a build without it does. Everything else
-is an `Err` of the kind `Unsupported`, which names what is missing: of a query, a window, a compound, and a query, a
-view, or a common table behind FROM, of every other statement, a query within an expression, and of a change, UPDATE and
-DELETE of a view or of a virtual table, several tables or a query behind the FROM of an UPDATE, and any FROM of an
-UPDATE within a trigger.
+foreign keys and their actions where the connection enforces them. It plans the same three over a virtual table, also
+within the triggers of a stored one, an UPDATE with one table behind FROM, stored or virtual, and an INSERT into a view
+with INSTEAD OF triggers. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all
+these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check. Where a database has samples in
+`sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1`
+alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which names what is missing:
+of a query, a window, a compound, and a query, a view, or a common table behind FROM, of every other statement, a query
+within an expression, and of a change, UPDATE and DELETE of a view, several tables or a query behind the FROM of an
+UPDATE, and any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -53,8 +53,8 @@ assert_eq!(program.parameter_count(), 1);
 ## API
 
 - `plan(&statement, &environment)` chooses how a `PreparedStatement` is carried out and gives a `StatementPlan`. It
-  reads no database. It asks the module of each virtual table that a query reads for its plans, through `best_index` of
-  the handle, and a failure there ends the statement with the text of the module.
+  reads no database. It asks the module of each virtual table whose rows the statement looks for, for its plans, through
+  `best_index` of the handle, and a failure there ends the statement with the text of the module.
 - `StatementPlan::describe()` says the plan in the words of EXPLAIN QUERY PLAN, a `PlanLine { id, parent, detail }` for
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
@@ -176,9 +176,9 @@ the temporary one. Until then the header names none, and the encoding is the one
 program has to be planned too: `Machine::set_open_encodings` gives every database that is open the encoding of the
 connection. Plan every statement again where that changes.
 
-The handle of a virtual table has to be connected before a query over the table is planned, else the plan is the error
-of the handle, and before any other program over it is compiled, DROP TABLE and ALTER TABLE among them, else it is
-`Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
+The handle of a virtual table has to be connected before a query, an UPDATE, or a DELETE over the table is planned, else
+the plan is the error of the handle, and before any other program over it is compiled, DROP TABLE and ALTER TABLE among
+them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
 TO end the handle, and so does a rollback behind the CREATE, so the table then needs another one under its name.
 
 Every statement behind an EXPLAIN is a program too, also one that is a task without it. The program gives constant rows:
@@ -275,6 +275,10 @@ too, and goes over those rows once more behind all loops. Neither SQLite nor thi
 What is done with a row stands in the program once, and both passes call it. Of several such joins only the last one
 searches by WHERE in its second pass, so a program holds WHERE twice at most for that.
 
+An UPDATE of a virtual table keeps every row that changes, with all its columns, in an ephemeral tree before the module
+is told of the first one, and a DELETE the key of each, unless the module says that there is one row at most. Neither
+SQLite nor this package bounds them.
+
 The Bloom filters of a statement have 1,000,000,000 bytes at most, all together, and one has no more than half of what
 the others left. SQLite gives each a byte for a row that the statistics speak of, from 10,000 to 10,000,000, and one
 over the rows behind an IN 10,000, so a statement with few filters has them as large here. A trigger can run inside of
@@ -347,6 +351,12 @@ page many times, which is damage, a walk can take very long, as in SQLite.
 - **LIMIT for a virtual table beside a long ORDER BY.** Neither side tells a module of an ORDER BY of more than 63 terms.
   SQLite passes it LIMIT and OFFSET all the same, so it can stop at rows that are not the first ones of that order. Here
   it gets neither.
+- **An UPDATE with FROM of a virtual table that fails.** Within a transaction SQLite takes no savepoint for it, so the
+  rows before the one that failed stay changed under ABORT. Here none of them does, as in any other statement.
+- **A column beside an aggregate function in an UPDATE with FROM of a virtual table.** SQLite gathers a column once, by
+  the first value that names it. For a column that gets no value and stands before the one that does, that is the
+  reading for which a module such as FTS5 leaves the value out. So `UPDATE ft SET b = a || max(w) FROM s WHERE
+  k = ft.rowid` sets `b` to NULL there, and to the text of `a` with the greatest `w` behind it here.
 - **An aggregate function behind the name of a result.** In a query whose value a function such as `json_array` takes
   with its subtype, SQLite asks for the subtype too where an expression names the result, as with `r` in
   `HAVING r > 1`. A bound expression does not say that a name stood there, so the function counts as another one and is
