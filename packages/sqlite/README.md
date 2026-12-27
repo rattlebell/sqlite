@@ -23,9 +23,10 @@ fn stock_books(path: &str) -> Result<Vec<(String, i64)>, Error> {
   answer. "What is not there yet" below says more.
 - **No call here yields.** An async program gives the connection a thread; "Threads and async" below shows how.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. What takes the
-default settings is `#[unconfined]`, since they name the file system of Linux. So a confined program sets every field of
-`Settings` itself, with a `Vfs` of its own, and calls `Connection::open_with`.
+Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Three calls are
+`#[unconfined]`, since they work on the files of Linux: `Connection::open`, `open_in_memory`, and `open_with`. Everything
+else is confined, `Settings` and `DatabasePlace` with it, so a confined program opens its connections by
+`Connection::open_on` over a `Vfs` that it was given or a `MemoryVfs`.
 
 ## Statements
 
@@ -235,12 +236,12 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
   not change: the COMMIT succeeds beside it unless a commit hook is set, where SQLite answers `database is locked`. If a
   savepoint took back a change of that one, a `Rows` of this connection over it can end as behind a rollback.
 - **What the connection may, the file may**: the one of a connection that only reads is attached to be read. It comes
-  through `Settings::vfs`, a new one gets the encoding of the main one, and one with another encoding is refused, as in
-  SQLite. One that gets another encoding later, from another connection, is in the way of the statements that name it
-  and of each PRAGMA that looks through the schemas, such as `table_info`, until it is detached. It is in the way of
-  every statement where `Settings::checks_database` has yet to look through it. SQLite refuses every statement over a
-  schema beside such a file. Without `Flag::AttachCreate` no file is created, and without `Flag::AttachWrite` none is
-  written.
+  through the file system of the connection, a new one gets the encoding of the main one, and one with another encoding
+  is refused, as in SQLite. One that gets another encoding later, from another connection, is in the way of the
+  statements that name it and of each PRAGMA that looks through the schemas, such as `table_info`, until it is detached.
+  It is in the way of every statement where `Settings::checks_database` has yet to look through it. SQLite refuses every
+  statement over a schema beside such a file. Without `Flag::AttachCreate` no file is created, and without
+  `Flag::AttachWrite` none is written.
 - **A name is a path**, also one that begins with `file:`, until `Settings::attaches_uris` is on.
 - Where the program sets `cache_bytes`, `synchronous`, and what else holds for each database, it holds for one that is
   attached later too. The journal mode is that of the file.
@@ -576,7 +577,7 @@ These differ from SQLite:
 `Settings`, whose public fields a program sets:
 
 - `place`, a `DatabasePlace`: a file with its `OpenMode`, memory, memory that begins as the bytes of a file, or a
-  temporary file. `Settings::from_uri` reads it from a path or a URI, and `Settings::image` takes the bytes.
+  temporary file. `DatabasePlace::from_uri` reads it from a text, and `Settings::image` takes the bytes.
 - `busy_timeout`, how long one call waits for the locks of others: in all, whatever it reads and writes, a whole script
   too. With `Rows` each row is a call. `set_busy_handler` puts a closure of the program in its place.
 - `journal_mode`, which the open gives the file, also into WAL mode and out of it, or `None` for the one that it has.
@@ -589,7 +590,12 @@ These differ from SQLite:
 - `checks_database`, whether each file is looked through before the first statement that uses it.
 - `flags`, which `Flag` is on: one for each switch by which a PRAGMA or `sqlite3_db_config` changes what the connection
   does.
-- `time_zone` and `vfs`.
+- `time_zone`, the local time of the date functions.
+
+They hold values alone. The files, the clock, the random bytes, and the wait for a lock are those of Linux with
+`open_with`, and those of another file system with `Connection::open_on(settings, vfs)`, whose `vfs` is a `SharedVfs`: an
+`Arc` of a `Vfs` of the program, or of a `MemoryVfs`, by which
+[connections share a database in memory](#a-database-in-memory-that-connections-share).
 
 An open connection has `limits`, `set_limits`, `flag`, `set_flag`, and `harden`. A schema that new limits or switches do
 not take is refused from the next statement on that needs it, as if the connection was opened with them, and setting them
@@ -688,11 +694,28 @@ What SQL means has the defaults of the library, so foreign keys are not enforced
 
 ### URIs
 
-The form is that of [SQLite](https://sqlite.org/uri.html), with its messages. A parameter that this package cannot
-follow is refused, since a program would miss it in silence: `immutable=1`, `nolock=1`, `psow=0`, `modeof`, and `vfs`,
-in whose place `Settings::vfs` takes a file system. `cache=shared` changes nothing, since each connection has a cache of
-its own. All this holds for ATTACH and `VACUUM INTO` too, once `Settings::attaches_uris` is on, and the `mode` allows no
-more than the connection has.
+`DatabasePlace::from_uri` takes the text by which a user names a database: a path, `:memory:`, the empty text for a
+temporary file, or a URI. It opens nothing, and what it gives goes into any settings:
+
+```rust
+/// Opens the database that a text names, such as `shop.db`, `:memory:`, or `file:shop.db?mode=ro`.
+fn open_named(text: &str, is_trusted: bool) -> Result<Connection, Error> {
+    let place = DatabasePlace::from_uri(text)?;
+    let settings = if is_trusted { Settings::default() } else { Settings::hardened() };
+    Connection::open_with(Settings { place, ..settings })
+}
+```
+
+- **The form is that of [SQLite](https://sqlite.org/uri.html)**, with its messages. A parameter that this package cannot
+  follow is refused, since a program would miss it in silence: `immutable=1`, `nolock=1`, `psow=0`, `modeof`, and `vfs`,
+  in whose place `Connection::open_on` takes a file system.
+- **`cache=shared` changes nothing**, since each connection has a cache of its own. So `file::memory:?cache=shared` is a
+  database for one connection; "A database in memory that connections share" below has one for several.
+- **`sqlite:data/shop.db` is a path**, as it is to SQLite, so it names a file `shop.db` in a folder `sqlite:data`. Programs
+  that use such a form disagree over its slashes and its parameters, so one that takes it cuts its own prefix off and
+  hands over the rest.
+- All this holds for ATTACH and `VACUUM INTO` too, once `Settings::attaches_uris` is on, and the `mode` allows no more
+  than the connection has.
 
 ## Files and SQL of strangers
 
@@ -840,6 +863,46 @@ library share it then:
   the C library can lose its locks there, which damages the database without an error.
   [`rattlebell__sqlite_vfs`](../sqlite_vfs/README.md) says why.
 
+### A database in memory that connections share
+
+`:memory:` is a database for its connection alone. Several share one as a file in a `MemoryVfs`, a file system in memory
+of which each has a clone. `MemoryVfs::with_clock_of` gives it the clock, the random bytes, and the wait of another file
+system:
+
+```rust
+/// Opens the shop in `files`, for each thread that has a clone of them.
+fn open_shared(files: &MemoryVfs) -> Result<Connection, Error> {
+    let place = DatabasePlace::from_uri("shop.db")?;
+    Connection::open_on(Settings { place, ..Settings::default() }, Arc::new(files.clone()))
+}
+
+/// Takes books into a shop in memory while another thread sells one, and answers how many are there then.
+fn deliver_beside_a_sale() -> Result<i64, Error> {
+    let files = MemoryVfs::with_clock_of(Arc::new(LinuxVfs));
+    let mut shop = open_shared(&files)?;
+    shop.run_script("CREATE TABLE book(title TEXT, stock INTEGER); INSERT INTO book VALUES('Emma', 0)")?;
+    let delivery = shop.begin_with(TransactionOptions { mode: TransactionMode::Immediate })?;
+    let seller = files.clone();
+    // The delivery has the lock for writing by now, so the sale waits until that is committed.
+    let sale = thread::spawn(move || open_shared(&seller)?.execute("UPDATE book SET stock = stock - 1", ()));
+    delivery.execute("UPDATE book SET stock = stock + 5", ())?;
+    delivery.commit()?;
+    sale.join().expect("the sale ends without a panic")?;
+    let book = shop.query_first("SELECT stock FROM book", ())?;
+    book.expect("the shop has one book").get("stock")
+}
+```
+
+- **It works as a file does**, with the locks, `busy_timeout`, and WAL mode, in which readers go on while one writes.
+- **It lives as long as somebody has the files**: until the last clone of them and the last connection over them are gone.
+  A connection that closes leaves the database there for the next one. Each `with_clock_of` begins without any file, so
+  two of them share nothing, whatever their paths are.
+- **Every file of these connections is in the same memory**, so no SQL reaches the disk: one that ATTACH or `VACUUM INTO`
+  names, a journal, a log, and what a statement puts aside. So `Limits::temporary_bytes`, 16 GiB by default, counts bytes
+  of memory here. A file has at most 2 GiB; more is `ErrorKind::Full`.
+- **`MemoryVfs::new` is for tests.** Its random numbers are the same each time, its clock stands still, and a wait for a
+  lock is over at once.
+
 ## How it is held against SQLite
 
 `scripts/check-against-sqlite.sh` sends the same statements to a `Connection` and to the `sqlite3` of the release the
@@ -942,7 +1005,7 @@ These calls of the C library have no sense here:
 | `sqlite3_config`, mutexes, the threading modes                  | nothing is global, and the types say what threads share |
 | the UTF-16 variants of a call                                   | a text of Rattle is UTF-8                               |
 | `load_extension`, `enable_load_extension`                       | it loads code of C, and is a way in for a hostile text  |
-| `sqlite3_file_control`, `sqlite3_vfs_register`                  | `Settings::vfs` takes the file system itself            |
+| `sqlite3_file_control`, `sqlite3_vfs_register`                  | `Connection::open_on` takes the file system itself      |
 | `sqlite3_get_table`, the callback of `sqlite3_exec`             | `query` and `stream` give typed rows                    |
 | the shared cache, `sqlite3_unlock_notify`                       | SQLite itself advises against it                        |
 | the scan status, sessions, snapshots                            | they are no part of the default build of SQLite         |
@@ -970,7 +1033,7 @@ The types of the packages below that these name are here too, such as `Value`, `
 `rattlebell__sqlite_vm`, which a statement of a module or of a function gives, is `StatementRow` here.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
-values, which can be a real; `Settings` holds a time zone and a file system; and `Connection`, `Statement`, `Rows`,
+values, which can be a real; `Settings` holds a time zone; and `Connection`, `Statement`, `Rows`,
 `Transaction`, `Backup`, `Blob`, `CommitError`, and `InterruptHandle` stand for an open database.
 
 ## License
