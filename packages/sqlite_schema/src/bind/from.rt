@@ -77,6 +77,7 @@ pub(crate) enum StoredKind<'a> {
 /// What was so before the columns of a view were looked for.
 struct OuterDescription {
     is_describing: bool,
+    leaves_compounds: bool,
     /// What is read for the columns alone does not count for the statement.
     common_table_count: usize,
     source_count: u32,
@@ -132,14 +133,13 @@ impl<'a> Binder<'a> {
         let written: Vec<&'a Source> = sources_of(from).collect();
         self.count_sources(written.len());
         let mut sources = Vec::with_capacity(written.len());
-        // SQLite goes on behind some faults, and then shows the last one.
-        let mut fault = None;
-        for source in written {
+        for (place, source) in written.iter().enumerate() {
+            let mut fault = None;
             let source = self.expand_source(source, own, &mut fault)?;
+            if let Some(fault) = fault {
+                return Err(self.last_fault_of_sources(fault, &written[place + 1..]));
+            }
             self.keep_source(source, &mut sources);
-        }
-        if let Some(fault) = fault {
-            return Err(Box::new(fault.into()));
         }
         self.join_sources(&mut sources, from)?;
         Ok(sources)
@@ -175,7 +175,7 @@ impl<'a> Binder<'a> {
         &mut self,
         source: &'a Source,
         own: Option<&OwnTable<'a>>,
-        fault: &mut Option<QueryFault>,
+        fault: &mut Option<Box<SchemaError>>,
     ) -> Nested<Box<ExpandedSource<'a>>> {
         let alias = source.alias.as_ref();
         match WrittenSource::of(source) {
@@ -234,7 +234,7 @@ impl<'a> Binder<'a> {
         &mut self,
         written: &WrittenTable<'a>,
         own: Option<&OwnTable<'a>>,
-        fault: &mut Option<QueryFault>,
+        fault: &mut Option<Box<SchemaError>>,
     ) -> Nested<Box<ExpandedSource<'a>>> {
         let mut source = match self.look_up_source(written, own)? {
             NamedSource::Own(own) => {
@@ -301,12 +301,12 @@ impl<'a> Binder<'a> {
         Ok(NamedRelation::Virtual(Box::new(NamedVirtualTable { database, name, module, declared })))
     }
 
-    /// `fault` takes why no statement may read it.
+    /// `fault` takes one behind which SQLite goes on with the next source, such as that no statement may read this one.
     pub(crate) fn expand_relation(
         &mut self,
         relation: NamedRelation<'a>,
         written: &WrittenTable<'a>,
-        fault: &mut Option<QueryFault>,
+        fault: &mut Option<Box<SchemaError>>,
     ) -> Nested<Box<ExpandedSource<'a>>> {
         let stored = match relation {
             NamedRelation::Table { database, table } => {
@@ -315,14 +315,17 @@ impl<'a> Binder<'a> {
             }
             NamedRelation::View { database, view } => {
                 written.refuse_arguments()?;
-                let source = self.view_source(database, view, fault)?;
+                let source = self.view_source(database, view)?;
+                if let Some(found) = self.find_fault_of_read(database, view)? {
+                    *fault = Some(found);
+                }
                 written.refuse_index()?;
                 source
             }
             NamedRelation::Virtual(named) => {
                 let trust = named.declared.declaration().trust();
                 if !may_use(&self.environment, self.text.file_owner().is_some(), trust) {
-                    *fault = Some(QueryFault::UnsafeVirtualTable { table: named.name.clone() });
+                    *fault = Some(Box::new(QueryFault::UnsafeVirtualTable { table: named.name.clone() }.into()));
                 }
                 self.virtual_source(*named, written)?
             }
@@ -342,17 +345,9 @@ impl<'a> Binder<'a> {
         Ok(StoredSource { id, kind: StoredKind::Table { database, table, index }, visible })
     }
 
-    /// A view with the columns of its query. `fault` takes why no statement may read it.
-    pub(crate) fn view_source(
-        &mut self,
-        database: DatabaseId,
-        view: &'a Arc<View>,
-        fault: &mut Option<QueryFault>,
-    ) -> Nested<StoredSource<'a>> {
+    /// A view with the columns of its query, whether a statement may read it or not.
+    pub(crate) fn view_source(&mut self, database: DatabaseId, view: &'a Arc<View>) -> Nested<StoredSource<'a>> {
         let columns = self.describe_view(database, view)?.read_columns;
-        if let Some(prohibited) = self.find_prohibited_view(database, view) {
-            *fault = Some(prohibited);
-        }
         self.charge(1 + columns.len())?;
         let id = self.numbering.next_source()?;
         let visible = VisibleSource::of_view(RowReference::Source(id), database, &view.name, columns);
@@ -467,10 +462,9 @@ impl<'a> Binder<'a> {
                 let cause = source.written.map_or(&view.name, |written| written.name.name.text());
                 self.bind_view(*database, *view, cause)
             }
-            ExpandedSourceKind::Query { select, cause, .. } => self.within_source_query(select, *cause, |binder| {
-                binder.queries.is_unnamed = cause.is_none();
-                binder.bind_nested(select)
-            }),
+            ExpandedSourceKind::Query { select, cause, .. } => {
+                self.within_source_query(select, *cause, |binder| binder.bind_nested(select))
+            }
             ExpandedSourceKind::Stored(_) | ExpandedSourceKind::Recursive(_) => return Ok(None),
         };
         bound.map(Some)
@@ -485,7 +479,7 @@ impl<'a> Binder<'a> {
     ) -> Nested<T> {
         self.within_nested_query(|binder| {
             let outer_cause = binder.text.cause;
-            binder.text.cause = cause.or(outer_cause);
+            binder.text.cause = outer_cause.within_source(cause);
             let found = match select.common_table_at {
                 Some(start) => binder.within_common_table(start, go_on),
                 None => go_on(binder),
@@ -508,9 +502,6 @@ impl<'a> Binder<'a> {
             self.mark_correlation(0);
         }
         let is_correlated = query.as_ref().is_some_and(|query| query.is_correlated);
-        // Nothing stands for the query of a view whose columns alone are looked for.
-        let query =
-            query.map_or_else(|| BoundSelect::of_core(Vec::new(), BoundCore::nothing()), |query| query.results.select);
         let kind = match &source.kind {
             ExpandedSourceKind::Stored(StoredKind::Table { database, table, index }) => {
                 let table = self.bound_table(*database, table)?;
@@ -520,11 +511,13 @@ impl<'a> Binder<'a> {
                 self.mark_virtual_read(&table.declared);
                 BoundSourceKind::Virtual { table: table.clone(), arguments: Vec::new() }
             }
-            ExpandedSourceKind::Stored(StoredKind::View { view, .. }) => {
-                let origin = QueryOrigin::View { name: view.name.clone() };
+            ExpandedSourceKind::Stored(StoredKind::View { database, view }) => {
+                let origin = QueryOrigin::View { database: *database, name: view.name.clone() };
+                let query = self.query_of_source(query, &visible)?;
                 BoundSourceKind::Query { query: Arc::new(query), is_correlated, origin }
             }
             ExpandedSourceKind::Query { origin, .. } => {
+                let query = self.query_of_source(query, &visible)?;
                 let binary = self.collation(&binary_collation());
                 visible.columns = typed_columns(&visible.columns, &query.columns, &binary);
                 BoundSourceKind::Query { query: Arc::new(query), is_correlated, origin: origin.clone() }
@@ -537,15 +530,22 @@ impl<'a> Binder<'a> {
                 BoundSourceKind::Recursive(*id)
             }
         };
-        let bound = BoundSource {
-            id: source.id,
-            name: source.source_name(self.shows_databases()),
-            kind,
-            join: visible.join,
-            conditions: Vec::new(),
-            named_columns: Vec::new(),
-        };
+        let name = source.source_name(self.shows_databases());
+        let bound = BoundSource { join: visible.join, ..BoundSource::new(source.id, name, kind) };
         Ok((bound, visible))
+    }
+
+    /// The query that a source is, whose columns are called as the source calls them. Nothing stands for that of a view
+    /// whose columns alone are looked for.
+    fn query_of_source(&mut self, query: Option<NestedQuery>, visible: &VisibleSource) -> Nested<BoundSelect> {
+        let mut query = match query {
+            Some(query) => query.results.select,
+            None => BoundSelect::of_core(Vec::new(), BoundCore::nothing(self.numbering.next_query()?)),
+        };
+        for (column, seen) in query.columns.iter_mut().zip(visible.columns.iter()) {
+            column.name = seen.name.clone();
+        }
+        Ok(query)
     }
 
     /// Whether SQLite shows the database before a name of the text that is bound right now. One of a schema but the
@@ -555,13 +555,17 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_view(&mut self, database: DatabaseId, view: &'a View, cause: &'a Text) -> Nested<NestedQuery> {
-        let bound = self.within_view(database, view, cause, |binder| binder.bind_view_query(view))?;
+        let bound = self.within_view(database, view, cause, |binder| {
+            binder.text.wraps_compounds = true;
+            binder.bind_view_query(view)
+        })?;
         self.check_view_columns(view, bound.results.select.columns.len());
         Ok(bound)
     }
 
     /// Goes on in the query of a view within its own text, where it sees no common table of the statement. `cause` is
-    /// what the authorizer hears the view called: its name as the statement writes it.
+    /// what the authorizer hears the view called: its name as the statement writes it. Whether SQLite writes a query
+    /// around a compound stays as it is around the view.
     pub(crate) fn within_view<T>(
         &mut self,
         database: DatabaseId,
@@ -570,7 +574,10 @@ impl<'a> Binder<'a> {
         go_on: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
     ) -> Nested<T> {
         let owner = TextOwner { object: ObjectKind::View, name: &view.name, database };
-        let text = SourceText::of_stored_query(view.sql.as_bytes(), owner, Some(cause), &self.environment);
+        let text = SourceText {
+            wraps_compounds: self.text.wraps_compounds,
+            ..SourceText::of_stored_query(view.sql.as_bytes(), owner, Some(cause), &self.environment)
+        };
         self.within_nested_query(|binder| binder.within_text(text, go_on))
     }
 
@@ -605,6 +612,39 @@ impl<'a> Binder<'a> {
         if let Some(fault) = self.queries.view_faults.get(&key) {
             return Err(Box::new(fault.clone()));
         }
+        self.describe_anew(key, database, view)
+    }
+
+    /// What keeps a query from reading a view whose columns are known: that no statement may, or a fault that shows only with
+    /// a query around each compound, as SQLite reads the view for its rows. An `Err` is a limit of this package.
+    /// `selectExpander` in `select.c`.
+    pub(crate) fn find_fault_of_read(
+        &mut self,
+        database: DatabaseId,
+        view: &'a View,
+    ) -> Nested<Option<Box<SchemaError>>> {
+        if let Some(prohibited) = self.find_prohibited_view(database, view) {
+            return Ok(Some(Box::new(prohibited.into())));
+        }
+        let key = TableKey::new(database, &view.name);
+        if !self.known.views.get(&key).is_some_and(|known| known.leaves_compounds) {
+            return Ok(None);
+        }
+        let outer = std::mem::replace(&mut self.text.wraps_compounds, true);
+        let described = self.describe_anew(key, database, view);
+        self.text.wraps_compounds = outer;
+        match described {
+            Err(fault) if fault.kind.is_own_limit() => Err(fault),
+            described => Ok(described.err()),
+        }
+    }
+
+    fn describe_anew(
+        &mut self,
+        key: TableKey,
+        database: DatabaseId,
+        view: &'a View,
+    ) -> Nested<ViewDescription> {
         self.queries.open_views.push(key);
         let outer = self.begin_description();
         let described = self.without_asking(|binder| binder.describe_new_view(database, view));
@@ -624,6 +664,7 @@ impl<'a> Binder<'a> {
     fn begin_description(&mut self) -> OuterDescription {
         OuterDescription {
             is_describing: std::mem::replace(&mut self.queries.is_describing, true),
+            leaves_compounds: std::mem::take(&mut self.queries.leaves_compounds),
             common_table_count: self.common_tables.len(),
             source_count: self.queries.source_count,
             height: std::mem::take(&mut self.queries.height),
@@ -634,6 +675,7 @@ impl<'a> Binder<'a> {
         self.common_tables.truncate(outer.common_table_count);
         self.queries.source_count = outer.source_count;
         self.queries.is_describing = outer.is_describing;
+        self.queries.leaves_compounds = outer.leaves_compounds;
         self.queries.height = outer.height;
     }
 
@@ -663,7 +705,8 @@ impl<'a> Binder<'a> {
         let (bound, _) = self.within_scope_alone(Scope::around_query(), |binder| binder.bind_view_query(view));
         let query = bound?;
         self.end_type_faults()?;
-        Ok(describe_results(view, &query.results, &self.collation(&binary_collation()))?)
+        let leaves_compounds = self.queries.leaves_compounds;
+        Ok(describe_results(view, &query.results, &self.collation(&binary_collation()), leaves_compounds)?)
     }
 
     /// What the module of a virtual table of the schema makes of it.
@@ -698,7 +741,7 @@ impl<'a> Binder<'a> {
         self.count_sources(1);
         let source = self.expand_named(&WrittenTable::behind_in(name, arguments), None, &mut fault)?;
         if let Some(fault) = fault {
-            return Err(Box::new(fault.into()));
+            return Err(fault);
         }
         let sources = vec![*source];
         let columns = self.expand_whole_star(&sources)?;
@@ -717,13 +760,17 @@ impl<'a> Binder<'a> {
         if self.environment.authorizer.is_none() || !self.asks_authorizer {
             return;
         }
-        let cause = self.text.cause;
-        if has_window {
-            self.text.cause = None;
+        let cause = if has_window {
+            let around = self.text.cause;
+            self.text.cause = around.within_source(None);
             self.ask_for_select();
-        } else if !is_aggregate {
-            self.text.cause = self.queries.outer_cause;
-        }
+            self.text.cause = around;
+            None
+        } else if is_aggregate {
+            self.text.cause.of_program
+        } else {
+            self.queries.outer_cause
+        };
         let owner = self.text.file_owner();
         for source in sources {
             let is_query = matches!(
@@ -739,12 +786,10 @@ impl<'a> Binder<'a> {
             // Only a database that is written goes along, and in a text of the schema that of the text.
             let schema = written.schema.as_ref().and_then(|schema| self.catalog.find_database(schema.text()));
             let database = owner.map(|owner| owner.database).or(schema);
-            let action = Action::Read { table: written.name.text(), column: &Text::default() };
-            let answer = self.authorize(action, database);
+            let answer = self.authorize_unread_table(written.name.text(), database, cause);
             // SQLite looks at a refusal alone.
             let _: Permission = self.unless_denied(answer);
         }
-        self.text.cause = cause;
     }
 
     /// A virtual table takes as many arguments as it has hidden columns, and a common table none within its own query,
@@ -874,11 +919,12 @@ impl<'a> WrittenTable<'a> {
     }
 }
 
-/// The columns of a view whose query gives these.
+/// The columns of a view whose query gives these. `leaves_compounds` is what `QueryStack` says of that query.
 fn describe_results(
     view: &View,
     results: &BoundResults,
     binary: &Arc<BoundCollation>,
+    leaves_compounds: bool,
 ) -> Result<ViewDescription, SchemaError> {
     let definitions = column_definitions(results, None)?;
     let names = if view.columns.is_empty() {
@@ -890,11 +936,12 @@ fn describe_results(
     let is_counted_right = names.len() == results.select.columns.len();
     let named = Arc::new(VisibleColumns::new(named_columns(names)));
     if !is_counted_right {
-        return Ok(ViewDescription { columns: named.clone(), read_columns: named });
+        return Ok(ViewDescription { columns: named.clone(), read_columns: named, leaves_compounds });
     }
     Ok(ViewDescription {
         columns: typed_columns(&named, &definitions, binary),
         read_columns: typed_columns(&named, &results.select.columns, binary),
+        leaves_compounds,
     })
 }
 
@@ -919,6 +966,7 @@ fn typed_columns(
         affinity: typed.affinity,
         collation: Some(typed.collation.as_ref().map_or(binary, |collation| &collation.collation).clone()),
         declared_type: typed.declared_type.clone(),
+        is_text_with_numbers: typed.is_text_with_numbers,
         ..column.clone()
     });
     Arc::new(VisibleColumns::new(typed.collect()))

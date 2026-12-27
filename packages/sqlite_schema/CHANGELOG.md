@@ -14,8 +14,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundExpressionKind` has the kinds `Element` and `IfMatched`, which `prepare` never gives, and `MissingFunction`
     holds a `BoundMissingCall` with the arguments. `parts`, `operands`, `subquery`, `levels`, `descent`,
     `expressions_outside_queries`, `try_map_parts`, `parts_mut`, and `try_rewrite` go through a tree, and `likeness`,
-    `computed_part`, `value_count`, `value_types`, `BoundSelect::last_result`, and `ComparisonRule::between` answer what
-    SQLite makes of it.
+    `computed_part`, `value_count`, `value_types`, and `ComparisonRule::between` answer what SQLite makes of it.
   - No source and no query stands twice in a statement any more, also not in a window that several calls name, which
     counts at each of them for `TooLarge` and `TreeTooDeep`. `Numbering` gives further ones their numbers and copies a
     query.
@@ -163,6 +162,19 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     is a program all the same, for which the authorizer is asked, so a refusal of what that writes refuses the
     statement. The key was not there at all.
   - `BoundInsert::is_alone` is also said of a row that can replace others.
+- type the columns of queries behind FROM as SQLite does (#96)
+  - `BoundSource` has the field `original`, the number of the source that it is a copy of, or its own.
+    `Numbering::renew` keeps it.
+  - `QueryOrigin::View` has the field `database`, the one whose schema has the view.
+  - `BoundCore::Values` has the field `original` too, which says of rows of VALUES what that of a `BoundQuery` says of a
+    SELECT, and `Numbering::renew` keeps it. Whoever builds such a core takes a number from the `Numbering` for it.
+    `BoundCore::original` gives the number of either, and `BoundSelect::last_core` the query whose number a compound
+    has.
+  - The `columns` of a `BoundSelect` behind FROM have the names by which the source is read, such as `a:1` for the second
+    `a`. They had those of its results.
+  - `BoundResultColumn` has the field `is_text_with_numbers`, whether a value of the column can be a number though its
+    affinity is TEXT. The column that a FULL JOIN with USING shares is such a one, and so is one that reads it. A column
+    of `excluded` and one of a row that RETURNING gives count as such ones too, as in SQLite.
 
 ### Features
 
@@ -211,6 +223,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which columns an index rests on (#77)
   - `Table::is_indexed` answers whether the key or the WHERE of an index would be wrong behind a write over a value of a
     column in place, as SQLite decides it for a blob that is opened to be written.
+- type the columns of queries behind FROM as SQLite does (#96)
+  - `BoundSelect::result_type` gives the type that a query brings to a comparison, and
+    `BoundExpression::collation_for_compound` the collation by which a compound compares its rows.
+  - `BoundSelect::of_core` is public and builds a query with nothing behind it. `BoundSource::new` builds a source that
+    nothing is joined to, and `Table::of_columns`, which is public too, a table without constraints and indexes.
+  - `numbered_column` is public and gives the name of a column that has none, such as `column1`.
 
 ### Fixes
 
@@ -228,6 +246,19 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - count a table without a CREATE as one of the main database (#94)
   - `PreparedStatement::databases` names the main database for a statement that reads a virtual table by the name of its
     module, so that it is prepared anew once a table of the schema takes that name. It named no database for it.
+- bind common tables that read themselves as SQLite does (#96)
+  - All queries of such a table read the same tables of a WITH that stands in it, as in
+    `WITH c(x) AS (WITH d(y) AS (SELECT 1) SELECT y FROM d UNION ALL SELECT x + y FROM c, d) SELECT x FROM c`. So
+    `PreparedStatement::common_tables` has `d` once, with a `use_count` of 2. It had two of them with one use each.
+  - Where the authorizer answers `Ignore` to `Action::Recurse`, the query of the table has a LIMIT of 0, so that it
+    gives no row. It was bound as if the answer had been `Allow`. What SQLite finds wrong only as it writes a query, such
+    as an aggregate in such a table or a hexadecimal number that is too big, is no fault in one that is ignored, whether
+    it reads itself or not.
+  - A window or an aggregate in the queries that read their own table is named before any other fault that SQLite finds
+    only as it writes them.
+  - The queries that read their own table do not count it as a query around them, as those before them do. So views that
+    each read the one before in such a query nest until `TreeTooDeep`, the smallest ones 777 deep. The 500th was refused
+    with `VIEWs and/or subqueries nested too deep`.
 - keep a temporary trigger behind the DETACH of the database of its table (#81)
   - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
     `no such trigger`, and a database attached again under the old name set the trigger off.
@@ -238,6 +269,34 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - take a RETURNING in a trigger that IF NOT EXISTS finds there (#81)
   - `CREATE TRIGGER IF NOT EXISTS` over a trigger that exists does nothing, whatever RETURNING its statements have, as in
     SQLite. For a new trigger it is refused as before, with `cannot use RETURNING in a trigger`.
+- type the columns of queries behind FROM as SQLite does (#96)
+  - A query behind FROM within an expression, over a column of another query behind the FROM around it, has no type yet
+    for that column, as in `SELECT (SELECT y FROM (SELECT o.b AS y)) FROM (SELECT b FROM t) AS o`. It had the affinity
+    and the collation of `b`. The columns of a view keep theirs.
+  - A column of a recursive common table that is the shared column of a FULL JOIN with this table goes by the affinity
+    that the column of the table has by then. It went by the one that the first queries give.
+  - A compound that a query around it orders, because of a COLLATE, sorts a column of a query behind FROM by `BINARY`
+    where its term has no COLLATE, as in `SELECT x, y FROM (SELECT n AS x, k AS y FROM t) UNION SELECT 'B', 'z' ORDER BY
+    1, 2 COLLATE nocase`. It sorted by the collation of `n`, which counts only for a column of a table or of a view.
+  - An operator with a COLLATE in one operand compares by that of an alias before it, as in
+    `SELECT a COLLATE nocase AS x FROM t WHERE (x || ('' COLLATE rtrim)) = 'A'`, which compares by `nocase`. It compared
+    by `rtrim`. Without a COLLATE that is written in it, the operator still compares by `BINARY`.
+  - A compound that a query around it orders, because of a COLLATE, brings the affinity of its column to a comparison,
+    as in `5 = (SELECT b FROM t UNION SELECT 'x' ORDER BY 1 COLLATE nocase)`. It brought that of its last query.
+  - A COLLATE behind the first value of a row is none for a compound, as in
+    `SELECT (b, a COLLATE rtrim) = (2, 3) FROM p UNION SELECT b COLLATE nocase FROM q`, which compares by `BINARY` where
+    `b` has a collation of its own, and by `nocase` with a constant in its place. It compared by `rtrim`.
+  - The authorizer hears of no cause for a query within a query behind FROM that has no name, such as the queries of a
+    compound there or those in its expressions. It heard the view or the common table around, but for the first one.
+  - The LIMIT and the OFFSET of a compound that a query around it orders, because of a COLLATE, do not read the common
+    tables of its WITH, but those of a WITH around it, as in `WITH c AS (SELECT 1) SELECT a FROM t UNION SELECT 9 ORDER
+    BY 1 COLLATE nocase LIMIT (SELECT count(*) FROM c)`, which is `no such table: c`. They read the ones of its own, and
+    still do in a trigger and within ON, as in SQLite.
+  - A view of such a compound is refused only where its rows are read, or where the statement around it has a compound
+    that compares rows. A pragma that lists its columns and an INSERT of a single row take it, as in SQLite.
+  - Behind a view in FROM that the settings prohibit, or that has a fault in its LIMIT of this kind, the next sources of
+    the clause are looked up too, and the last fault is the one named: `SELECT * FROM v, missing` is
+    `no such table: missing`. It named the fault of the view.
 - complete what a planner asks of constants and triggers (#61)
   - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
     where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
