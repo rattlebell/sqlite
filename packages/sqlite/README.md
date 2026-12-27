@@ -444,7 +444,8 @@ the access, with NULL for a column that it reads. `None` asks nobody any more. W
 again at its next run, and so is a statement whose schema changed.
 
 VACUUM asks as it runs, since it attaches a database then: for an `Action::Attach` with the name of the file behind
-`INTO`, or with an empty one.
+`INTO`, or with an empty one. So does a statement that reads a PRAGMA as a table, such as `pragma_table_info`: for the
+`Action::Read` as it is prepared, and for the `Action::Pragma` with each scan.
 
 It is not asked about the ends of a `Transaction`, nor about what the connection reads for itself, such as a schema, the
 size of a table for `PRAGMA optimize`, or a whole file for the check of `Settings::checks_database`. The README of
@@ -617,12 +618,46 @@ Each changes the same setting as the field of `Settings` for it. These have an a
   triggers, where SQLite counts otherwise.
 - `page_size` and `auto_vacuum` hold for the database that is named, also for its next VACUUM, where SQLite has one such
   setting for all.
+- `page_size` reads the database in a transaction, so it says what is true now, also where another connection made the
+  database meanwhile. It fails with `database is locked` beside an exclusive lock, and keeps a shared lock behind a
+  BEGIN. SQLite answers what it last knew and touches no file.
 - `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
 - `encoding` never changes that of a file that had a table once. SQLite takes another one there where every table was
   dropped and it has read that, and then no longer reads what it writes. Beside an attached file of that kind it changes
   nothing either, where SQLite takes the other one for the main database and cannot read the attached one any more.
 
-There is no table-valued function of a PRAGMA, such as `pragma_table_info`.
+A SELECT reads the rows of a PRAGMA as a table that is called as it, with `pragma_` before the name. Its argument stands
+in brackets, also as a column of another table, and the name of the database behind it:
+
+```rust
+/// The table, the name, and the type of each column in the database.
+fn describe_columns(connection: &Connection) -> Result<Vec<(String, String, String)>, Error> {
+    let mut columns = Vec::new();
+    let sql = "SELECT m.name AS owner, c.name, c.type FROM sqlite_schema AS m, pragma_table_info(m.name) AS c \
+        WHERE m.type = 'table'";
+    for row in connection.query(sql, ())? {
+        columns.push((row.get("owner")?, row.get("name")?, row.get("type")?));
+    }
+    Ok(columns)
+}
+```
+
+- **There is one for each PRAGMA that gives rows** without a change, as in SQLite. So there is none of
+  `case_sensitive_like`, `incremental_vacuum`, `mmap_size`, `shrink_memory`, `temp_store_directory`,
+  `wal_autocheckpoint`, and `wal_checkpoint`.
+- **It reads and never sets.** `pragma_foreign_keys` tells the switch and takes no argument. The argument of one that
+  has it, and the database, are the hidden columns `arg` and `schema`, so `WHERE arg = 'book'` does the same as the
+  brackets.
+- **Its PRAGMA runs with each scan**, by the schema of then, and under the limits of the statement around. It fails with
+  the message of the PRAGMA.
+- **A view and a trigger of the schema** read one only where `Flag::TrustedSchema` is on.
+- **`pragma_optimize` with a mask that asks for an ANALYZE**, as the one without an argument does, is
+  `ErrorKind::Unsupported`, since a SELECT would write then. SQLite writes there. `PRAGMA optimize` runs the ANALYZE,
+  and `pragma_optimize(-1)` tells what it would do.
+- **Each one counts as a use of the database** for `Settings::checks_database`, also `pragma_quick_check`. So `PRAGMA
+  quick_check` is what tells of the damage in a file that is refused.
+- **A name that is not valid UTF-8**, which a file of another program can hold, is not found as an argument, since the
+  text of the PRAGMA is UTF-8. SQLite finds it by its bytes.
 
 These differ from the library of SQLite:
 
@@ -824,19 +859,18 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 313,919      | 13,720              |
-| unsupported | 9,442        | 5,240               |
-| left out    | 0            | 29,800              |
+| passed      | 313,919      | 13,745              |
+| unsupported | 9,442        | 5,244               |
+| left out    | 0            | 29,784              |
 
-- **Failed:** a few records, most of which need the table-valued function of a PRAGMA, such as `pragma_table_info`,
-  which this package does not have yet. The lists in `scripts/public-tests/known-failures/` name each one with the
-  package it belongs to, and a run fails on any other.
+- **Failed:** four records. The lists in `scripts/public-tests/known-failures/` name each one with the package it belongs
+  to, and a run fails on any other.
 - **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer or
   has none there.
-- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,941 stand behind one of those that may
-  have changed the database, 2,641 behind a change that is unsupported, and 19 behind one that failed. The other 2,182
-  compare a plan, use a second connection or file, need what only the test program of SQLite has, or have an answer that
-  depends on the hour of the day. A loop counts as the tests that are written in it.
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,951 stand behind one of those that may
+  have changed the database, and 2,641 behind a change that is unsupported. The other 2,175 compare a plan, use a second
+  connection or file, need what only the test program of SQLite has, or have an answer that depends on the hour of the
+  day. A loop counts as the tests that are written in it.
 
 ## How fast it is
 
