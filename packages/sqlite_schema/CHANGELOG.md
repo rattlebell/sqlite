@@ -258,6 +258,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- hold the query of an UPDATE with a FROM clause to the limit on columns (#105)
+  - SQLite computes such an UPDATE by a query with the key of the row and a value for each assigned column. Where these
+    are more than `Limit::Columns` allows, 2000 by default, the statement is `too many columns in result set`. It was
+    taken. The key is one column, those of the PRIMARY KEY for a table WITHOUT ROWID, and every column of a view. For a
+    virtual table all columns count, and two for its key.
 - tell when a change reads a common table and gathers its rows (#104)
   - `BoundJoinedRows::is_aggregate` goes by the assigned values alone. An aggregate that a query in WHERE names and
     nobody computes counted too, as in `UPDATE t SET b = u.z FROM u WHERE x = a AND (SELECT max(u.z) NOT IN ())`, which
