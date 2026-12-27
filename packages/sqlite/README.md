@@ -748,11 +748,12 @@ impl Database {
     fn open(settings: Settings) -> Result<Database, Error> {
         let mut connection = Connection::open_with(settings)?;
         let (jobs, queue) = channel::<Job>();
-        thread::spawn(move || {
+        let started = spawn_with_deep_stack(thread::Builder::new().name(String::from("database")), move || {
             for job in queue {
                 job(&mut connection);
             }
         });
+        started.expect("the system starts a thread");
         Ok(Database { jobs })
     }
 
@@ -768,7 +769,8 @@ impl Database {
 }
 ```
 
-`channel` and `Sender` are those of `std::sync::mpsc`. A task sends its job, with the sender of a oneshot channel of its
+`channel` and `Sender` are those of `std::sync::mpsc`, and `spawn_with_deep_stack` spares the connection a thread for
+each text that it compiles, as "The stack" below says. A task sends its job, with the sender of a oneshot channel of its
 runtime as `answer`, and awaits the receiver. **A job is whole**: it begins its transaction and ends it, so no other
 task runs a statement in between, and one whose task is dropped still runs to its end.
 
@@ -780,6 +782,11 @@ task runs a statement in between, and one whose task is dropped still runs to it
   ones that the limits take need none of the caller's. A statement runs on the stack of its caller and needs little of
   it, however deep a value nests: 41 kB is the most that was measured. So leave a call 64 kB; a thread that `std` starts
   has 2 MB.
+- **A thread that `spawn_with_deep_stack` starts needs no other one.** It takes a `std::thread::Builder`, sets the size of
+  the stack to 16 MB, of which only what is used takes memory, and gives what `Builder::spawn` gives. Each call measures
+  what is left there and works in place where the deepest text fits. The program may have 6 MB of its own frames above a
+  call. With more, a compile starts a thread as elsewhere, so a wrong guess costs time and never safety. The main thread
+  and those of `std::thread::spawn` say nothing of their size, so nothing changes there.
 - **Memory.** A connection keeps its pages up to `Settings::cache_bytes`, and what it compiled up to 16 MB or
   `Settings::cached_statements`. With that it keeps the values of parameters that decided the way to the rows.
 
@@ -916,7 +923,7 @@ against SQLite 3.54.1 in Node 24.24.0.
   values and rows. Where a statement does little, the ratio to a program in C is higher.
 - **A text that is new and a schema that is read cost a thread**, which has the deep stack for them, so opening a file
   and running texts that differ are far behind, and further on a machine whose processors are all busy. Write values as
-  parameters, and keep a connection open.
+  parameters, and keep a connection open. A thread of `spawn_with_deep_stack` needs no other one for them.
 - **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
 - **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
   of a build at `-O3`, which `cargo-rattle build --release` of the compiler makes and bell has no option for.
@@ -968,6 +975,7 @@ These calls of the C library have no sense here:
 - `Connection::open_blob` gives the `Blob` of a `BlobPlace` with a `BlobAccess`, which has `length`, `read_at`,
   `write_at`, `move_to`, and `close`.
 - `Row`, `Column`, `FromValue`, `Parameters`, and `Named` carry the values.
+- `spawn_with_deep_stack` starts a thread on which a connection compiles in place.
 - `Settings`, `DatabasePlace`, `JournalMode`, `Flags`, `Flag`, and `Limits` say how a database is opened.
 - `Error`, `ErrorKind`, and `ColumnFault` say what went wrong.
 

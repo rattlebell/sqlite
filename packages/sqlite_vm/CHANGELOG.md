@@ -80,6 +80,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `DatabaseFact::Header(field)` is what `ReadHeader` read, and `DatabaseFact::PageCount` the number of the pages.
 - tell within a statement whether the temporary database is open
   - `HostStatement` has the new method `has_temporary`, which one that stands around another one hands on.
+- leave it to the compiler of a connection how much stack is left
+  - `SchemaRead` has the fields `database` and `rows` alone. `is_nested` is gone, since it could not say how much the
+    statement around has used.
 
 ### Features
 

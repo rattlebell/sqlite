@@ -74,3 +74,6 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     `Settings::from_uri`, and fits any settings, such as those of `Settings::hardened()`.
   - Connections over clones of one `MemoryVfs::with_clock_of` share the databases in it, by the clock and the random bytes
     of the machine.
+- compile in place where the stack is deep enough
+  - `spawn_with_deep_stack` starts a thread of the program with a stack of 16 MB. A connection on it starts no thread to
+    compile a text or to read a schema, which costs about 35 microseconds each time elsewhere.
