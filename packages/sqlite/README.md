@@ -618,9 +618,10 @@ Each changes the same setting as the field of `Settings` for it. These have an a
   triggers, where SQLite counts otherwise.
 - `page_size` and `auto_vacuum` hold for the database that is named, also for its next VACUUM, where SQLite has one such
   setting for all.
-- `page_size` reads the database in a transaction, so it says what is true now, also where another connection made the
-  database meanwhile. It fails with `database is locked` beside an exclusive lock, and keeps a shared lock behind a
-  BEGIN. SQLite answers what it last knew and touches no file.
+- `page_size`, `journal_mode`, and `auto_vacuum` without a value read the database in a transaction, so they say what is
+  true now, also where another connection made or changed the database meanwhile. They fail with `database is locked`
+  beside an exclusive lock, and `page_size` keeps a shared lock behind a BEGIN. SQLite answers what it last knew and
+  touches no file.
 - `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
 - `encoding` never changes that of a file that had a table once. SQLite takes another one there where every table was
   dropped and it has read that, and then no longer reads what it writes. Beside an attached file of that kind it changes
@@ -642,9 +643,9 @@ fn describe_columns(connection: &Connection) -> Result<Vec<(String, String, Stri
 }
 ```
 
-- **There is one for each PRAGMA that gives rows** without a change, as in SQLite. So there is none of
-  `case_sensitive_like`, `incremental_vacuum`, `mmap_size`, `shrink_memory`, `temp_store_directory`,
-  `wal_autocheckpoint`, and `wal_checkpoint`.
+- **There is one for each PRAGMA that SQLite has as a table.** It leaves out `case_sensitive_like`,
+  `incremental_vacuum`, `mmap_size`, `shrink_memory`, `temp_store_directory`, `wal_autocheckpoint`, and
+  `wal_checkpoint`, so they are none here either.
 - **It reads and never sets.** `pragma_foreign_keys` tells the switch and takes no argument. The argument of one that
   has it, and the database, are the hidden columns `arg` and `schema`, so `WHERE arg = 'book'` does the same as the
   brackets.

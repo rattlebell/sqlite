@@ -82,14 +82,15 @@ assert!(registry.find("upper", 1).is_ok());
 - For a package that adds functions SQLite has built in, such as those of JSON: `FunctionDefinition::of_sqlite` is the
   function of a definition that is written in the code, so that nobody has to handle its `DefinitionError`, and
   `FunctionProperties::BUILT_IN` are the properties of most of them. `argument` gives an argument of a call,
-  `integer_argument` and `real_argument` read it as a number, `utf8_text_of` reads a value as a text in UTF-8, and
-  `c_text_argument` an argument so up to its first NUL. `text_value` and `blob_value` make the value of a function under
-  the limit, which `require_length` asks before the bytes are gathered, and `real_value` makes one of a real, where a
-  NaN is NULL. `out_of_memory` is the failure of a function that would keep more than `LARGEST_ALLOCATION`.
+  `integer_argument` and `real_argument` read it as a number, `utf8_text_of` reads a value as a text in UTF-8,
+  `c_text_of` one so up to its first NUL, and `c_text_argument` an argument as that. `text_value` and `blob_value` make
+  the value of a function under the limit, which `require_length` asks before the bytes are gathered, and `real_value`
+  makes one of a real, where a NaN is NULL. `out_of_memory` is the failure of a function that would keep more than
+  `LARGEST_ALLOCATION`.
 - For whoever writes SQL, a value, or a message as SQLite does by `sqlite3_mprintf`: `quoted_name` is a name in double
-  quotes for a statement, `"%w"` there, which ends before the first NUL of the name. `short_real_text` is a real with at
-  most 6 significant digits, `%g`, and `exact_real_text` one from which it reads back as it was, `%!0.17g`.
-  `ordinal_ending` has the `st` of `1st`, which `%r` writes.
+  quotes for a statement, `"%w"` there, and `quoted_text` a text in single quotes, `%Q`. Both end before the first NUL.
+  `short_real_text` is a real with at most 6 significant digits, `%g`, and `exact_real_text` one from which it reads
+  back as it was, `%!0.17g`. `ordinal_ending` has the `st` of `1st`, which `%r` writes.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.

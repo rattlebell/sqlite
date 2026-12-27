@@ -103,6 +103,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - read every number of a database by one instruction
   - `Instruction::ReadDatabase` with a `DatabaseFact` takes the place of `ReadHeader` and `PageCount`:
     `DatabaseFact::Header(field)` is what `ReadHeader` read, and `DatabaseFact::PageCount` the number of the pages.
+- tell within a statement whether the temporary database is open
+  - `HostStatement` has the new method `has_temporary`, which one that stands around another one hands on.
 
 ### Features
 
@@ -227,7 +229,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `Machine::release_memory` gives the memory of all caches back, and `Machine::has_temporary` tells whether the
     temporary database is open.
   - `Machine::checkpoint` copies the log of a database into it, also within a transaction that has not used it.
-  - `DatabaseReader::header`, `form`, `data_version`, and `has_changes` tell of a database and the transaction over it.
+  - `DatabaseReader::form` and `has_changes` tell of a database and the transaction over it.
 - detach a database beside others that are in use (#74)
   - `Machine::detach` gives a database back while a statement runs over another one, and within a transaction that has
     not reached it, as `DETACH` of SQLite does. Both were `VmError::DatabaseInUse`.

@@ -141,7 +141,8 @@ The machine:
   `bloom_filter_limit_bytes` for what a statement keeps aside, `length_limit`, `depth_limit`, and `instruction_limit`.
   `temporary_storage`, a `TemporaryStorage`, says whether temporary files lie in files or in memory, and
   `drop_temporary` closes the temporary database, so that the next one follows a change of it. `has_temporary` tells
-  whether it is open. With `is_query_only` each statement that would write fails.
+  whether it is open, as `HostStatement::has_temporary` does within a statement. With `is_query_only` each statement
+  that would write fails.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
   of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: `failure`
   gives the `CallError` with which the last call failed, whose `message` is the text of SQLite for the person who wrote
@@ -155,9 +156,9 @@ A database as a whole, for what no program can say:
 - `checkpoint(database, mode)` copies the log of a database into it, which no open transaction may have used.
 - `reader(database)` gives a `DatabaseReader` with `page_count` and `read_page`, also while statements run and within a
   transaction. All pages in their order are the database as a file. `is_written` says whether the machine writes the
-  database at the moment, and `has_changes` whether the open transaction has changed a page. `header` and
-  `data_version` are those of the trees and the pager, and `form` is the `NewDatabase` that would make another database
-  of the same form.
+  database at the moment, and `has_changes` whether the open transaction has changed a page. `form` is the
+  `NewDatabase` that would make another database of the same form. A number of a database, such as the version of its
+  data, a program reads by `Instruction::ReadDatabase`.
 - `read_apart(job)` lets a closure run programs that read for the connection itself, such as the ones that fetch a
   schema. A database that was in no transaction before is in none behind it, also within one begun by hand.
 - `copy_pages(database, copy, source, pages)` is a step of a backup into a database that nobody uses, out of the

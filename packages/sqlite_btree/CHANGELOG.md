@@ -38,6 +38,8 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
   - `Btree::release_cache` drops every page that the file has as it is.
 - tell whether a change would find something to do (#93)
   - `Btree::has_entries` answers it for `clear_tree`, and `Btree::can_vacuum` for `incremental_vacuum`.
+- tell the auto-vacuum of an empty database
+  - `Btree::auto_vacuum` gives the mode of the header, while a database is empty the one it gets with the first write.
 
 ### Fixes
 
