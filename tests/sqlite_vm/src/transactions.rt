@@ -6,28 +6,28 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError};
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, TextEncoding};
+use rattlebell__sqlite_format::{AutoVacuum, Collation, NewDatabase, TextEncoding, TreeKind};
 use rattlebell__sqlite_pager::{Pager, PagerError, PagerOptions, PagerSettings, Patience, Waiting};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode};
 use rattlebell__sqlite_vm::{
     BrokenConstraint, Condition, ConflictClause, Counters, DatabaseId, DatabaseUse, Failure, HeaderField, Instruction,
-    Machine, MachineSettings, Program, ProgramBuilder, RoutineBuilder, StatementId, Step, TransactionAction,
-    ViolationTiming, VmError, WriteIntent,
+    Machine, MachineSettings, Program, ProgramBuilder, Root, RoutineBuilder, RoutineId, ScalarFunction, SchemaRowUse,
+    StatementId, Step, TransactionAction, ViolationTiming, VmError, WriteIntent,
 };
 use sqlite_test_support::databases::{new_database, open_btree};
 use sqlite_test_support::files::{overwrite_bytes, read_file};
 use sqlite_test_support::pages::geometry;
 
 use super::stored_table::{
-    create_table, cursor_on, insert, insert_and_fail, inserting, inserting_into, push_insert, rowids, schema_table,
-    select, StoredTable,
+    create_table, cursor_on, insert, insert_and_fail, inserting, inserting_into, push_insert, push_inserts, rowids,
+    schema_table, select, StoredTable,
 };
 use super::support::{
-    begin, blob, build_program, build_transaction, commit, connect, connect_with, define_counting_main, define_main,
-    execute, expecting, failure_of, integer, integers_of_rows, load_one, message_of, open_machine, open_trees,
-    push_emit, push_emit_value, push_emit_value_unless, push_fail, push_next_cookie, push_record, release,
-    remaining_rows, roll_back, roll_back_to, run_program, savepoint, start, BROKEN, BUSY, DATABASE, MAIN, NULL,
-    READING, TEMPORARY, VIOLATED, WRITING,
+    begin, blob, build_calling_program, build_program, build_transaction, commit, connect, connect_with,
+    define_counting_main, define_main, execute, expecting, failure_of, integer, integers_of_rows, load_one, message_of,
+    open_machine, open_trees, push_call, push_emit, push_emit_value, push_emit_value_unless, push_fail, push_invoke,
+    push_next_cookie, push_record, release, remaining_rows, roll_back, roll_back_to, run_program, savepoint, start,
+    BROKEN, BUSY, DATABASE, MAIN, NULL, READING, TEMPORARY, VIOLATED, WRITING,
 };
 
 pub fn run() {
@@ -36,6 +36,7 @@ pub fn run() {
     check_calls_out_of_place();
     check_conflict_clauses();
     check_failures_that_undo_more();
+    check_what_a_long_value_costs();
     check_writers_in_turns();
     check_failure_beside_a_reader();
     check_rollback_beside_a_reader();
@@ -246,12 +247,143 @@ fn check_failures_that_undo_more() {
     };
     begin(&mut machine);
     execute(&mut machine, insert(table, &[1])).unwrap();
-    assert_eq!(execute(&mut machine, inserting(table, &[5], push_too_long)), Err(VmError::TooLong));
+    let push_too_long_or_fail = |routine: &mut RoutineBuilder| {
+        push_too_long(routine);
+        push_fail(routine, ConflictClause::Abort);
+    };
+    assert_eq!(execute(&mut machine, inserting(table, &[5], push_too_long_or_fail)), Err(VmError::TooLong));
     assert!(machine.is_in_transaction());
     assert_eq!(rowids(&mut machine, table), [1]);
-    assert_eq!(execute(&mut machine, inserting_in_steps(table, &[5], push_too_long)), Err(VmError::TooLong));
+    let in_steps = inserting_in_steps(table, &[5], push_too_long_or_fail);
+    assert_eq!(execute(&mut machine, in_steps), Err(VmError::TooLong));
     assert!(!machine.is_in_transaction());
     assert_eq!(rowids(&mut machine, table), []);
+}
+
+/// A value that is too long undoes the statement alone where that can write several rows and can fail by itself, as
+/// `usesStmtJournal` of `vdbeaux.c` has it. What it can fail by stands behind the value here, so it never runs.
+fn check_what_a_long_value_costs() {
+    type Push = fn(&mut RoutineBuilder, StoredTable);
+    let ways: [(&str, Push, bool); 14] = [
+        ("nothing", |_, _| {}, false),
+        ("an abort", |routine, _| push_fail(routine, ConflictClause::Abort), true),
+        ("a fail", |routine, _| push_fail(routine, ConflictClause::Fail), false),
+        ("a rollback", |routine, _| push_fail(routine, ConflictClause::Rollback), false),
+        ("an integer", |routine, _| push_required_integer(routine, false), true),
+        ("an integer or a jump", |routine, _| push_required_integer(routine, true), false),
+        ("the tree of a table", |routine, _| push_new_tree(routine, TreeKind::Table), false),
+        ("the tree of an index", |routine, _| push_new_tree(routine, TreeKind::Index), false),
+        ("an immediate violation", |routine, _| push_violation(routine, ViolationTiming::Immediate, 1), false),
+        ("a mended violation", |routine, _| push_violation(routine, ViolationTiming::Immediate, -1), false),
+        ("a deferred violation", |routine, _| push_violation(routine, ViolationTiming::Deferred, 1), false),
+        (
+            "a tree that is cleared",
+            |routine, StoredTable { database, root }| {
+                routine.push(Instruction::ClearTree { database, root: Root::Page(root), is_counted: false });
+            },
+            false,
+        ),
+        (
+            "a schema that is read",
+            |routine, _| routine.push(Instruction::ReadSchema { database: MAIN, rows: SchemaRowUse::New }),
+            true,
+        ),
+        (
+            "a function",
+            |routine, _| {
+                let function: Arc<ScalarFunction> = Arc::new(|_| Ok(NULL.into()));
+                let call = routine.scalar_call("nothing", function, Collation::Binary);
+                let nothing = routine.registers(0);
+                push_call(routine, call, nothing);
+            },
+            true,
+        ),
+    ];
+    for (name, push, can_fail) in ways {
+        for writes_several_rows in [true, false] {
+            let program = |table| {
+                let mut program = ProgramBuilder::new(TextEncoding::Utf8);
+                program.set_writes_several_rows(writes_several_rows);
+                define_main(program, &[WRITING], |routine| {
+                    push_inserts(routine, table, &[5]);
+                    push_record(routine, &[blob(&[0; 60]), blob(&[0; 60])]);
+                    push(routine, table);
+                })
+            };
+            check_cost_of_a_long_value(program, can_fail && writes_several_rows, name);
+        }
+    }
+
+    // SQLite says so of the violation of a key that nothing mends, and of a function where the program has none.
+    let program = |table| {
+        let mut program = ProgramBuilder::new(TextEncoding::Utf8);
+        program.allow_abort();
+        define_main(program, &[WRITING], |routine| {
+            push_inserts(routine, table, &[5]);
+            push_record(routine, &[blob(&[0; 60]), blob(&[0; 60])]);
+        })
+    };
+    check_cost_of_a_long_value(program, true, "what it is told");
+
+    // A routine that calls itself can come to the limit of nested ones.
+    type WriteCalled = fn(&mut RoutineBuilder, RoutineId);
+    let routines: [(&str, WriteCalled, bool); 3] = [
+        ("a routine that cannot fail", |_, _| {}, false),
+        ("a routine that can fail", |routine, _| push_fail(routine, ConflictClause::Abort), true),
+        ("a routine that calls itself", push_plain_invoke, true),
+    ];
+    for (name, write_called, can_fail) in routines {
+        let program = |table| {
+            build_calling_program((name, 0), write_called, |routine, called| {
+                push_inserts(routine, table, &[5]);
+                push_record(routine, &[blob(&[0; 60]), blob(&[0; 60])]);
+                push_plain_invoke(routine, called);
+            })
+        };
+        check_cost_of_a_long_value(program, can_fail, name);
+    }
+}
+
+fn push_plain_invoke(routine: &mut RoutineBuilder, called: RoutineId) {
+    let nothing = routine.registers(0);
+    push_invoke(routine, called, nothing, false);
+}
+
+fn check_cost_of_a_long_value(program: impl Fn(StoredTable) -> Arc<Program>, is_kept: bool, name: &str) {
+    let (vfs, _, table) = open_with_table();
+    let settings = MachineSettings { length_limit: 100, ..MachineSettings::default() };
+    let mut machine = connect_with(&vfs, AutoVacuum::Off, settings);
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    assert_eq!(execute(&mut machine, program(table)), Err(VmError::TooLong), "{}", name);
+    assert_eq!(machine.is_in_transaction(), is_kept, "{}", name);
+    let expected: &[i64] = if is_kept { &[1] } else { &[] };
+    assert_eq!(rowids(&mut machine, table), expected, "{}", name);
+    if is_kept {
+        roll_back(&mut machine);
+    }
+
+    // Under autocommit it is undone in either case, and a reader beside it goes on.
+    execute(&mut machine, insert(table, &[1, 2])).unwrap();
+    let reader = start(&mut machine, select(table));
+    assert_eq!(execute(&mut machine, program(table)), Err(VmError::TooLong), "{}", name);
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2]), "{}", name);
+    assert_eq!(durable_rowids(&vfs, table), [1, 2], "{}", name);
+}
+
+fn push_required_integer(routine: &mut RoutineBuilder, is_jump: bool) {
+    let (register, label) = (load_one(routine, integer(1)), routine.label());
+    routine.push(Instruction::RequireInteger { register, otherwise: is_jump.then_some(label) });
+    routine.place(label);
+}
+
+fn push_new_tree(routine: &mut RoutineBuilder, kind: TreeKind) {
+    let into = routine.register();
+    routine.push(Instruction::CreateTree { database: MAIN, kind, into });
+}
+
+fn push_violation(routine: &mut RoutineBuilder, timing: ViolationTiming, amount: i64) {
+    routine.push(Instruction::CountViolation { timing, amount });
 }
 
 fn check_writers_in_turns() {

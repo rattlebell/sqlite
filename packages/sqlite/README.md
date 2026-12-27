@@ -201,9 +201,13 @@ fn sell(connection: &mut Connection, title: &str) -> Result<bool, Error> {
 - **`transaction.savepoint()` gives a `Transaction` within it**, which can be taken back alone, to any depth.
 - **What cannot work does not compile**: a second `begin` within a transaction, a statement from before the transaction
   used in it, and a `commit` while rows of the transaction are still read.
-- **A transaction can end early**: by a `COMMIT` or a `ROLLBACK` as SQL, by an `OR ROLLBACK`, by a full disk, and by a
-  failure of the file system. Each further statement through the guard is an error then, also one behind that in the
-  same script, since it would commit by itself.
+- **A transaction can end early**: by a `COMMIT` or a `ROLLBACK` as SQL, by an `OR ROLLBACK`, by a full disk, by a value
+  that is too long, and by a failure of the file system. Each further statement through the guard is an error then, also
+  one behind that in the same script, since it would commit by itself.
+- **What is full costs what it costs in SQLite**, also behind `max_page_count`, and so does a value that is too long. A
+  statement that can write several rows and can fail by itself, such as an `UPDATE` of many rows by a function, is
+  undone alone. Any other that writes takes the whole transaction with it, such as an `INSERT` of one row. A trigger and
+  the action of a foreign key count with their statement. `is_autocommit` tells which it was.
 - A rollback ends every `Rows` over what it undid, whose next row is `ErrorKind::Aborted`.
 
 ## Several databases

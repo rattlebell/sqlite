@@ -10,7 +10,8 @@ use rattlebell__sqlite_vm::core::transaction::{
     access_of, access_with_nested_writer, decide_commit, end_failed_begin, end_statement, hears_of_closing,
     hears_of_opening, order_commit, reach_of, shown_changes, stays_open_after_failed_commit, CommitDecision,
     CommitRequest, DatabaseRole, DeferredViolations, Ending, FailedBegin, FailedBeginFate, FailedCommitFate,
-    FailureReach, NestedFailure, Outcome, Refusal, SavepointOwner, StatementAccess, TransactionFate, TransactionNotes,
+    FailureReach, NestedFailure, Outcome, Refusal, SavepointOwner, StatementAccess, StatementInTransaction,
+    TransactionFate, TransactionNotes,
 };
 use rattlebell__sqlite_vm::{BrokenConstraint, ConflictClause, ConstraintKind, DatabaseId};
 use sqlite_test_support::pages::record;
@@ -25,6 +26,7 @@ pub fn run() {
     check_heard_savepoints();
     check_failed_begins();
     check_ends();
+    check_statements_without_a_journal();
     check_ends_with_violations();
     check_ends_after_damage();
     check_shown_changes();
@@ -82,12 +84,18 @@ fn check_misplaced_entries() {
 
 const NO_VIOLATIONS: DeferredViolations = DeferredViolations { deferred: 0, postponed: 0 };
 
-/// A statement that writes, has a savepoint, and comes to its end under autocommit with no other beside it.
-const ENDING: Ending = Ending {
-    failure: None,
+/// One that writes, has a savepoint, and is alone under autocommit. SQLite keeps a journal of it.
+const STATEMENT: StatementInTransaction = StatementInTransaction {
     access: StatementAccess::WritesUnderSavepoint,
+    is_journaled: true,
     is_autocommit: true,
     is_writer_beside: false,
+};
+
+/// `STATEMENT` that comes to its end.
+const ENDING: Ending = Ending {
+    failure: None,
+    statement: STATEMENT,
     immediate_violations: 0,
     deferred_violations: DeferredViolations { deferred: 0, postponed: 0 },
     is_damaged: false,
@@ -119,8 +127,12 @@ struct Row {
 }
 
 fn check_row(ending: Ending, row: &Row) {
-    check_places(Ending { access: StatementAccess::WritesUnderSavepoint, ..ending }, row.last, row.inside);
-    check_places(Ending { access: StatementAccess::Writes, ..ending }, row.last_bare, row.inside_bare);
+    check_places(with_access(ending, StatementAccess::WritesUnderSavepoint), row.last, row.inside);
+    check_places(with_access(ending, StatementAccess::Writes), row.last_bare, row.inside_bare);
+}
+
+fn with_access(ending: Ending, access: StatementAccess) -> Ending {
+    Ending { statement: StatementInTransaction { access, ..ending.statement }, ..ending }
 }
 
 /// Holds `ending` against its outcomes. A writer beside keeps the transaction open as one begun by hand does, and so
@@ -133,7 +145,8 @@ fn check_places(ending: Ending, last: Outcome, inside: Outcome) {
     let is_damaging = ending.failure == Some(FailureKind::Damage);
     for (is_autocommit, is_writer_beside) in [(false, false), (false, true), (true, true)] {
         for is_nested in [false, true] {
-            let ending = Ending { is_autocommit, is_writer_beside, is_nested, ..ending };
+            let statement = StatementInTransaction { is_autocommit, is_writer_beside, ..ending.statement };
+            let ending = Ending { statement, is_nested, ..ending };
             assert_eq!(end_statement(ending), Outcome { is_damaging, ..inside }, "{:?}", ending);
         }
     }
@@ -258,7 +271,8 @@ fn check_failed_begins() {
     for (failure, fates) in rows {
         for (access, fate) in accesses.into_iter().zip(fates) {
             for (is_autocommit, is_writer_beside) in [(true, false), (true, true), (false, false), (false, true)] {
-                let begin = FailedBegin { failure, access, is_autocommit, is_writer_beside, is_rollback_due: false };
+                let statement = StatementInTransaction { access, is_autocommit, is_writer_beside, ..STATEMENT };
+                let begin = FailedBegin { failure, statement, is_rollback_due: false };
                 // Without a transaction that outlives the statement nothing is left to be damaged.
                 let is_alone = is_autocommit && !is_writer_beside;
                 let fate = if is_alone && fate == DAMAGED { SOUND } else { fate };
@@ -268,6 +282,36 @@ fn check_failed_begins() {
             }
         }
     }
+}
+
+/// `usesStmtJournal`: a full disk and a value that is too long cost what a statement without a journal shares its
+/// transaction with, though it has a savepoint. Alone under autocommit it is undone all the same.
+fn check_statements_without_a_journal() {
+    use FailureKind::*;
+    let unjournaled = StatementInTransaction { is_journaled: false, ..STATEMENT };
+    for failure in [NoRoom, TooLong] {
+        for (is_autocommit, is_writer_beside) in [(true, false), (true, true), (false, false), (false, true)] {
+            let is_alone = is_autocommit && !is_writer_beside;
+            for (access, last) in
+                [(StatementAccess::WritesUnderSavepoint, UNDONE_COMMITS), (StatementAccess::Writes, ROLLS_BACK)]
+            {
+                let statement = StatementInTransaction { access, is_autocommit, is_writer_beside, ..unjournaled };
+                let ending = Ending { failure: Some(failure), statement, ..ENDING };
+                let outcome = if is_alone { last } else { ROLLS_BACK };
+                assert_eq!(end_statement(ending), outcome, "{:?}", ending);
+
+                let begin = FailedBegin { failure, statement, is_rollback_due: false };
+                let is_kept = is_alone && access == StatementAccess::WritesUnderSavepoint;
+                let fate =
+                    if is_kept { FailedBeginFate::GoesOn { is_damaged: false } } else { FailedBeginFate::RollsBack };
+                assert_eq!(end_failed_begin(begin), fate, "{:?}", begin);
+            }
+        }
+    }
+    // Every other failure is undone by the savepoint.
+    let ending = Ending { statement: unjournaled, ..ENDING };
+    check_row(Ending { failure: Some(Ordinary(ConflictClause::Abort)), ..ending }, &undone());
+    check_row(Ending { failure: Some(Damage), ..ending }, &undone_in_damage());
 }
 
 fn check_shown_changes() {
@@ -338,7 +382,7 @@ fn check_ends() {
     for (failure, writer, reader_last, reader_inside) in rows {
         let ending = Ending { failure, ..ENDING };
         check_row(ending, &writer);
-        check_places(Ending { access: StatementAccess::Reads, ..ending }, reader_last, reader_inside);
+        check_places(with_access(ending, StatementAccess::Reads), reader_last, reader_inside);
     }
 }
 

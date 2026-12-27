@@ -339,6 +339,14 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 - A statement that fails under autocommit as the last one that writes, while others read, is undone to its savepoint,
   and the rest of the transaction, which is empty then, is committed. SQLite rolls back there. `Btree::rollback` takes
   the place of every cursor, so the statements that read would end.
+- A full disk and a value that is too long undo the statement alone where SQLite keeps a journal of it, and else the
+  whole transaction, also one begun by hand. Only a long value under a statement that just reads costs nothing. SQLite
+  keeps a journal of a program that can write several rows and can fail by itself. The first is what
+  `ProgramBuilder::set_writes_several_rows` says. A program that says nothing counts as such a one, so its writer says
+  `false` for one row. The second `build` reads off the instructions of every routine, such as a `Fail` that aborts or a
+  function, and off their calls: a routine that calls itself can come to the limit of nested ones.
+  `ProgramBuilder::allow_abort` says it where no instruction shows it, such as for the violation of a foreign key that
+  no action mends.
 - `COMMIT` that finds another program in its way is `VmError::Btree` with `PagerError::Busy` and leaves the transaction
   open. The next step tries again. Where the flag of `Waiting` ends that wait, it is `VmError::Interrupted`, and the
   transaction is rolled back, as after any other interrupted write.
@@ -442,9 +450,9 @@ A database file from anybody can hold a view or a trigger that fills them withou
 - **The bound** is `MachineSettings::temporary_limit_bytes`, for all these files of a machine together, on disk or in
   memory. A write that would grow a file past it fails before it is made, as on a full disk: the code is 13 and the
   message `database or disk is full`. A file that closes gives its bytes back, and so does one that is cut.
-- **What a full bound undoes** is the statement alone where that writes under a savepoint of its own and an ephemeral
-  tree or a sorter met the bound. In every other case it is the whole transaction, also one begun by hand, and also
-  where the statement only reads, such as a `SELECT` with a large `ORDER BY`. The temporary database always loses its
+- **What a full bound undoes** is the statement alone where a full disk undoes no more, and an ephemeral tree or a
+  sorter met the bound. In every other case it is the whole transaction, also one begun by hand, and also where the
+  statement only reads, such as a `SELECT` with a large `ORDER BY`. The temporary database always loses its
   whole transaction, since its pager takes nothing but a rollback after a failed write. Where it is met at the commit,
   behind that of a durable database, the answer is `VmError::TemporaryLost`.
 - **What does not count** is what never reaches a file: the pages in the cache of an ephemeral tree and of the
@@ -521,8 +529,8 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
 - **Savepoints.** A table that is written in the transaction hears of each, but for those of the programs that a call of
   it runs, which are over before the call. In the middle of a call it can hear of one: that of a statement around the
   call, which only read before. It does not hear of that of a statement that can call no virtual table. And a statement
-  that changes one row of one virtual table and nothing else, and that gives no rows as RETURNING does, has none in a
-  transaction begun by hand, as in SQLite.
+  that changes one row of a virtual table and nothing else has none in a transaction begun by hand, as in SQLite: one
+  whose program said so by `ProgramBuilder::set_writes_several_rows` and calls no function that can run programs.
 - **A change of one row that fails** in such a transaction is therefore not undone by the machine, but for what each
   nested program undoes by itself. The module orders its work so that what it leaves is whole. An interrupt, a full
   disk, and a value that is too long cost the whole transaction there.
