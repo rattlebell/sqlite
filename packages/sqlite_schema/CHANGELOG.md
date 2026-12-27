@@ -189,6 +189,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundQuery` has the field `gives_other_rows`, whether it can give other rows each time that it runs in one statement.
     Whoever builds one sets it to `false` for a query that names no row around it.
   - `BoundInsert` has the field `is_in_order`, whether its values stand in the order of the columns of the table.
+- tell when a change reads a common table and gathers its rows (#104)
+  - `BoundView` has the field `common_tables`, a list of `CommonTableUses`: what the WHERE of the statement reads over
+    the rows of its `query`, which is no part of a `use_count` any more. SQLite counts these reads only once it wrote
+    that query.
 
 ### Features
 
@@ -250,6 +254,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- tell when a change reads a common table and gathers its rows (#104)
+  - `BoundJoinedRows::is_aggregate` goes by the assigned values alone. An aggregate that a query in WHERE names and
+    nobody computes counted too, as in `UPDATE t SET b = u.z FROM u WHERE x = a AND (SELECT max(u.z) NOT IN ())`, which
+    changes every row that matches.
 - tell what a planner asks of the queries in a change (#103)
   - A query in `x IN ()` or in an AND that is always false counts for nothing, as in SQLite, so no table is looked up in
     there: `SELECT (SELECT 1 FROM lost) IN (), gone` is `no such column: gone`, and
