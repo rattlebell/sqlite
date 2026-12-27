@@ -599,6 +599,197 @@ const findTableBreaches = (packageName, manifest, tableRows) =>
   ];
 };
 
+// The package that a program uses, whose root exports what it takes from the packages below too.
+const PROGRAM_PACKAGE_NAME = 'sqlite';
+
+// The types that sqlite exports without #[non_exhaustive], by what closes them: one more case or field in them breaks a
+// program.
+const closedTypes = {
+  'what a program fills in': [
+    ...['BlobPlace', 'ColumnDeclaration', 'FunctionProperties', 'IndexPlan', 'KeyTerm', 'LikeShape', 'Limits'],
+    ...['NewDatabase', 'PlannedArgument', 'Settings', 'SubtypedValue', 'TableOverload', 'TextSettings'],
+    'TransactionOptions',
+  ],
+  'the format of the file': ['AutoVacuum', 'ObjectKind', 'SortDirection', 'TextEncoding', 'Value'],
+  'the interface of SQLite': [
+    ...['Affinity', 'Authorization', 'BlobAccess', 'Comparison', 'ConflictResolution', 'JournalMode', 'LockingMode'],
+    ...['RowChangeKind', 'SavepointOperation', 'SecureDelete', 'Step', 'Synchronous', 'TableChange'],
+    ...['TemporaryStorage', 'TransactionMode', 'TransactionOperation', 'Trust'],
+  ],
+  'what a function, a module, or a file system has to answer': [
+    ...['AccumulatorFunction', 'AggregateShortcut', 'ArgumentCount', 'Collation', 'ColumnUse', 'Creation'],
+    ...['FixedFrame', 'FrameRow', 'Implementation', 'InlineFunction', 'KeyDeclaration', 'LockKind', 'OffsetRow'],
+    ...['OpenMode', 'RowUse', 'SchemaPlace', 'Stability', 'SyncMode'],
+  ],
+};
+
+const closedTypesPlace = 'closedTypes in scripts/rules/package-rules.mjs';
+
+const exportPattern = /\bpub\s+use\s+(?<path>[^;]+);/gu;
+
+const exportedNamePattern = /(?<definedName>\w+|\*)(?:\s+as\s+(?<name>\w+))?\s*(?:[,}]|$)/gu;
+
+// What a root exports: each name with the one it has where it is defined, the package that defines it, and the place of
+// its line. A glob keeps its star as the name.
+const parseExports = (packageName, code) =>
+{
+  return Array.from(code.matchAll(exportPattern)).flatMap((match) =>
+  {
+    const path = match.groups.path;
+    const crateName = /^rattlebell__(?<packageName>\w+)/u.exec(path)?.groups.packageName;
+    const names = path.slice(path.indexOf('{') + 1).matchAll(exportedNamePattern);
+
+    return Array.from(names, ({ groups }) => ({
+      name: groups.name ?? groups.definedName,
+      definedName: groups.definedName,
+      packageName: crateName ?? packageName,
+      index: match.index,
+    }));
+  });
+};
+
+const definitionPattern =
+  /(?<attributes>(?:#\s*\[[^\]]*\]\s*)*)\bpub\s+(?<kind>enum|fn|struct|trait|type)\s+(?<name>\w+)[^{(;]*/gu;
+
+const blockMarks = {
+  '{': { pattern: /[{}]/gu, opening: '{' },
+  '(': { pattern: /[()]/gu, opening: '(' },
+};
+
+const removeBracketed = (text) =>
+{
+  const shorterText = text.replaceAll(/<[^<>()[\]{}]*>|\([^<>()[\]{}]*\)|\[[^<>()[\]{}]*\]|\{[^<>()[\]{}]*\}/gu, '');
+
+  return shorterText === text ? text : removeBracketed(shorterText);
+};
+
+const restrictedVisibilityPattern = /\bpub\s*\(\s*(?:crate|self|super|in\s[^)]*)\s*\)/gu;
+
+// Whether the fields of the struct whose body opens at start are all public. A unit struct has none that says so.
+const hasPublicFieldsAlone = (code, start) =>
+{
+  const marks = blockMarks[code[start]];
+  const end = marks === undefined ? null : findNestedBlockEnd(code, start, marks);
+
+  if (end === null)
+  {
+    return false;
+  }
+
+  // An arrow would close a bracket that nothing opened.
+  const body = code.slice(start + 1, end - 1).replaceAll('->', '').replaceAll(restrictedVisibilityPattern, '');
+  const fields = removeBracketed(body).split(',').filter((field) => field.trim() !== '');
+
+  return fields.length > 0 && fields.every((field) => /^[\s#]*pub\b/u.test(field));
+};
+
+// needsDecision says whether a program could be broken by one more case or field.
+const parseDefinitions = (path, code) =>
+{
+  return Array.from(code.matchAll(definitionPattern), (match) =>
+  {
+    const { attributes, kind, name } = match.groups;
+
+    return {
+      name: name,
+      place: formatPlace(path, code, match.index + attributes.length),
+      isMarked: /#\s*\[\s*non_exhaustive\s*\]/u.test(attributes),
+      needsDecision:
+        kind === 'enum' || (kind === 'struct' && hasPublicFieldsAlone(code, match.index + match[0].length)),
+    };
+  });
+};
+
+const findDecisionBreaches = (name, definition, closedNames) =>
+{
+  const isClosed = closedNames.includes(name);
+
+  if (definition.isMarked && isClosed)
+  {
+    return [
+      formatBreach(
+        'rule 2',
+        definition.place,
+        `${name} is #[non_exhaustive] and stands in ${closedTypesPlace}: take away one of the two`,
+      ),
+    ];
+  }
+
+  if (!definition.isMarked && !isClosed)
+  {
+    return [
+      formatBreach(
+        'rule 2',
+        definition.place,
+        `nothing says whether ${name}, which ${PROGRAM_PACKAGE_NAME} exports, can grow: mark it #[non_exhaustive], ` +
+          `or write it into ${closedTypesPlace} under the reason that closes it`,
+      ),
+    ];
+  }
+
+  return [];
+};
+
+// closedNamesByReason has the form of closedTypes.
+export const findGrowthBreaches = (files, closedNamesByReason) =>
+{
+  const rootPath = `packages/${PROGRAM_PACKAGE_NAME}/src/lib.rt`;
+  const root = files.find((file) => file.path === rootPath);
+
+  if (root === undefined)
+  {
+    return [];
+  }
+
+  const rootCode = blankCommentsAndLiterals(root.text);
+  const exportedNames = parseExports(PROGRAM_PACKAGE_NAME, rootCode);
+  const packageNames = new Set(exportedNames.map((entry) => entry.packageName));
+  const definitionsByPackage = new Map(
+    Array.from(packageNames, (packageName) => [
+      packageName,
+      files
+        .filter((file) => file.path.startsWith(`packages/${packageName}/src/`) && file.path.endsWith('.rt'))
+        .flatMap((file) => parseDefinitions(file.path, blankCommentsAndLiterals(file.text))),
+    ]),
+  );
+  const exports = exportedNames.map((entry) => ({
+    ...entry,
+    definitions: definitionsByPackage
+      .get(entry.packageName)
+      .filter((definition) => definition.name === entry.definedName),
+  }));
+  const closedNames = Object.values(closedNamesByReason).flat();
+  const decidedNames = exports
+    .filter((entry) => entry.definitions.some((definition) => definition.needsDecision))
+    .map((entry) => entry.name);
+
+  return [
+    ...exports.flatMap((entry) =>
+      entry.definitions.length === 0
+        ? [
+            formatBreach(
+              'rule 2',
+              formatPlace(rootPath, rootCode, entry.index),
+              `no file of ${entry.packageName} defines ${entry.definedName}: export it from the package that does`,
+            ),
+          ]
+        : entry.definitions
+            .filter((definition) => definition.needsDecision)
+            .flatMap((definition) => findDecisionBreaches(entry.name, definition, closedNames)),
+    ),
+    ...closedNames
+      .filter((name) => !decidedNames.includes(name))
+      .map((name) =>
+        formatBreach(
+          'rule 2',
+          'scripts/rules/package-rules.mjs',
+          `closedTypes names ${name}, but ${PROGRAM_PACKAGE_NAME} exports no enum and no struct of public fields ` +
+            'alone by that name: take it out',
+        ),
+      ),
+  ];
+};
+
 // The packages whose README shows only code that their tests run.
 const testedReadmePackageNames = ['sqlite'];
 
@@ -643,6 +834,7 @@ const findPackageBreaches = (params) =>
     ...rootBreaches,
     ...findManifestBreaches(manifestPath, params.manifest),
     ...findTableBreaches(params.packageName, params.manifest, params.tableRows),
+    ...(params.packageName === PROGRAM_PACKAGE_NAME ? findGrowthBreaches(params.files, closedTypes) : []),
   ];
 };
 

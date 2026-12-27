@@ -89,7 +89,7 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   `Attendance`, `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`;
   the two errors have `Display`.
 - `VfsError::with_errno(operation, kind, errno: i32)` and `VfsError::without_errno(operation, kind)`: the error that a
-  file system of a program gives. It and its two enums can grow, so a `match` over one of these needs an arm `_`.
+  file system of a program gives.
 - `VfsErrorKind::is_refusal(self) -> bool`: whether the user has not the rights that the call takes, which is
   `PermissionDenied` or `ReadOnly`, a file system without writes.
 
