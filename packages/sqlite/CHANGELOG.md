@@ -115,6 +115,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
 - let the public types grow without breaking a program
   - `Column`, `ColumnFault`, `CommitError`, `DatabasePlace`, `Flag`, `ParameterList`, `RowChange`, and `TraceEvent` are
     `#[non_exhaustive]`, with those of the packages below that a program is given: a `match` over such an enum needs an
-    arm for the rest, and a pattern of such a struct ends with `..`. "Types that can grow" of the README names them, and
-    says why the others stay open.
-  - `ColumnConstraint`, which `IndexQuestion::constraints_on` gives, is exported.
+    arm for the rest, and a pattern of such a struct ends with `..`. "Types that can grow" of the README gives the rule,
+    and says why the others are closed.
+  - `Flag::ALL` is a `&'static [Flag]`, which was an array of 26, so that one more flag breaks no program. A `for` over
+    it gives a `&Flag`.
+  - `ColumnConstraint`, which `IndexQuestion::constraints_on` gives, and `StatementMemory`, which `FunctionContext::new`
+    takes, are exported.

@@ -120,11 +120,10 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     keeps rows in memory, such as one of FTS5, writes out each of them by itself.
   - The new `ProgramBuilder::allow_abort` says that a program can fail by itself where no instruction of it shows that.
 - let what a function and a module are given grow without breaking them
-  - `CallError`, `ColumnConstraint`, `ConstructorCall`, `Counters`, `FilterCall`, `FunctionCall`, `FunctionContext`,
-    `IndexConstraint`, `IndexQuestion`, `OrderTerm`, and `StatementCounters` are `#[non_exhaustive]`, so a pattern of
-    one ends with `..`. What a test makes of them comes of the new `ConstructorCall::new`, `FilterCall::new`,
-    `FunctionCall::new`, `IndexConstraint::new`, `IndexQuestion::new`, and `OrderTerm::new`, and the counters of their
-    `Default`.
+  - `ColumnConstraint`, `ConstructorCall`, `Counters`, `FilterCall`, `FunctionCall`, `IndexConstraint`, `IndexQuestion`,
+    `OrderTerm`, and `StatementCounters` are `#[non_exhaustive]`, so a pattern of one ends with `..`. What a test makes
+    of them comes of the new `ConstructorCall::new`, `FilterCall::new`, `FunctionCall::new`, `IndexConstraint::new`,
+    `IndexQuestion::new`, and `OrderTerm::new`, and the counters of their `Default`.
   - `ConstraintOperator`, `ConstraintSubject`, `DeclarationError`, and `RowsWanted` are `#[non_exhaustive]` too, so a
     `match` over one needs an arm for the rest.
 

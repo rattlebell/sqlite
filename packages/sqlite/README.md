@@ -1140,35 +1140,19 @@ A later version can add to a type that is `#[non_exhaustive]`, and the program s
 enum needs an arm `_`, and a pattern of such a struct ends with `..`. A case that is there keeps its fields: what has
 more to say comes as a new case.
 
-- **What went wrong, and what a program names**: `ErrorKind`, `ConstraintKind`, `VmError`, `ColumnFault`, `FormatError`,
-  `VfsErrorKind`, `VfsOperation`, `DefinitionError`, `DeclarationError`, `Flag`, `DatabasePlace`, and `ParameterList`.
-- **What a module or an authorizer is asked about**: `Action`, `ConstraintSubject`, `ConstraintOperator`, and
-  `RowsWanted`. An authorizer had best deny an `Action` that it does not know, and a module leaves a constraint that
-  it does not know to the statement.
-- **What a program is given**: `Column`, `RowChange`, `TraceEvent`, `CommitError`, `Access`, `CacheCounters`,
-  `CopyProgress`, `StatementCounters`, `Counters`, `IndexQuestion`, `IndexConstraint`, `ColumnConstraint`, `OrderTerm`,
-  `FunctionContext`, `FunctionCall`, `ConstructorCall`, and `FilterCall`. Its fields can be read. Those that a test of a
-  function or of a module needs have a `new`, and the counters a `Default`.
-- **The errors that a program makes too**: a file system makes a `VfsError` by `VfsError::with_errno` or
-  `VfsError::without_errno`, and a function a `CallError` by `CallError::failed` or `CallError::new`.
+- **These can grow**: errors, such as `ErrorKind`; what a program names, such as `Flag`, or is asked about, such as
+  `Action`; and what it is given, such as `RowChange`. An authorizer had best deny an `Action` that it does not know,
+  and a module leaves a constraint that it does not know to the statement.
+- **What a program is given** has fields to read. What a test of a function or of a module needs has a `new`, such as
+  `FunctionCall`, or a `Default`, such as `Counters`.
+- **An error that a program makes** comes of a function too: `VfsError::with_errno` and `VfsError::without_errno` for a
+  file system, `CallError::failed` and `CallError::new` for a function or a module.
+- **The others are closed: one more case or field in them is a breaking change.** They are what a program fills in, such
+  as `Settings`, since the attribute would forbid `..Settings::default()`; what the format of the file fixes, such as
+  `Value`, or the interface of SQLite, such as `JournalMode`; and what a function, a module, or a file system has to
+  answer, such as `OpenMode`, where the build shall ask for a new case.
 
-The others stay open, and one more case or field in them is a breaking change:
-
-- **What a program fills in** is written as a struct, whole or with `..Default::default()`, which the attribute would
-  forbid: `Settings`, `Limits`, `TransactionOptions`, `BlobPlace`, `NewDatabase`, `LikeShape`, `FunctionProperties`,
-  `SubtypedValue`, `IndexPlan`, `PlannedArgument`, `ColumnDeclaration`, `KeyTerm`, `TableOverload`, and `TextSettings`.
-- **The format of the file** closes `Value`, `ValueRef`, `TextEncoding`, `AutoVacuum`, `SortDirection`, and
-  `ObjectKind`.
-- **The interface of SQLite** closes these, and a program chooses among their cases or answers each of them:
-  `JournalMode`, `LockingMode`, `Synchronous`, `SecureDelete`, `TemporaryStorage`, `TransactionMode`,
-  `TransactionOperation`, `SavepointOperation`, `Authorization`, `ConflictResolution`, `Trust`, `Comparison`,
-  `Affinity`, `RowChangeKind`, `TableChange`, `Step`, and `BlobAccess`.
-- **What a function or a module says of itself, and what a file system is asked for**, needs an answer for each case,
-  and the build shall ask for a new one: `ArgumentCount`, `Stability`, `SchemaPlace`, `InlineFunction`,
-  `AggregateShortcut`, `FixedFrame`, `FrameRow`, `OffsetRow`, `Implementation`, `AccumulatorFunction`, `Creation`,
-  `KeyDeclaration`, `ColumnUse`, `RowUse`, `Collation`, `OpenMode`, `SyncMode`, and `LockKind`.
-
-A type without a public field or case, such as `BrokenConstraint`, can grow by itself.
+A struct with a private field, such as `BrokenConstraint`, can grow by itself.
 
 ## License
 
