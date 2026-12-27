@@ -40,7 +40,7 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
   - `Btree::has_entries` answers it for `clear_tree`, and `Btree::can_vacuum` for `incremental_vacuum`.
 - tell the auto-vacuum of an empty database (#94)
   - `Btree::auto_vacuum` gives the mode of the header, while a database is empty the one it gets with the first write.
-- give up a lock that was kept without another transaction
+- give up a lock that was kept without another transaction (#99)
   - `Btree::release_lock` passes to the pager.
 
 ### Fixes

@@ -82,7 +82,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `CacheCounters` has `+=`, for a connection that tells of all its databases together.
 - open a database that begins as bytes (#77)
   - `Pager::open_image` opens it over a file that no path names, out of WAL mode where its header names that.
-- give up a lock that was kept without another transaction
+- give up a lock that was kept without another transaction (#99)
   - `Pager::release_lock` does it once `PagerSettings::keeps_lock` is off. It reads nothing and waits for nobody.
 
 ## 0.1.0
