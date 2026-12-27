@@ -154,9 +154,9 @@ const writeUpdate = (random, target) =>
 const writeUpdateFrom = (random, { scope, table, pickJoined }) =>
 {
   const { encoding, statement, writeInnerQuery } = scope;
-  const source = { encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery };
-  const updated = buildSource(random, { ...source, table: table, alias: 's1' });
-  const joined = pickJoined(random, source);
+  const shared = { encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery };
+  const updated = buildSource(random, { ...shared, table: table, alias: 's1' });
+  const joined = pickJoined(random, shared);
   const both = mergeScopes(random, [updated.scope, joined.scope]);
   const assignments = writeAssignments(random, { scope: both, table: table });
   const sides = [joined, updated].map((source) => writeSearched(random, source.scope));

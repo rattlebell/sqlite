@@ -1,4 +1,6 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack, withCounters } from '../../planner/change-topics.mjs';
+import {
+  LOG, clauses, createChangeCases, noteBy, queriedTables, takeBack, withCounters,
+} from '../../planner/change-topics.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // UPDATE and DELETE of a view with INSTEAD OF triggers, on both sides: which rows of the view the triggers see, what
@@ -11,12 +13,6 @@ const passOn = [
   `CREATE TRIGGER updates INSTEAD OF UPDATE ON v
     BEGIN UPDATE t SET a = new.a, b = new.b, c = new.c WHERE a = old.a; END`,
   'CREATE TRIGGER deletes INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = old.a; END',
-];
-
-const source = [
-  'CREATE TABLE u(x INT, y TEXT, z)',
-  "INSERT INTO u VALUES (1, 'one', 10), (2, 'two', 20), (2, 'again', NULL), (4, '4', 40)",
-  'CREATE INDEX by_x ON u(x)',
 ];
 
 // Statements over a view v(a, b, c), whose rows have the keys 1 to 4 in a.
@@ -96,7 +92,7 @@ const viewTopics = views.map(({ name, view }) => ({
   setup: [
     'CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c TEXT)',
     'INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 30.5, 3), (4, NULL, 4)',
-    ...source, `CREATE VIEW v(a, b, c) AS ${view}`, LOG, ...passOn,
+    ...queriedTables, `CREATE VIEW v(a, b, c) AS ${view}`, LOG, ...passOn,
   ],
   tables: ['t', 'log'],
   statements: takeBack(listChanges()),
@@ -109,7 +105,7 @@ const topics = [
     setup: [
       'CREATE TABLE t(a INT, b, c, PRIMARY KEY (b, a)) WITHOUT ROWID',
       'INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 30.5, 3), (4, 40, 4)',
-      ...source, 'CREATE VIEW v AS SELECT * FROM t', LOG, ...passOn,
+      ...queriedTables, 'CREATE VIEW v AS SELECT * FROM t', LOG, ...passOn,
     ],
     tables: ['t', 'log'],
     statements: takeBack(listChanges()),
@@ -122,7 +118,7 @@ const topics = [
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c TEXT)',
       'INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 30.5, 3), (4, NULL, 4)',
-      ...source, 'CREATE VIEW v AS SELECT * FROM t', LOG, ...passOn,
+      ...queriedTables, 'CREATE VIEW v AS SELECT * FROM t', LOG, ...passOn,
     ],
     tables: ['t', 'log'],
     statements: takeBack([
