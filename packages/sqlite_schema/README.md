@@ -462,11 +462,12 @@ limit. Beside them:
   `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`, for one within an argument of another aggregate, and for
   any of these faults in the ON of an outer join that is an inner one because of WHERE, or in the arguments of a function
   behind such a join, as in `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1` and in
-  `SELECT 1 FROM t RIGHT JOIN json_each(1 OR (1, 2)) WHERE t.a = 1`. The other way round, two faults are taken here
+  `SELECT 1 FROM t RIGHT JOIN json_each(1 OR (1, 2)) WHERE t.a = 1`. The other way round, three faults are taken here
   where SQLite computes both sides and refuses them: one that an alias brings along with such a constant into an argument
-  of a function behind a LEFT, RIGHT, or FULL JOIN, as in `SELECT 1 OR (1, 2) AS n FROM t LEFT JOIN json_each(n)`, and
-  one beside an alias of 0 where the whole of a WHERE or of an ON is an AND, as in
-  `SELECT 0 AS n FROM t WHERE n AND (1, 2)`.
+  of a function behind a LEFT, RIGHT, or FULL JOIN, as in `SELECT 1 OR (1, 2) AS n FROM t LEFT JOIN json_each(n)`, one
+  beside an alias of 0 where the whole of a WHERE or of an ON is an AND, as in
+  `SELECT 0 AS n FROM t WHERE n AND (1, 2)`, and one within a window that an ORDER BY names by its column, as in
+  `SELECT b FROM t ORDER BY (SELECT min(0 AND count(t.a)) OVER () ORDER BY 1)`.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
@@ -516,10 +517,10 @@ limit. Beside them:
   `SELECT nosuch FROM t` and `UPDATE t SET b = nosuch FROM u`. Neither has a row here or there.
 - **The rowid of a virtual table whose UPDATE the authorizer ignores** stays as it is, like that of any other table.
   SQLite changes it all the same.
-- **A compound that a COLLATE orders, in a trigger and within ON**, is ordered outside as anywhere else, as in
-  `SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE nocase`. SQLite writes no query around it there, merges its queries by
-  that collation, and loses one of these two rows. What stands in LIMIT reads the common tables of the compound there,
-  as in SQLite, and nowhere else.
+- **A compound that a COLLATE orders, in a trigger, within ON, and behind WINDOW**, is ordered outside as anywhere else,
+  as in `SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE nocase`. SQLite writes no query around it there, merges its
+  queries by that collation, and loses one of these two rows. What stands in LIMIT reads the common tables of the
+  compound in a trigger and within ON, as in SQLite, and nowhere else.
 - **The depth of nested queries.** SQLite measures only in part how high the expressions are in a row value, in a FILTER,
   in a window, and in the ORDER BY of the arguments of an aggregate. Where a few hundred views or aliases nest there with
   more around them, some are `TreeTooDeep` that it takes. Its measure itself is matched for row values alone, so in the

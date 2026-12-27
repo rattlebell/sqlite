@@ -14,6 +14,10 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
     NOT EXISTS`, since SQLite refuses it only where the trigger is not there yet. Whoever knows the schema refuses it
     then, with `ParseErrorKind::ReturningInTrigger`. Without IF NOT EXISTS, and in a stored text, `parse` refuses it as
     before.
+- tell a planner what functions over windows need (#107)
+  - `FrameExclusion` has the new variant `Unwritten` for a frame without an EXCLUDE, which was `NoOthers`. That one is
+    the `EXCLUDE NO OTHERS` that is written there, which the printed text keeps now. To SQLite the two are different
+    windows.
 
 ### Features
 
