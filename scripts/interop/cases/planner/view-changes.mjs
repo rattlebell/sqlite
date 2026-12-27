@@ -70,6 +70,8 @@ const listChanges = () =>
     'UPDATE v SET b = max(y) FROM u WHERE x = v.a AND 0',
     'UPDATE v SET b = y FROM u WHERE 0',
     'UPDATE v SET (b, c) = (VALUES (y, z), (3, 4)) FROM u WHERE x = v.a',
+    'UPDATE v SET (a, b, c) = (SELECT x + 10, y, z) FROM u WHERE x = v.a',
+    'UPDATE v SET b = 1, (c, a) = (SELECT max(o.b), x FROM t AS o WHERE o.a < x) FROM u WHERE x = v.a',
   ];
 };
 
@@ -82,7 +84,11 @@ const views = [
   { name: 'with aggregates', view: 'SELECT a, max(b) AS b, count(*) AS c FROM t GROUP BY a' },
   { name: 'over a join', view: 'SELECT t.a, y AS b, c FROM t LEFT JOIN u ON x = t.a' },
   { name: 'of two queries', view: 'SELECT a, b, c FROM t WHERE a > 2 UNION ALL SELECT a, b, c FROM t WHERE a < 3' },
-  { name: 'of two queries without duplicates', view: 'SELECT a, b, c FROM t UNION SELECT a, c, b FROM t' },
+  {
+    name: 'of three queries',
+    view: 'SELECT a, b, c FROM t WHERE a > 3 UNION ALL SELECT a, b, c FROM t WHERE a < 2 UNION ALL SELECT 3, 4, 5',
+  },
+  { name: 'of two queries without duplicates',view: 'SELECT a, b, c FROM t UNION SELECT a, c, b FROM t' },
   { name: 'with a common table', view: 'WITH w AS (SELECT * FROM t) SELECT a, b, (SELECT max(c) FROM w) AS c FROM w' },
   { name: 'over a query', view: 'SELECT * FROM (SELECT a, b + 0 AS b, c FROM t ORDER BY c LIMIT 3)' },
 ];

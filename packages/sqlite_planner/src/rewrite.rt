@@ -1,6 +1,125 @@
 #![dialect(Rust)]
 
-//! What becomes of a query before its loops are chosen. It says the same in a form that they can do more with.
+//! What becomes of a query before its loops are chosen. It says the same in a form that they can do more with. None of
+//! the rewrites knows what a way to the rows costs: each one goes by the text of the query alone, as in SQLite, and
+//! this file holds the order of `sqlite3Select` in `select.c`, in which they come. `tag-select-0200` and what follows.
 
-pub(crate) mod join_strength;
+pub(crate) mod around;
+pub(crate) mod flatten;
+mod join_strength;
+mod omit_order;
+pub(crate) mod open_query;
 pub(crate) mod windows;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundCommonTable, BoundSelect, BoundSourceKind, CommonTableId, Numbering, QueryId, QueryOrigin,
+};
+
+use crate::error::PlanError;
+use crate::expression::allowance::Allowance;
+use crate::expression::known_rows::KnownRows;
+use crate::rewrite::around::{ordered_outside, NumbersOutside};
+use crate::rewrite::flatten::conditions::{is_aggregate_query, is_computed_less_apart, is_materialized};
+use crate::rewrite::flatten::flatten;
+use crate::rewrite::join_strength::strengthen_join;
+use crate::rewrite::omit_order::is_order_unseen;
+use crate::rewrite::open_query::OpenQuery;
+
+/// What the rewrites of a query know of its statement, and what they add to that.
+pub(crate) struct Rewriting<'s> {
+    pub(crate) numbering: &'s mut Numbering,
+    pub(crate) known_rows: &'s mut KnownRows,
+    /// Those of the statement.
+    pub(crate) common_tables: &'s [BoundCommonTable],
+    pub(crate) numbers_outside: &'s mut NumbersOutside,
+    /// The queries within expressions that went up out of a view, by `BoundCore::original`.
+    pub(crate) raised_from_views: &'s mut BTreeSet<QueryId>,
+    /// Whether the query stands in that of a view.
+    pub(crate) is_in_view: bool,
+    /// Whether queries behind FROM may go up. Otherwise the joins alone are looked at.
+    pub(crate) raises_queries: bool,
+    pub(crate) limits: &'s mut RewriteLimits,
+    /// The common tables that copies of the rewrites read, each as often as they do.
+    pub(crate) copied_reads: Vec<CommonTableId>,
+}
+
+/// How much the rewrites of a whole statement may still add to it.
+pub(crate) struct RewriteLimits {
+    /// The expressions that they copy, and those that they go past.
+    pub(crate) copies: Allowance,
+    /// How many queries the statement has by now, with those of its views and with the copies. `nSelect` of `Parse` in
+    /// `sqliteInt.h`, which counts some of them more than once.
+    pub(crate) query_count: u32,
+    /// How many levels the expressions of the query at hand can grow by, before the statement nests deeper than it may.
+    pub(crate) spare_levels: u32,
+}
+
+/// Rewrites a query. It becomes one other query, or several ones that are a compound with UNION ALL between them, each
+/// of which is to be rewritten again on its own. The last one has the ORDER BY and the LIMIT of the compound then.
+///
+/// It ends, since the first rewrite of a source leaves less queries behind each other's FROM than there were.
+///
+/// `windows` comes before all of it, on the query as the statement has it. The query within one with a window, its only
+/// source then, stays as it is, and so does its ORDER BY. It is rewritten on its own.
+pub(crate) fn rewrite(mut open: OpenQuery, rewriting: &mut Rewriting<'_>) -> Result<Vec<OpenQuery>, PlanError> {
+    rewriting.known_rows.take_in_sources(&open.query.sources, &open.optional.elsewhere);
+    if open.window.is_some() {
+        return Ok(vec![open]);
+    }
+    let mut place = 0;
+    while place < open.query.sources.len() {
+        strengthen_join(&mut open, place, rewriting.known_rows)?;
+        let raised = if rewriting.raises_queries { raise_query(&mut open, place, rewriting)? } else { None };
+        match raised.map(<[OpenQuery; 1]>::try_from) {
+            None => place += 1,
+            Some(Ok([raised])) => {
+                open = raised;
+                // SQLite looks at all sources anew.
+                place = 0;
+            }
+            Some(Err(queries)) => return Ok(queries),
+        }
+    }
+    open.note_named_columns();
+    open.leave_out_unread();
+    Ok(vec![open])
+}
+
+/// What the query of the source at a place makes of `open` where it goes up, or `None` where it stays, without its
+/// ORDER BY if nobody sees that.
+fn raise_query(
+    open: &mut OpenQuery,
+    place: usize,
+    rewriting: &mut Rewriting<'_>,
+) -> Result<Option<Vec<OpenQuery>>, PlanError> {
+    let Some(source) = open.query.sources.get(place) else { return Ok(None) };
+    let BoundSourceKind::Query { query, is_correlated, origin } = &source.kind else { return Ok(None) };
+    // (28) in `flatten`, and what holds for the rewrites of a query behind FROM altogether.
+    let is_apart = is_materialized(rewriting.common_tables, origin);
+    // The query that orders a compound outside gathers nothing.
+    let is_aggregate = !query.is_ordered_outside() && is_aggregate_query(query.last_core());
+    if open.origins.routines.contains(&source.id) || is_apart || is_aggregate {
+        return Ok(None);
+    }
+    let mut changed: Option<BoundSelect> = None;
+    if query.is_ordered_outside() {
+        let is_in_view = rewriting.is_in_view
+            || matches!(origin, QueryOrigin::View { .. })
+            || open.origins.of_views.contains(&source.id);
+        let numbers_outside = is_in_view.then_some(&mut *rewriting.numbers_outside);
+        changed = Some(ordered_outside(query, rewriting.numbering, numbers_outside)?);
+    }
+    if !query.order_by.is_empty() && is_order_unseen(open, changed.as_ref().unwrap_or(query)) {
+        changed.get_or_insert_with(|| BoundSelect::clone(query)).order_by.clear();
+    }
+    let query = changed.map_or_else(|| Arc::clone(query), Arc::new);
+    let kind =
+        BoundSourceKind::Query { query: Arc::clone(&query), is_correlated: *is_correlated, origin: origin.clone() };
+    if let Some(source) = open.query.sources.get_mut(place) {
+        source.kind = kind;
+    }
+    if is_computed_less_apart(open, place, &query) { Ok(None) } else { flatten(open, place, rewriting) }
+}

@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    keeps_left, keeps_right, last_right, may_lack_row, BoundExpression, BoundSelect, BoundSource, BoundSourceKind,
-    BoundTable, ColumnIndex, IndexChoice, Numbering, SortOrder, SourceId, SourceName,
+    keeps_left, keeps_right, last_right, BoundExpression, BoundSelect, BoundSource, BoundSourceKind, BoundTable,
+    ColumnIndex, IndexChoice, Numbering, SortOrder, SourceId, SourceName, TreePart,
 };
 use rattlebell__sqlite_syntax::JoinKind;
 use rattlebell__sqlite_vm::VirtualTable;
@@ -37,6 +37,7 @@ pub(crate) use crate::access::virtual_table::table_of;
 use crate::cost::estimate::LogEstimate;
 use crate::environment::PlanEnvironment;
 use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::condition::{Condition, OptionalRows};
 use crate::expression::inner_query::QueryCopies;
 use crate::expression::known_rows::KnownRows;
 use crate::expression::parameters::BoundParameters;
@@ -59,12 +60,12 @@ const MOST_LOOKED_AT_TERMS: usize = 1_000_000;
 pub(crate) struct LoopQuestion<'q> {
     /// The sources, in the order of the statement.
     pub(crate) sources: &'q [BoundSource],
-    /// The same sources with the joins as they are written, before `strengthen_joins`.
-    pub(crate) written_sources: &'q [BoundSource],
+    /// Those that count as ones without a row.
+    pub(crate) optional: &'q OptionalRows,
     /// What the queries among the sources give, each by its source.
     pub(crate) derived: &'q BTreeMap<SourceId, DerivedRows>,
-    /// The condition of WHERE.
-    pub(crate) filter: Option<&'q BoundExpression>,
+    /// The conditions of WHERE and of each ON.
+    pub(crate) conditions: &'q [Condition],
     /// The conditions of HAVING that are the same for all rows of a group, so that they hold for each of them. They
     /// count behind WHERE and each ON.
     pub(crate) group_conditions: &'q [BoundExpression],
@@ -79,6 +80,16 @@ pub(crate) struct LoopQuestion<'q> {
     pub(crate) reruns_after_write: bool,
 }
 
+/// What a query has though nobody reads it. Nothing is computed for that, but SQLite takes the query for one that reads
+/// the columns in it.
+#[derive(Clone, Default)]
+pub(crate) struct UnreadParts<'q> {
+    /// The terms of an ORDER BY whose order nobody sees.
+    pub(crate) order_by: Vec<WantedTerm<'q>>,
+    /// What stands right below results that are NULL now.
+    pub(crate) of_results: Vec<TreePart<'q>>,
+}
+
 /// What the rows are for.
 #[derive(Clone)]
 pub(crate) enum LoopPurpose<'q> {
@@ -88,6 +99,7 @@ pub(crate) enum LoopPurpose<'q> {
         /// The order that is wanted.
         order_by: Vec<WantedTerm<'q>>,
         order_use: OrderUse,
+        unread: UnreadParts<'q>,
         /// Whether it helps that rows which only have to come together are in the whole order too.
         /// `WHERE_SORTBYGROUP` in `sqliteInt.h`.
         wants_sorted: bool,
@@ -148,8 +160,9 @@ impl QueryStage for BoundSelect {
 pub(crate) struct WantedTerm<'q> {
     pub(crate) value: &'q BoundExpression,
     pub(crate) order: &'q SortOrder,
-    /// Whether it is the argument of a function over the rows. SQLite does not see there which source a column is of.
-    /// `TK_AGG_COLUMN` in `sqlite3WhereExprUsageNN` in `whereexpr.c`.
+    /// Whether it is the argument of a function over the rows. SQLite does not see there which source a column is of,
+    /// but it does of a value that counts only where its row is there. `TK_AGG_COLUMN` and `TK_IF_NULL_ROW` in
+    /// `sqlite3WhereExprUsageNN` in `whereexpr.c`.
     pub(crate) is_argument: bool,
 }
 
@@ -165,13 +178,9 @@ pub(crate) struct TableSource<'q> {
     pub(crate) named_columns: &'q [ColumnIndex],
     /// How it is joined to the sources before it.
     pub(crate) join: JoinKind,
-    /// The conditions of that join.
-    pub(crate) conditions: &'q [BoundExpression],
     /// Whether a RIGHT or a FULL JOIN stands behind it, whose rows without a match leave it without one. `JT_LTORJ` in
     /// `sqliteInt.h`.
     pub(crate) is_left_of_right: bool,
-    /// Where SQLite takes each of its columns for one that can be NULL.
-    pub(crate) optional: OptionalRow,
 }
 
 /// What gives the rows of a table.
@@ -183,15 +192,6 @@ pub(crate) enum RowProvider<'q> {
     Virtual { handle: &'q Arc<VirtualTable>, arguments: &'q [BoundExpression] },
     /// A query behind FROM.
     Derived(&'q DerivedRows),
-}
-
-/// In which conditions the row of a source counts as one that can be missing. SQLite marks the names of its columns
-/// for that by the joins as they are written, and takes the marks back only where it makes a LEFT JOIN an inner one,
-/// and only from WHERE and from each ON. `EP_CanBeNull` in `sqliteInt.h`.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct OptionalRow {
-    pub(crate) is_in_filter: bool,
-    pub(crate) is_in_groups: bool,
 }
 
 impl TableSource<'_> {
@@ -254,6 +254,7 @@ impl<'q> LoopPurpose<'q> {
             results: &[],
             order_by: Vec::new(),
             order_use: OrderUse::Sorting,
+            unread: UnreadParts::default(),
             wants_sorted: false,
             distinct: None,
             limit: None,
@@ -302,12 +303,13 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
     }
     let tables = question.sources.iter().map(|source| table_of_source(source, question.derived));
     let tables = tables.collect::<Result<Vec<_>, _>>()?;
-    let sources = table_sources(question.sources, &tables, question.written_sources);
+    let sources = table_sources(question.sources, &tables);
     let room_for_terms = Cell::new(MOST_LOOKED_AT_TERMS);
-    let conditions = conditions_of(question.filter, &sources, question.group_conditions);
+    let conditions = conditions_of(question.conditions, &sources, question.group_conditions);
     let context = TermContext {
         sources: &sources,
-        written_sources: question.written_sources,
+        bound_sources: question.sources,
+        optional: question.optional,
         parameters: question.parameters,
         room_for_terms: &room_for_terms,
         side_depth: 0,
@@ -364,29 +366,20 @@ fn table_of_source<'q>(
     }
 }
 
-/// The sources with what the joins around each of them mean for it, those that count and those that are written.
+/// The sources with what the joins around each of them mean for it.
 fn table_sources<'q>(
     sources: &'q [BoundSource],
     tables: &'q [(Cow<'q, Arc<BoundTable>>, RowProvider<'q>)],
-    written: &'q [BoundSource],
 ) -> Vec<TableSource<'q>> {
     let last_right = last_right(sources.iter().map(|source| source.join));
-    let known = sources.iter().zip(tables).enumerate().map(|(place, (source, (table, provider)))| {
-        let BoundSource { id, name, join, conditions, named_columns, .. } = source;
-        let is_in_groups = may_lack_row(written.iter().map(|source| source.join), place);
-        let is_written_left = written.get(place).is_some_and(|source| keeps_left(source.join));
-        let is_made_inner = is_written_left && *join == JoinKind::Inner;
-        TableSource {
-            id: *id,
-            name,
-            table: &**table,
-            provider: *provider,
-            named_columns,
-            join: *join,
-            conditions,
-            is_left_of_right: last_right.is_some_and(|right| place < right),
-            optional: OptionalRow { is_in_filter: is_in_groups && !is_made_inner, is_in_groups },
-        }
+    let known = sources.iter().zip(tables).enumerate().map(|(place, (source, (table, provider)))| TableSource {
+        id: source.id,
+        name: &source.name,
+        table: &**table,
+        provider: *provider,
+        named_columns: &source.named_columns,
+        join: source.join,
+        is_left_of_right: last_right.is_some_and(|right| place < right),
     });
     known.collect()
 }

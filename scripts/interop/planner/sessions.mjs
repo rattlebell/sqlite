@@ -73,9 +73,8 @@ export const openSamplingSession = (bench, commandSet) =>
 const settings = [
   // The constants of equalities in the other terms, and EXISTS as a join.
   '.testctrl optimizations -PropagateConst -ExistsToJoin',
-  // Of queries in each other: that one goes up into the query around it, that it gets conditions from there, and that
-  // its ORDER BY goes where nobody sees the order.
-  '.testctrl optimizations -QueryFlattener -PushDown -OmitOrderBy',
+  // That a query behind FROM gets conditions from the one around it.
+  '.testctrl optimizations -PushDown',
   // Of a query behind FROM: that it computes no result that nobody reads, and that the count of its rows is one of a
   // table.
   '.testctrl optimizations -NullUnusedCols -CountOfView',

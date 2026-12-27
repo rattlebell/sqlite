@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+//! The queries that SQLite puts around another one, `SELECT * FROM (…)`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    numbered_column, BoundCollation, BoundColumn, BoundCore, BoundExpression, BoundExpressionKind, BoundQuery,
+    BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, ColumnIndex, ExpressionCollation, Numbering,
+    OrderedValue, QueryId, QueryOrigin, ResultOrder, RowField, RowReference, SourceName, TreePart, TreePartMut,
+    WalkStep,
+};
+use rattlebell__sqlite_syntax::Text;
+
+use crate::error::{PlanError, PlanErrorKind};
+
+/// The numbers that EXPLAIN QUERY PLAN has for the queries which order a compound outside in a view, by the number of
+/// the last query of the compound, which all copies of it share.
+pub(crate) type NumbersOutside = BTreeMap<QueryId, QueryId>;
+
+/// `SELECT * FROM (…)` around a compound that is ordered by a COLLATE. `numbers_outside` are there for one that stands
+/// in a view. `convertCompoundSelectToSubquery` in `select.c`.
+pub(crate) fn ordered_outside(
+    query: &BoundSelect,
+    numbering: &mut Numbering,
+    numbers_outside: Option<&mut NumbersOutside>,
+) -> Result<BoundSelect, PlanError> {
+    let mut compound = BoundSelect { order_by: Vec::new(), limit: None, ..query.clone() };
+    for (column, name) in compound.columns.iter_mut().zip(compound.names_inside.take().unwrap_or_default()) {
+        column.name = name;
+    }
+    let columns = query.columns.clone();
+    let mut around = read_through(compound, SourceName::default(), numbering)?;
+    // SQLite makes one a copy of the last query of the other, so that both have one number, but in a view it gives each
+    // a new one.
+    let last = query.last_core();
+    around.gives_other_rows = matches!(last, BoundCore::Query(last) if last.gives_other_rows);
+    around.original = match numbers_outside {
+        Some(numbers) => *numbers.entry(last.original()).or_insert(around.id),
+        None => last.original(),
+    };
+    let first = BoundCore::Query(Arc::new(around));
+    let (order_by, limit) = (order_outside(query), query.limit.clone());
+    Ok(BoundSelect { order_by, limit, ..BoundSelect::of_core(columns, first) })
+}
+
+/// Puts those queries around the compounds in an expression that leaves the view it is written in. Nobody would know
+/// later on that they have the numbers of a view.
+pub(crate) fn order_compounds_outside(
+    expression: &mut BoundExpression,
+    numbering: &mut Numbering,
+    numbers_outside: &mut NumbersOutside,
+) -> Result<(), PlanError> {
+    let is_ordered_outside = |part: TreePart<'_>| match part {
+        TreePart::Query(query) => query.is_ordered_outside(),
+        TreePart::Expression(_) => false,
+    };
+    if !expression.descent().any(|(part, _)| is_ordered_outside(part)) {
+        return Ok(());
+    }
+    expression.try_rewrite(|part| {
+        if let TreePartMut::Query(query) = part {
+            if query.is_ordered_outside() {
+                *query = ordered_outside(query, numbering, Some(numbers_outside))?;
+            }
+        }
+        Ok(WalkStep::Into)
+    })
+}
+
+/// The numbers of the queries in an expression, by `BoundCore::original`.
+pub(crate) fn numbers_within(expression: &BoundExpression) -> impl Iterator<Item = QueryId> + '_ {
+    let queries = expression.descent().filter_map(|(part, _)| match part {
+        TreePart::Query(query) => Some(query),
+        TreePart::Expression(_) => None,
+    });
+    queries.flat_map(|query| query.cores().map(BoundCore::original))
+}
+
+/// The ORDER BY of a compound for the query around it. A term by a column that one of the queries gives a collation has
+/// a COLLATE there. `sqlite3ConvertedOrderByColl`.
+fn order_outside(query: &BoundSelect) -> Vec<ResultOrder> {
+    let mut order = query.order_by.clone();
+    for term in &mut order {
+        if let OrderedValue::Result { column, is_collated } = &mut term.value {
+            *is_collated |= query.cores().any(|core| core.collated_result(*column).is_some());
+        }
+    }
+    order
+}
+
+/// Constant rows as SQLite reads them from a routine through a query of their own, whose one source is the routine.
+/// `sqlite3MultiValues` in `insert.c`.
+pub(crate) fn read_routine(
+    core: &BoundCore,
+    numbering: &mut Numbering,
+) -> Result<BoundQuery, PlanError> {
+    let BoundCore::Values { original, rows, .. } = core else { return Err(PlanErrorKind::Inconsistent.into()) };
+    let columns = (0..rows.first().map_or(0, Vec::len)).map(|place| BoundResultColumn {
+        name: numbered_column(place),
+        declared_type: None,
+        affinity: None,
+        collation: None,
+        is_text_with_numbers: false,
+    });
+    let name = format!("{}-ROW VALUES CLAUSE", rows.len()).into_bytes();
+    let name = Text::new(name).ok_or(PlanErrorKind::Inconsistent)?;
+    let values = BoundSelect::of_core(columns.collect(), core.clone());
+    let around = read_through(values, SourceName::of(&name), numbering)?;
+    Ok(BoundQuery { original: *original, ..around })
+}
+
+/// `SELECT *` over a query alone.
+fn read_through(
+    query: BoundSelect,
+    name: SourceName,
+    numbering: &mut Numbering,
+) -> Result<BoundQuery, PlanError> {
+    let (id, source) = (numbering.next_query()?, numbering.next_source()?);
+    let results = query.columns.iter().enumerate().map(|(place, column)| {
+        let field = RowField::Column(ColumnIndex::new(place));
+        let column_of = BoundColumn { row: RowReference::Source(source), field };
+        let collation =
+            column.collation.as_ref().map_or_else(BoundCollation::binary, |own| Arc::clone(&own.collation));
+        BoundExpression {
+            affinity: column.affinity,
+            collation: Some(ExpressionCollation { collation, is_explicit: false }),
+            ..BoundExpression::plain(BoundExpressionKind::Column(column_of))
+        }
+    });
+    let results = results.collect();
+    let named_columns = (0..query.columns.len()).map(ColumnIndex::new).collect();
+    // Without a condition over the rows nobody asks whether they are others for each row around them.
+    let kind =
+        BoundSourceKind::Query { query: Arc::new(query), is_correlated: true, origin: QueryOrigin::Subquery };
+    let source = BoundSource { named_columns, ..BoundSource::new(source, name, kind) };
+    Ok(BoundQuery::of_sources(id, vec![source], results, None))
+}
