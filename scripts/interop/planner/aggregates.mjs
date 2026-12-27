@@ -10,7 +10,7 @@ export const oneArgumentNames = [
 ];
 export const twoArgumentNames = ['group_concat', 'string_agg', 'json_group_object'];
 
-export const writeArgument =(random, scope) =>
+export const writeArgument = (random, scope) =>
 {
   const isSearched = scope.columns.length > 0 && random.pickBelow(3) > 0;
 
