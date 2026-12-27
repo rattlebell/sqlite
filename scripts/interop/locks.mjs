@@ -1,6 +1,6 @@
 import { DATABASE_NAME } from './bench.mjs';
 import { createNotes } from './notes.mjs';
-import { buildSides, BUSY, createSqliteParty, DONE, expectOutcome } from './parties.mjs';
+import { BUSY, createSideCases, createSqliteParty, DONE, expectOutcome } from './parties.mjs';
 
 // Two parties over one file with notes and its rollback journal, one of them sqlite3, and what each lock of the one lets
 // the other do. scripts/interop/shared-logs.mjs has the same for WAL mode.
@@ -11,9 +11,9 @@ const commitHeldChange = async (holder, other) =>
   await expectOutcome(other.read(), '1', `what ${other.name} reads after the commit`);
 };
 
-// What section 3 of lockingv3.html says each lock lets another program do.
+// What section 3 of lockingv3.html says each lock lets another program do, by the words that the name of its case has.
 const lockChecks = {
-  shared: async (holder, other) =>
+  'holds shared': async (holder, other) =>
   {
     await expectOutcome(holder.hold('shared'), DONE, `the shared lock of ${holder.name}`);
     await expectOutcome(other.read(), '0', `a read of ${other.name}`);
@@ -22,7 +22,7 @@ const lockChecks = {
     await expectOutcome(holder.leave(), DONE, `the release of ${holder.name}`);
   },
 
-  reserved: async (holder, other) =>
+  'holds reserved': async (holder, other) =>
   {
     await expectOutcome(holder.hold('reserved'), DONE, `the reserved lock of ${holder.name}`);
     await expectOutcome(holder.change(1), DONE, `the change of ${holder.name}`);
@@ -32,7 +32,7 @@ const lockChecks = {
   },
 
   // A writer whose commit meets a reader keeps the pending lock, which lets that reader end and no new one begin.
-  pending: async (holder, other) =>
+  'holds pending': async (holder, other) =>
   {
     await expectOutcome(other.hold('shared'), DONE, `the shared lock of ${other.name}`);
     await expectOutcome(holder.hold('reserved'), DONE, `the reserved lock of ${holder.name}`);
@@ -45,7 +45,7 @@ const lockChecks = {
     await commitHeldChange(holder, other);
   },
 
-  exclusive: async (holder, other) =>
+  'holds exclusive': async (holder, other) =>
   {
     await expectOutcome(holder.hold('exclusive'), DONE, `the exclusive lock of ${holder.name}`);
     await expectOutcome(holder.change(1), DONE, `the change of ${holder.name}`);
@@ -55,9 +55,9 @@ const lockChecks = {
   },
 };
 
-const checkLock = async (lock, holder, other) =>
+const checkLock = async (check, holder, other) =>
 {
-  await lockChecks[lock](holder, other);
+  await check(holder, other);
 
   await expectOutcome(other.write(3), DONE, `a write of ${other.name} after the release`);
   await expectOutcome(holder.read(), '3', `what ${holder.name} reads after that`);
@@ -65,22 +65,20 @@ const checkLock = async (lock, holder, other) =>
   await expectOutcome(other.read(), '4', `what ${other.name} reads after that`);
 };
 
-// A case for each lock that either party holds, over notes. packageParty is how the names of the cases call the party
-// of the package, which createPackageParty(bench, databaseName) starts once the notes are there.
-export const createLockCases = ({ subject, packageParty, createPackageParty }) =>
-{
-  const sides = buildSides(packageParty);
+// A case for each lock that either party holds, over notes. subject and packageParty are those of createSideCases, and
+// createPackageParty(bench, databaseName) starts the party of the package once the notes are there.
+export const createLockCases = ({ subject, packageParty, createPackageParty }) => createSideCases({
+  subject: subject,
+  packageParty: packageParty,
+  checks: lockChecks,
 
-  return Object.keys(lockChecks).flatMap((lock) => sides.map(({ holder, other, toHolderFirst }) => ({
-    name: `${subject}: ${holder} holds ${lock} beside ${other}`,
-    run: async (bench) =>
-    {
-      await createNotes(bench.startSqlite());
-      const parties = [
-        await createPackageParty(bench, DATABASE_NAME),
-        await createSqliteParty(bench, DATABASE_NAME),
-      ];
-      await checkLock(lock, ...toHolderFirst(parties));
-    },
-  })));
-};
+  run: async (bench, check, toHolderFirst) =>
+  {
+    await createNotes(bench.startSqlite());
+    const parties = [
+      await createPackageParty(bench, DATABASE_NAME),
+      await createSqliteParty(bench, DATABASE_NAME),
+    ];
+    await checkLock(check, ...toHolderFirst(parties));
+  },
+});
