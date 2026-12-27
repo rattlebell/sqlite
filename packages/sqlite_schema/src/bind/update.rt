@@ -115,7 +115,7 @@ impl<'a> Binder<'a> {
                 let columns = written.iter().flat_map(|assignment| assignment.columns);
                 let assigned = columns.map(|name| self.assign_column(&target, name.text()));
                 let assigned = assigned.collect::<Result<Vec<_>, _>>()?;
-                let computed = self.computed_assignments(&target, &assigned, &written);
+                let computed = computed_assignments(&target, &assigned, &written);
                 match self.bind_joined_rows(&target, from, change.filter.as_ref(), &computed) {
                     Ok((assignments, filter, rows)) => (assignments, None, filter, Some(rows)),
                     Err(fault) => {
@@ -315,42 +315,6 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    /// The assignments whose values the query of an UPDATE with a FROM clause computes, in the order of that.
-    /// `updateFromSelect` has them all, as they are written. For a virtual table `updateVirtualTable` lists the key
-    /// first, and then the columns, each with the last value that it gets, so that nobody looks at the others. ALTER
-    /// TABLE looks at them all.
-    fn computed_assignments<'w>(
-        &self,
-        target: &Target<'a>,
-        assigned: &[AssignedField],
-        written: &'w [WrittenAssignment<'a>],
-    ) -> Vec<ComputedAssignment<'w, 'a>> {
-        let key = target.module_key().filter(|_| !self.is_renaming());
-        let fields = kept_fields(assigned);
-        let mut fields = if key.is_some() { last_fields(fields) } else { fields.collect() }.into_iter();
-        let computed = written.iter().map(|written| ComputedAssignment {
-            written,
-            columns: fields.by_ref().take(written.columns.len()).collect(),
-            // The first column of a list brings a copy of the query, and leads to the query itself like the others.
-            copies: u32::from(written.is_of_list),
-        });
-        let mut computed: Vec<_> = computed.collect();
-        let Some(key) = key else { return computed };
-        computed.retain(|assignment| goes_somewhere(&assignment.columns));
-        computed.sort_by_key(|assignment| {
-            let fields = assignment.columns.iter().flatten();
-            fields.map(|field| (*field != key, *field)).min()
-        });
-        for assignment in &mut computed {
-            assignment.copies = match assignment.columns[..] {
-                // A key in place of the rowid is listed once more among the columns.
-                [Some(first), ..] => assignment.copies + u32::from(first == key && key != RowField::Rowid),
-                _ => 0,
-            };
-        }
-        computed
-    }
-
     /// `SELECT key, values FROM target, from WHERE …`, as SQLite has the rows and the values of an UPDATE with a FROM
     /// clause. `updateFromSelect`.
     fn bind_joined_rows(
@@ -364,10 +328,15 @@ impl<'a> Binder<'a> {
             self.text.cause = Cause::of(&view.name);
         }
         let permission = self.authorize(Action::Select, None)?;
+        let result_count = match permission {
+            Permission::Granted => count_joined_results(target, computed),
+            // SQLite returns before it counts.
+            Permission::Ignored => 0,
+        };
         let (joined, late_fault) = self.bind_apart(|binder| {
             binder.with_expansion(
                 |binder| {
-                    binder.expand_joined_rows(target, from, filter)?;
+                    binder.expand_joined_rows(target, from, filter, result_count)?;
                     binder.expand_inner_queries(|found| {
                         let mut values = computed.iter().map(|assignment| assignment.written.value);
                         values.try_for_each(|value| walk_expression(value, found))?;
@@ -375,7 +344,7 @@ impl<'a> Binder<'a> {
                     })
                 },
                 |binder| {
-                    let query = binder.expand_joined_rows(target, from, filter)?;
+                    let query = binder.expand_joined_rows(target, from, filter, result_count)?;
                     binder.bind_joined_query(target, &query, computed)
                 },
             )
@@ -405,6 +374,7 @@ impl<'a> Binder<'a> {
         target: &Target<'a>,
         from: &'a FromClause,
         filter: Option<&'a Expression>,
+        result_count: usize,
     ) -> Nested<ExpandedQuery<'a>> {
         if let Some(fault) = self.find_fault_of_target(target)? {
             return Err(self.last_fault_of_sources(fault, &sources_of(from).collect::<Vec<_>>()));
@@ -415,6 +385,7 @@ impl<'a> Binder<'a> {
         } else {
             sources.push(*self.within_nested_query(|binder| binder.expand_joined(from, None))?);
         }
+        self.check_column_count(result_count)?;
         Ok(ExpandedQuery { written: None, filter, sources, columns: Vec::new() })
     }
 
@@ -555,6 +526,54 @@ fn last_fields(fields: impl Iterator<Item = Option<RowField>>) -> Vec<Option<Row
 /// Whether a value goes to one of its columns, as `BoundAssignment::columns` has them.
 fn goes_somewhere(columns: &[Option<RowField>]) -> bool {
     columns.iter().any(|column| column.is_some())
+}
+
+/// The assignments whose values the query of an UPDATE with a FROM clause computes, in the order of that.
+/// `updateFromSelect` has them all, as they are written. For a virtual table `updateVirtualTable` lists the key first,
+/// and then the columns, each with the last value that it gets, so that nobody looks at the others.
+fn computed_assignments<'w, 'a>(
+    target: &Target<'a>,
+    assigned: &[AssignedField],
+    written: &'w [WrittenAssignment<'a>],
+) -> Vec<ComputedAssignment<'w, 'a>> {
+    let key = target.module_key();
+    let fields = kept_fields(assigned);
+    let mut fields = if key.is_some() { last_fields(fields) } else { fields.collect() }.into_iter();
+    let computed = written.iter().map(|written| ComputedAssignment {
+        written,
+        columns: fields.by_ref().take(written.columns.len()).collect(),
+        // The first column of a list brings a copy of the query, and leads to the query itself like the others.
+        copies: u32::from(written.is_of_list),
+    });
+    let mut computed: Vec<_> = computed.collect();
+    let Some(key) = key else { return computed };
+    computed.retain(|assignment| goes_somewhere(&assignment.columns));
+    computed.sort_by_key(|assignment| {
+        let fields = assignment.columns.iter().flatten();
+        fields.map(|field| (*field != key, *field)).min()
+    });
+    for assignment in &mut computed {
+        assignment.copies = match assignment.columns[..] {
+            // A key in place of the rowid is listed once more among the columns.
+            [Some(first), ..] => assignment.copies + u32::from(first == key && key != RowField::Rowid),
+            _ => 0,
+        };
+    }
+    computed
+}
+
+/// How many results the query of an UPDATE with a FROM clause has in SQLite: what finds the row, and a value for each
+/// column that is assigned, however often. `updateFromSelect`.
+fn count_joined_results(target: &Target<'_>, computed: &[ComputedAssignment<'_, '_>]) -> usize {
+    let assigned = computed.iter().map(|assignment| assignment.columns.len()).sum::<usize>();
+    let columns = target.visible.columns.len();
+    match target.table() {
+        Some(table) => table.key_fields().len() + assigned,
+        // The key, and all that the module is handed: its new key and each column.
+        None if target.is_virtual() => 2 + columns,
+        // A view is known by all of its columns.
+        None => columns + assigned,
+    }
 }
 
 /// The assignments of an UPDATE that SQLite makes itself, with a value for each of these fields.

@@ -255,9 +255,27 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundRowProgram::descent` goes through all that stands in the condition and in the steps of a trigger.
   - `BoundSelect::last_result`, which gives the result that the type of a subquery is of, `BoundAssignment::expression`,
     which gives what an assignment assigns, and `BoundCore::nothing`, a query without a row, are public.
+- tell the fields that find a row (#105)
+  - `Table::key_fields` gives the rowid, or the columns of the key of a table WITHOUT ROWID.
 
 ### Fixes
 
+- hold the query of an UPDATE with a FROM clause to the limit on columns (#105)
+  - SQLite computes such an UPDATE by a query with the key of the row and a value for each assigned column. Where these
+    are more than `Limit::Columns` allows, 2000 by default, the statement is `too many columns in result set`. It was
+    taken. The key is one column, those of the PRIMARY KEY for a table WITHOUT ROWID, and every column of a view. For a
+    virtual table all columns count, and two for its key.
+  - ALTER TABLE counts one value for each column of a list such as `(a, b) = (SELECT …)` in a trigger, as SQLite does. It
+    counted one for the whole list, and took a trigger with more than the limit.
+- name the aggregate in a term of GROUP BY with a COLLATE that a result has too (#105)
+  - `SELECT count(*) COLLATE nocase FROM t GROUP BY count(*) COLLATE nocase` is `misuse of aggregate: count()`, as in
+    SQLite, which finds that behind all names. It was `aggregate functions are not allowed in the GROUP BY clause`, also
+    where a name in WHERE is not there.
+- count the fault of an aggregate wherever it stands (#105)
+  - SQLite computes the aggregates of a query before its expressions, so `SELECT 0 AND (group_concat(DISTINCT a, b), 1) +
+    1 FROM t` is `DISTINCT aggregates must have exactly one argument`. It was taken where the value that nobody needs had
+    another fault too, and where the aggregate belongs to a query further out, as in `SELECT (SELECT 1 OR sum((t.a, 1)))
+    FROM t`.
 - tell when a change reads a common table and gathers its rows (#104)
   - `BoundJoinedRows::is_aggregate` goes by the assigned values alone. An aggregate that a query in WHERE names and
     nobody computes counted too, as in `UPDATE t SET b = u.z FROM u WHERE x = a AND (SELECT max(u.z) NOT IN ())`, which
