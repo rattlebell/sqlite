@@ -123,7 +123,8 @@ What a planner does with a bound statement:
 - `parts` gives what stands right below a `BoundExpression` or a `BoundSelect`, each as a `TreePart`: an expression or a
   query. `operands`, `subquery`, and `levels` say more of an expression.
 - `descent` of either is an iterator over the whole tree, the `Descent`, with the `ExpressionPosition` of each part, and
-  `Descent::expressions` leaves the queries out. `expressions_outside_queries` enters none and takes any form of them.
+  `Descent::expressions` leaves the queries out. `BoundRowProgram::descent` goes through the condition and the steps of a
+  trigger. `expressions_outside_queries` enters no query and takes any form of them.
 - `try_rewrite` of either changes the whole tree where it stands, by one closure over each `TreePartMut`. `parts_mut`
   gives the parts of one step. A copy of a tree shares what no change reaches.
 - `Element` and `IfMatched` are kinds of expressions that a planner makes and `prepare` never gives.
