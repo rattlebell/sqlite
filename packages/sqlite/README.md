@@ -972,13 +972,17 @@ fn run_text(connection: &Connection, sql: &str) -> Result<(Vec<Row>, bool), Erro
 - **What it keeps.** The functions, collations, modules, hooks, and the authorizer of the program stay, so add them once
   behind the open, and so do the page cache, the schemas, and the compiled statements. What stands in the file is no
   matter of the connection: its rows, `user_version`, `application_id`, and whether it is in WAL mode.
-- **What it costs.** Behind a request that left nothing it reads nothing of the file, and no text is compiled again. A
-  PRAGMA that sets a flag, such as `foreign_keys`, costs a compile of each text, and once more behind the reset, so say
-  in `Settings` what every request needs. A lock that `locking_mode` kept goes with a transaction that reads the header.
+- **What it costs.** Behind a request that left nothing it reads nothing of the file, and no text is compiled again. What
+  the texts go by costs a compile of each as a request changes it, and once more behind the reset: an ATTACH, a temporary
+  table, and a PRAGMA that sets a flag, such as `foreign_keys`, or `case_sensitive_like`, `analysis_limit`, or the
+  `encoding` before the first table. Other PRAGMAs, such as `cache_size` and `busy_timeout`, cost none. So say in
+  `Settings` what every request needs. Behind an ANALYZE the statistics are read once more too, and behind a change of
+  `sqlite_schema` by hand the schema. A lock that `locking_mode` kept goes by the call that unlocks alone: the reset
+  reads nothing for it and waits for nobody.
 - **Drop a connection whose `reset` fails.** Only a part was done then. It is `ErrorKind::Misuse` where `Rows` or a
-  `Blob` went to `mem::forget`, and that of the file system where a rollback failed, which the next open finishes. A
-  file system that refuses the call which gives a lock up is no failure, as in SQLite, but the lock can then stay until
-  the connection is closed.
+  `Blob` went to `mem::forget`, and that of the file system where a rollback failed, which the next open finishes, or
+  where a lock could not be given up. Where the file system refused to give one up behind a statement before, nobody is
+  told, as in SQLite, and that lock can stay until the connection is closed.
 - **End a request that takes too long** by its `InterruptHandle`, as "Ending a statement from another thread" above
   shows. An `interrupt` ends what runs at that moment and nothing later, but it does not know whose statement that is. So
   end or join whoever may call it before the connection is lent again.
