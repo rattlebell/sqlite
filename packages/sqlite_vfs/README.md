@@ -78,6 +78,9 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   it has no comparison.
   - `MemoryVfs::new(seed: u64, now_milliseconds: i64) -> MemoryVfs`: the random bytes repeat for the same seed, and
     both clocks stand until `sleep` moves them on, without a wait.
+  - `MemoryVfs::with_clock_of(system: SharedVfs) -> MemoryVfs`: the clocks, the random bytes, and `sleep` are those of
+    `system`, such as `LinuxVfs`, and no file is. So several threads can share it, and one that sleeps keeps no other one
+    from the files. The files go with the last clone and the last file that is open.
   - `MemoryVfs::open_unnamed() -> OpenFile`: an empty file in memory that no path names and no other handle shares.
 - `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`,
   `Attendance`, `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`;
