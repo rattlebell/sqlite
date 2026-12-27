@@ -223,6 +223,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - write out what virtual tables hold back (#77)
   - `Instruction::VirtualSettle` has each virtual table write out what it keeps in memory for the end of the
     transaction, such as the terms of FTS5, for whoever copies the pages of a database within one by `Machine::reader`.
+- end the scan of a virtual table before its last row (#89)
+  - `Instruction::VirtualClose` ends it, for a program that changes the table behind the one row it looked for: a module
+    can refuse a change while a scan stands on a row, as an R*Tree does.
 
 ### Fixes
 
