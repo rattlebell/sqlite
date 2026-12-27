@@ -38,6 +38,19 @@ const topics = [
     packageAnswer: 'integer overflow',
   },
   {
+    name: 'a result for a row that is left out',
+    statements: ['WHERE a = 1', 'ORDER BY a LIMIT 1'].map((clause) =>
+      `SELECT e FROM (SELECT a, ${FAR_DOWN} AS e FROM t) ${clause}`),
+    sqliteAnswer: ['i:9223372036854775807'],
+    packageAnswer: 'integer overflow',
+  },
+  {
+    name: 'a result that is another value each time',
+    statements: ['SELECT x = x FROM (SELECT random() AS x FROM t)'],
+    sqliteAnswer: ['i:0', 'i:0'],
+    packageAnswer: ['i:1', 'i:1'],
+  },
+  {
     name: 'a constant beside an aggregate over no row',
     statements: ['SELECT one, count(*) FROM (SELECT 1 AS one FROM t WHERE a > 5)'],
     sqliteAnswer: ['i:1,i:0'],
