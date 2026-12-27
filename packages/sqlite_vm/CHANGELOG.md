@@ -111,7 +111,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `is_nested` could not say how much the statement around has used.
   - Nested statements go at most 16 deep, where they went 100, and one more is `VmError::StatementsTooDeep`, where it was
     `VmError::CallsTooDeep`. That one is for the calls of routines alone, whose message speaks of triggers.
-- end the transaction with a full disk where SQLite does
+- end the transaction with a full disk where SQLite does (#97)
   - A full disk and a value that is too long cost the whole transaction, also one begun by hand, unless the program can
     write several rows and fail by itself. They undid the statement alone wherever it had a savepoint.
   - The new `ProgramBuilder::set_writes_several_rows` says whether it can write several, which counts as so without a
