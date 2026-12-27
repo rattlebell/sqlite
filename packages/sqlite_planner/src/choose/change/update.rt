@@ -3,29 +3,31 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    AssignedValue, BoundAssignment, BoundExpression, BoundIndex, BoundJoinedRows, BoundQuery, BoundSource,
-    BoundSourceKind, BoundTable, BoundUpdate, ChangeTarget, ChangedColumns, ColumnIndex, RowEffects, RowField,
-    RowReference, ValuePosition,
+    BoundExpression, BoundIndex, BoundJoinedRows, BoundQuery, BoundSource, BoundSourceKind, BoundTable, BoundUpdate,
+    ChangeTarget, ChangedColumns, RowEffects, RowReference,
 };
 use rattlebell__sqlite_syntax::ConflictAction;
 
+use crate::choose::change::assignments::assigned_values;
 use crate::choose::change::checks::{CheckedRow, KeyOrder};
 use crate::choose::change::effects::RowChange;
 use crate::choose::change::target::CHANGE_OF_VIEW;
 use crate::choose::select::core::{CoreLimit, CoreQuestion};
 use crate::choose::select::WantedRows;
-use crate::choose::subquery::QUERY_WITHIN_EXPRESSION;
+use crate::choose::subquery::refuse_derived;
 use crate::choose::Chooser;
+use crate::cost::estimate::LogEstimate;
 use crate::error::{PlanError, PlanErrorKind};
-use crate::expression::definition::plain_field;
-use crate::plan::change::{ChangePlan, ChangedRows, NewValue, RowUpdate, UpdatePlan, UpdatedColumn, UpdatedRows};
+use crate::expression::definition::{counts_as_query, plain_field};
+use crate::plan::change::{
+    ChangePlan, ChangedRows, RowPass, RowUpdate, UpdatePlan, UpdatedRows, UpdatedValues,
+};
 use crate::plan::loops::key_fields;
 use crate::plan::select::{QueryName, SelectPlan};
 
 /// What an UPDATE or a clause of an upsert says of a row that it changes.
 pub(crate) struct ChangedRow<'q> {
     pub(crate) target: &'q BoundTable,
-    pub(crate) values: UpdatedValues,
     /// What the assignments change.
     pub(crate) changed: &'q ChangedColumns,
     /// What stands behind OR.
@@ -34,53 +36,6 @@ pub(crate) struct ChangedRow<'q> {
     pub(crate) effects: &'q RowEffects,
     /// What another row sets off that goes because of REPLACE.
     pub(crate) replaced: &'q RowEffects,
-}
-
-/// The values that a row has behind an UPDATE, by what they go to.
-pub(crate) struct UpdatedValues {
-    rowid: NewValue<UpdatedColumn>,
-    /// For each column of the table. The one that is another name of the rowid has none of its own.
-    columns: Vec<NewValue<UpdatedColumn>>,
-}
-
-impl UpdatedValues {
-    /// Those of a row that no assignment has changed yet.
-    fn kept(target: &BoundTable) -> UpdatedValues {
-        let alias = target.table.rowid_alias();
-        let columns = target.table.columns.iter().enumerate().map(|(place, column)| {
-            if alias == Some(ColumnIndex::new(place)) {
-                NewValue::Null
-            } else if column.is_generated() {
-                NewValue::Generated
-            } else {
-                NewValue::Own(UpdatedColumn::Kept)
-            }
-        });
-        UpdatedValues { rowid: NewValue::Own(UpdatedColumn::Kept), columns: columns.collect() }
-    }
-
-    /// Those that the joined rows of an UPDATE with FROM have, in the order of the assignments.
-    fn joined(assignments: &[BoundAssignment], target: &BoundTable) -> Result<UpdatedValues, PlanError> {
-        let mut updated = UpdatedValues::kept(target);
-        for (place, assignment) in assignments.iter().enumerate() {
-            if let Some(field) = assigned_field(assignment)? {
-                updated.put(field, NewValue::Own(UpdatedColumn::Joined(ValuePosition::new(place))))?;
-            }
-        }
-        Ok(updated)
-    }
-
-    /// Puts a value in the place of what the field had before, since the last one counts.
-    fn put(&mut self, field: RowField, value: NewValue<UpdatedColumn>) -> Result<(), PlanError> {
-        let place = match field {
-            RowField::Rowid => &mut self.rowid,
-            RowField::Column(column) => {
-                self.columns.get_mut(column.position()).ok_or(PlanErrorKind::Inconsistent)?
-            }
-        };
-        *place = value;
-        Ok(())
-    }
 }
 
 impl Chooser<'_> {
@@ -98,24 +53,29 @@ impl Chooser<'_> {
         update: &BoundUpdate,
         target: &Arc<BoundTable>,
     ) -> Result<UpdatePlan, PlanError> {
-        let joined = update.from.as_ref().map(|from| self.joined_rows(update, from, target)).transpose()?;
-        let values = match &joined {
-            Some(_) => UpdatedValues::joined(&update.assignments, target)?,
-            None => self.computed_values(&update.assignments, target)?,
-        };
         let mut row = self.row_update(ChangedRow {
             target,
-            values,
             changed: &update.changed,
             conflict: update.conflict,
             effects: &update.effects,
             replaced: &update.replaced,
         })?;
-        self.return_changed_row(&mut row.effects, update.returning.as_ref(), target.columns.len())?;
-        let rows = match joined {
-            Some(query) => UpdatedRows::Joined(query),
-            None => UpdatedRows::Searched(self.searched_rows(update, target, &row)?),
+        let assignments = &update.assignments;
+        let rows = match &update.from {
+            Some(from) => {
+                row.values = UpdatedValues::joined(assignments, target)?;
+                UpdatedRows::Joined(self.joined_rows(update, from, target)?)
+            }
+            None => {
+                let (rows, row_count) = self.searched_rows(update, target, &row)?;
+                // The loops end before a row changes that is the only one they can find.
+                let is_in_loops = matches!(rows.pass, RowPass::InPlace) && !rows.loops.gives_one_row();
+                let rows_around = if is_in_loops { row_count } else { LogEstimate::ONE };
+                row.values = self.within_rows(rows_around, |chooser| chooser.computed_values(assignments, target))?;
+                UpdatedRows::Searched(rows)
+            }
         };
+        self.return_changed_row(&mut row.effects, update.returning.as_ref(), target.columns.len())?;
         Ok(UpdatePlan { target: Arc::clone(target), rows, update: row })
     }
 
@@ -130,7 +90,7 @@ impl Chooser<'_> {
         let key = key_fields(target).ok_or(PlanErrorKind::Inconsistent)?;
         let mut results: Vec<BoundExpression> = key.into_iter().map(|field| plain_field(row, field)).collect();
         for assignment in &update.assignments {
-            results.push(assigned_value(assignment)?.clone());
+            results.extend(assigned_values(assignment)?);
         }
         self.joined_query(update, from, results, from.is_aggregate)
     }
@@ -144,7 +104,7 @@ impl Chooser<'_> {
         results: Vec<BoundExpression>,
         is_aggregate: bool,
     ) -> Result<SelectPlan, PlanError> {
-        self.refuse_derived(&from.sources)?;
+        refuse_derived(&from.sources)?;
         let query = BoundQuery {
             id: from.query,
             original: from.query,
@@ -169,24 +129,28 @@ impl Chooser<'_> {
         Ok(plan)
     }
 
+    /// The rows that the loops over the target find, with about how many these are.
     fn searched_rows(
         &mut self,
         update: &BoundUpdate,
         target: &Arc<BoundTable>,
         row: &RowUpdate,
-    ) -> Result<ChangedRows, PlanError> {
+    ) -> Result<(ChangedRows, LogEstimate), PlanError> {
         let named_columns = update.named_columns.clone().ok_or(PlanErrorKind::Inconsistent)?;
         let kind = BoundSourceKind::Table { table: Arc::clone(target), index: update.index.clone() };
         let source = BoundSource { named_columns, ..BoundSource::new(update.source, update.name.clone(), kind) };
         // A row that is replaced could be the one that the loops stand on. The clause of the statement counts also
         // where it can replace none. `bReplace`.
         let replaces = update.conflict == Some(ConflictAction::Replace) || row.checks.replace_rows();
-        let allows_many = row.effects.is_empty() && !row.changes_key && !replaces;
+        let sets_off_nothing = row.effects.is_empty() && update.returning.is_none();
+        // A DELETE finds a query also behind a COLLATE, where an UPDATE does not.
+        let asks_query = update.filter.as_ref().is_some_and(counts_as_query);
+        let allows_many = sets_off_nothing && !row.changes_key && !replaces && !asks_query;
         let is_changed = |index: &BoundIndex| update.changed.touches(target, index);
         self.changed_rows(source, update.filter.as_ref(), allows_many, false, is_changed)
     }
 
-    /// What becomes of one row, whoever finds it.
+    /// What becomes of one row, whoever finds it, with every value that it has already. No query stands in that.
     pub(crate) fn row_update(&mut self, row: ChangedRow<'_>) -> Result<RowUpdate, PlanError> {
         let effects = self.effects(row.effects, row.target.columns.len(), RowChange::Update)?;
         let changes_key = row.changed.moves_row();
@@ -199,60 +163,7 @@ impl Chooser<'_> {
         };
         let checks = self.row_checks(&checked, &KeyOrder::of_table(row.target), |_, own| own)?;
         let rewrites_for_keys = row.changed.rewrites_for_keys();
-        let UpdatedValues { rowid, columns } = row.values;
-        Ok(RowUpdate { rowid, columns, changes_key, rewrites_for_keys, checks, effects })
-    }
-
-    /// The values that a row gets by assignments which are computed where it changes.
-    pub(crate) fn computed_values(
-        &mut self,
-        assignments: &[BoundAssignment],
-        target: &BoundTable,
-    ) -> Result<UpdatedValues, PlanError> {
-        let mut updated = UpdatedValues::kept(target);
-        for assignment in assignments {
-            let given = match &assignment.value {
-                AssignedValue::Given(value) => Some(self.expression(value)?),
-                AssignedValue::OfRow(_) => return Err(PlanErrorKind::Unsupported(QUERY_WITHIN_EXPRESSION).into()),
-                AssignedValue::Default => None,
-            };
-            if let Some(field) = assigned_field(assignment)? {
-                updated.put(field, given.map_or_else(|| default_of(target, field), NewValue::Computed))?;
-            }
-        }
-        Ok(updated)
-    }
-}
-
-/// What an assignment gives a value, or `None` where the authorizer leaves it as it is.
-pub(crate) fn assigned_field(assignment: &BoundAssignment) -> Result<Option<RowField>, PlanError> {
-    match assignment.columns[..] {
-        [field] => Ok(field),
-        // Only a query has a value for more than one column.
-        _ => Err(PlanErrorKind::Unsupported(QUERY_WITHIN_EXPRESSION).into()),
-    }
-}
-
-/// The value of an assignment that a statement writes. The action of a foreign key alone assigns a DEFAULT, and it has
-/// no FROM and changes no virtual table.
-pub(crate) fn assigned_value(assignment: &BoundAssignment) -> Result<&BoundExpression, PlanError> {
-    match &assignment.value {
-        AssignedValue::Given(value) => Ok(value),
-        AssignedValue::OfRow(_) => Err(PlanErrorKind::Unsupported(QUERY_WITHIN_EXPRESSION).into()),
-        AssignedValue::Default => Err(PlanErrorKind::Inconsistent.into()),
-    }
-}
-
-/// The DEFAULT of a field, which for the rowid is that of its other name, or NULL where it has none.
-fn default_of(target: &BoundTable, field: RowField) -> NewValue<UpdatedColumn> {
-    let column = match field {
-        RowField::Rowid => target.table.rowid_alias(),
-        RowField::Column(column) => Some(column),
-    };
-    let bound = column.and_then(|column| target.columns.get(column.position()));
-    if bound.is_some_and(|bound| bound.value.is_some()) {
-        NewValue::Own(UpdatedColumn::Default)
-    } else {
-        NewValue::Null
+        let values = UpdatedValues::kept(row.target);
+        Ok(RowUpdate { values, changes_key, rewrites_for_keys, checks, effects })
     }
 }

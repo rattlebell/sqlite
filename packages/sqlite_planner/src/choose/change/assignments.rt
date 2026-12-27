@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+//! What the assignments of an UPDATE and of the clause of an upsert give each field of a row.
+
+use std::collections::BTreeMap;
+
+use rattlebell__sqlite_schema::{
+    AssignedValue, BoundAssignment, BoundExpression, BoundTable, ColumnIndex, RowField, ValuePosition,
+};
+
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::definition::elements_of;
+use crate::plan::change::{NewValue, UpdatedColumn, UpdatedValues};
+use crate::plan::statement::PlannedExpression;
+
+impl UpdatedValues {
+    /// Those of a row that no assignment has changed yet.
+    pub(crate) fn kept(target: &BoundTable) -> UpdatedValues {
+        let alias = target.table.rowid_alias();
+        let columns = target.table.columns.iter().enumerate().map(|(place, column)| {
+            if alias == Some(ColumnIndex::new(place)) {
+                NewValue::Null
+            } else if column.is_generated() {
+                NewValue::Generated
+            } else {
+                NewValue::Own(UpdatedColumn::Kept)
+            }
+        });
+        UpdatedValues { rowid: NewValue::Own(UpdatedColumn::Kept), columns: columns.collect() }
+    }
+
+    /// Those that the joined rows of an UPDATE with FROM have, one behind the other as `assigned_values` gives them for
+    /// each assignment.
+    pub(crate) fn joined(
+        assignments: &[BoundAssignment],
+        target: &BoundTable,
+    ) -> Result<UpdatedValues, PlanError> {
+        let mut updated = UpdatedValues::kept(target);
+        let fields = assignments.iter().flat_map(|assignment| &assignment.columns);
+        for (place, field) in fields.enumerate() {
+            if let Some(field) = field {
+                updated.put(*field, NewValue::Own(UpdatedColumn::Joined(ValuePosition::new(place))))?;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Puts a value in the place of what the field had before.
+    fn put(&mut self, field: RowField, value: NewValue<UpdatedColumn>) -> Result<(), PlanError> {
+        let place = match field {
+            RowField::Rowid => &mut self.rowid,
+            RowField::Column(column) => {
+                self.columns.get_mut(column.position()).ok_or(PlanErrorKind::Inconsistent)?
+            }
+        };
+        *place = value;
+        Ok(())
+    }
+}
+
+impl Chooser<'_> {
+    /// The values that a row gets by assignments which are computed where it changes.
+    pub(crate) fn computed_values(
+        &mut self,
+        assignments: &[BoundAssignment],
+        target: &BoundTable,
+    ) -> Result<UpdatedValues, PlanError> {
+        let mut updated = UpdatedValues::kept(target);
+        for (field, assigned) in last_assignments(assignments) {
+            if matches!(assigned.assignment.value, AssignedValue::Default) {
+                updated.put(field, default_of(target, field))?;
+            }
+        }
+        let columns = (0..target.columns.len()).map(|place| RowField::Column(ColumnIndex::new(place)));
+        let fields = [RowField::Rowid].into_iter().chain(columns);
+        for (field, value) in self.planned_values(assignments, fields)? {
+            updated.put(field, NewValue::Computed(value))?;
+        }
+        Ok(updated)
+    }
+
+    /// The value that each of `fields` gets from the last assignment to it, unless that is a DEFAULT. They are planned
+    /// in the order of `fields`, in which SQLite writes them. Nobody computes the value of another assignment, and a
+    /// query that gives several values runs once for all.
+    pub(crate) fn planned_values(
+        &mut self,
+        assignments: &[BoundAssignment],
+        fields: impl IntoIterator<Item = RowField>,
+    ) -> Result<BTreeMap<RowField, PlannedExpression>, PlanError> {
+        let assigned = last_assignments(assignments);
+        let mut rows: BTreeMap<usize, Vec<PlannedExpression>> = BTreeMap::new();
+        let mut values = BTreeMap::new();
+        for field in fields {
+            let Some(&LastAssignment { assignment, number, place }) = assigned.get(&field) else { continue };
+            let planned = match &assignment.value {
+                AssignedValue::Default => continue,
+                AssignedValue::Given(value) => self.expression(value)?,
+                AssignedValue::OfRow(row) => {
+                    if !rows.contains_key(&number) {
+                        rows.insert(number, elements_of(self.expression(row)?, row.value_types()));
+                    }
+                    rows.get(&number).and_then(|row| row.get(place)).cloned().ok_or(PlanErrorKind::Inconsistent)?
+                }
+            };
+            values.insert(field, planned);
+        }
+        Ok(values)
+    }
+}
+
+/// The assignment whose value a field gets.
+#[derive(Clone, Copy)]
+struct LastAssignment<'q> {
+    assignment: &'q BoundAssignment,
+    /// Its place in the list of them.
+    number: usize,
+    /// The place of the field among its columns.
+    place: usize,
+}
+
+/// The last assignment to each field, which is the one that counts.
+fn last_assignments(assignments: &[BoundAssignment]) -> BTreeMap<RowField, LastAssignment<'_>> {
+    let mut assigned = BTreeMap::new();
+    for (number, assignment) in assignments.iter().enumerate() {
+        for (place, field) in assignment.columns.iter().enumerate() {
+            // The authorizer can leave a field as it is.
+            if let Some(field) = field {
+                assigned.insert(*field, LastAssignment { assignment, number, place });
+            }
+        }
+    }
+    assigned
+}
+
+/// What an assignment that a statement writes gives each of its columns. The action of a foreign key alone assigns a
+/// DEFAULT, and it has no FROM and changes no virtual table.
+pub(crate) fn assigned_values(assignment: &BoundAssignment) -> Result<Vec<BoundExpression>, PlanError> {
+    match &assignment.value {
+        AssignedValue::Given(value) => Ok(vec![value.clone()]),
+        AssignedValue::OfRow(row) => Ok(elements_of(row.clone(), row.value_types())),
+        AssignedValue::Default => Err(PlanErrorKind::Inconsistent.into()),
+    }
+}
+
+/// The DEFAULT of a field, which for the rowid is that of its other name, or NULL where it has none.
+fn default_of(target: &BoundTable, field: RowField) -> NewValue<UpdatedColumn> {
+    let column = match field {
+        RowField::Rowid => target.table.rowid_alias(),
+        RowField::Column(column) => Some(column),
+    };
+    let bound = column.and_then(|column| target.columns.get(column.position()));
+    if bound.is_some_and(|bound| bound.value.is_some()) {
+        NewValue::Own(UpdatedColumn::Default)
+    } else {
+        NewValue::Null
+    }
+}

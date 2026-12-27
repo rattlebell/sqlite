@@ -26,14 +26,15 @@ stand. Its rows wait in a queue, in the order they came or in that of its ORDER 
 INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and
 RETURNING, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans the
 same three over a virtual table, also within the triggers of a stored one, an UPDATE with one table behind FROM, stored
-or virtual, and an INSERT into a view with INSTEAD OF triggers. It plans every CREATE, DROP, and ALTER TABLE, REINDEX,
-ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check.
-Where a database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does.
-ANALYZE writes `sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`,
-which names what is missing: a window, and in a change and its triggers, in CREATE TABLE AS SELECT, ATTACH, DETACH, and
-VACUUM INTO every query within an expression and every query, view, common table, or join in parentheses behind FROM,
-then UPDATE and DELETE of a view, several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE
-within a trigger.
+or virtual, and an INSERT into a view with INSTEAD OF triggers. The expressions of a change can hold queries, also those
+of ON CONFLICT and RETURNING, and an INSERT takes the rows of any query. It plans every CREATE, DROP, and ALTER TABLE,
+REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and
+foreign_key_check. CREATE TABLE AS takes any query too, and so do the values of ATTACH, DETACH, and VACUUM INTO. Where a
+database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE
+writes `sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which
+names what is missing: a window, then in a trigger every query within an expression, every query, view, common table, or
+join in parentheses behind FROM, and any FROM of an UPDATE, and outside of one UPDATE and DELETE of a view, and several
+tables or a query behind the FROM of an UPDATE.
 
 ## Example
 
@@ -248,8 +249,9 @@ an expression counts for 12 levels beside those of its own expressions, and one 
 for 4, so that the 999 views inside of each other that SQLite takes are planned here too. A compound counts for one
 level more where its queries run one behind the other, and else for one with each merge around another one. A query is
 planned anew for each place where its value or its rows are computed, and what stands inside of it with it, such as for
-each term of ORDER BY that names a result with a query, and for each read of a view. Any other result is computed anew
-too for each such term behind the first one, but not with DISTINCT. The expressions of all these plans and terms are
+each term of ORDER BY that names a result with a query, for each read of a view, for each unique key that an ON CONFLICT
+clause answers for, and for each place that writes the rows of RETURNING. Any other result is computed anew too for each
+such term behind the first one, but not with DISTINCT. The expressions of all these plans and terms are
 1,000,000 at most, else `TooLarge`. A compound of many queries with EXCEPT, INTERSECT, or different operators merges as
 many times inside of each other, and one that is ordered by a COLLATE counts for 4 levels more, as a query around it. So
 views that each hold such a compound can nest less deep here than in SQLite. A common table that reads itself counts for
@@ -382,7 +384,9 @@ page many times, which is damage, a walk can take very long, as in SQLite.
 - **A row of values without a row.** Where OFFSET skips every row of a query for a row of values, all its values are
   NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the
   others of the last row, if DISTINCT dropped that one. So over a table with two rows
-  `(1, 3) != (SELECT DISTINCT 2, 2 FROM t ORDER BY b LIMIT 1 OFFSET 9)` is 1 there and NULL here.
+  `(1, 3) != (SELECT DISTINCT 2, 2 FROM t ORDER BY b LIMIT 1 OFFSET 9)` is 1 there and NULL here. So it is for a single
+  value too where the DISTINCT stands in a query of a UNION ALL: `(SELECT DISTINCT 1 FROM t UNION ALL SELECT 2 LIMIT 1
+  OFFSET 5)` is 1 there and NULL here.
 - **A row in front of IN and a compound that ends in VALUES.** Over `(a, b) IN (SELECT … EXCEPT VALUES (1, 4))` SQLite
   3.55.0 searches by some of the values with fewer results of the queries, by which EXCEPT and INTERSECT compare other
   rows, and loses rows such as `(1, 2)` once an index has `a`. Here the queries behind such an IN keep all results, so

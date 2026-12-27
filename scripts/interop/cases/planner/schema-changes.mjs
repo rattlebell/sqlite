@@ -138,6 +138,64 @@ const topics = [
     ],
   },
   {
+    // The names and the types of the columns come from the innermost query, and the rows in its order.
+    name: 'tables of queries over others',
+    setup: [
+      'CREATE TABLE source(a INTEGER PRIMARY KEY, b TEXT, c REAL, d, "e f" VARCHAR(10) COLLATE nocase)',
+      `INSERT INTO source VALUES (7, 'y', 2.5, NULL, 'E'), (3, 'a', 3, x'00', 'f'), (4, 'a', 4, 4, 'e')`,
+      'CREATE VIEW plain AS SELECT * FROM source',
+      'CREATE VIEW named(x, "y z", s) AS SELECT b, count(*), sum(c) FROM source GROUP BY b',
+      'CREATE VIEW computed AS SELECT a + 1, b || 1, CAST(d AS INT) AS n, (SELECT max(c) FROM source) AS m FROM source',
+    ],
+    statements: [
+      'CREATE TABLE of_plain AS SELECT * FROM plain',
+      'CREATE TABLE of_named AS SELECT * FROM named ORDER BY "y z", x DESC',
+      'CREATE TABLE of_computed AS SELECT * FROM computed',
+      'CREATE TABLE renamed AS SELECT a AS a, b AS a, c AS "a:1", d AS "" FROM plain ORDER BY c DESC LIMIT 2',
+      'CREATE TABLE repeated AS SELECT one.*, two.* FROM named AS one JOIN named AS two USING (x)',
+      `CREATE TABLE of_query AS
+        SELECT "e f", n FROM (SELECT "e f", max(a) AS n FROM source GROUP BY 1 ORDER BY 2 DESC)`,
+      `CREATE TABLE of_scalars AS
+        SELECT (SELECT b FROM source WHERE a = 3), (SELECT max(a) FROM plain) AS m, EXISTS (SELECT 1)`,
+      `CREATE TABLE of_members AS
+        SELECT a, a IN (SELECT "y z" + 3 FROM named) FROM plain WHERE a IN (SELECT a FROM source)`,
+      'CREATE TABLE of_compound AS SELECT a, b FROM plain UNION SELECT x, s FROM named ORDER BY 2, 1',
+      "CREATE TABLE of_rows AS SELECT * FROM (VALUES (1, 'x'), (2.5, NULL)) ORDER BY 1 DESC",
+      'CREATE TABLE of_common AS WITH w(p, q) AS (SELECT a, c FROM source) SELECT one.p, two.q FROM w AS one, w AS two',
+      `CREATE TABLE counted AS WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+        SELECT i, i * 1.5 AS h FROM n`,
+      'CREATE TABLE lacking AS SELECT p.a, n.* FROM plain AS p LEFT JOIN named AS n ON n.x = p.b AND p.a > 3',
+      'CREATE TEMP TABLE passing AS SELECT * FROM named',
+      `CREATE TABLE of_schema AS
+        SELECT name, (SELECT count(*) FROM sqlite_schema) AS n FROM (SELECT * FROM sqlite_schema)`,
+      'CREATE TABLE IF NOT EXISTS of_plain AS SELECT * FROM named',
+      'CREATE TABLE failing AS SELECT x, abs("y z" - 9223372036854775807 - 3) FROM named',
+      'CREATE TABLE missing AS SELECT * FROM (SELECT nothing FROM named)',
+      'CREATE TABLE missing AS SELECT (SELECT 1, 2) FROM named',
+      'INSERT INTO of_plain SELECT * FROM plain',
+      'INSERT INTO of_named SELECT * FROM named',
+    ],
+  },
+  {
+    name: 'values of queries for ATTACH and DETACH',
+    setup: ['CREATE TABLE names(name)', "INSERT INTO names VALUES ('other'), ('third')"],
+    statements: [
+      "ATTACH (SELECT ':memory:') AS (SELECT min(name) FROM names)",
+      'CREATE TABLE other.t AS SELECT * FROM (SELECT * FROM names ORDER BY name DESC)',
+      "ATTACH (SELECT ':memory:' FROM names) AS (SELECT name FROM (SELECT DISTINCT * FROM names) WHERE name > 'p')",
+      'CREATE TABLE third.t AS SELECT * FROM other.t',
+      'SELECT * FROM third.t',
+      'ATTACH (SELECT name, 1 FROM names) AS x',
+      'ATTACH (SELECT nothing FROM names) AS x',
+      "ATTACH ':memory:' AS (SELECT 'third')",
+      'DETACH (SELECT name FROM names WHERE 0)',
+      'DETACH (SELECT max(name) FROM names)',
+      'DETACH (SELECT max(name) FROM names)',
+      "DETACH (WITH w AS (SELECT 'other' AS n) SELECT n FROM w)",
+      'SELECT * FROM other.t',
+    ],
+  },
+  {
     name: 'views and triggers',
     statements: [
       'CREATE TABLE t(a, b)',
