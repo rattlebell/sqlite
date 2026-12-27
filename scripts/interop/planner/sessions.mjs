@@ -98,14 +98,27 @@ export const openSessionFiles = async (
   await expectAnswer(packageProgram, `open ${packageFile}`, 'ok');
 };
 
-// Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
-// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends,
-// isWalMode whether it is in WAL mode, and writesShadowTables whether setup changes the tables that a virtual table
-// keeps, as only damage does.
+// The pragmas whose value stands in the file, by their names.
+const filePragmas = ['application_id', 'default_cache_size', 'user_version'];
+
+// Any other pragma is one of the connection that writes the file, and neither program has it over its copy. So a topic
+// would run without it on both sides, and pass.
+const expectFilePragmas = (setup) =>
+{
+  const pragmas = setup.flatMap((sql) => [...sql.matchAll(/(?:^|;)\s*pragma\s+(?:\w+\.)?(\w+)/giu)]);
+  const others = pragmas.map(([, name]) => name).filter((name) => !filePragmas.includes(name.toLowerCase()));
+  assert.deepEqual(others, [], 'the pragmas of a setup that no copy of the file has, which belong into the statements');
+};
+
+// Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Of the
+// pragmas setup can hold those alone that the file keeps. Beside the fields of a layout, isOldFormat is whether the
+// file has the schema format 1, in which every index ascends, isWalMode whether it is in WAL mode, and
+// writesShadowTables whether setup changes the tables that a virtual table keeps, as only damage does.
 export const startDatabase = async (session, options = {}) =>
 {
   const { isOldFormat = false, isWalMode = false, writesShadowTables = false, setup = [], ...layout } = options;
   const { bench, sqlite, packageProgram } = session;
+  expectFilePragmas(setup);
   await expectAnswer(sqlite, `.open --new ${SQLITE_DATABASE}`, '');
   await applyLayout(sqlite, { ...plainLayout, ...layout });
 

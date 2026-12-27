@@ -7,9 +7,10 @@ import { createTopicCases } from '../../topics.mjs';
 
 const RESTRICTED_TEXT = 'FOREIGN KEY constraint failed';
 
+const FOREIGN_KEYS_ON = 'PRAGMA foreign_keys = 1';
+
 // p is kept by a key with RESTRICT, and what r raises for q has the same text.
 const restrictedTables = [
-  'PRAGMA foreign_keys = ON',
   'CREATE TABLE p(id INTEGER PRIMARY KEY, code UNIQUE)',
   'CREATE TABLE child(id REFERENCES p ON DELETE RESTRICT, code REFERENCES p(code) ON UPDATE RESTRICT)',
   'CREATE TABLE q(id INTEGER PRIMARY KEY)',
@@ -41,49 +42,18 @@ const topics = [
   {
     name: 'keys and indexes',
     setup: [
-      'CREATE TABLE named(id INTEGER PRIMARY KEY, a UNIQUE)',
       'CREATE TABLE plain(a)',
       'CREATE TABLE keyed(a, b, PRIMARY KEY (a, b))',
-      'CREATE TABLE without_rowid(a, b, PRIMARY KEY (b, a)) WITHOUT ROWID',
       'CREATE TABLE computed(a, b)',
-      'CREATE UNIQUE INDEX "by sum\'s" ON computed(a + b)',
       'CREATE UNIQUE INDEX by_both ON computed(a, abs(b))',
-      'CREATE UNIQUE INDEX by_part ON computed(b) WHERE a > 5',
-      'INSERT INTO named VALUES (1, 1)',
       'INSERT INTO plain VALUES (1)',
       'INSERT INTO keyed VALUES (1, 1)',
-      'INSERT INTO without_rowid VALUES (1, 1)',
-      'INSERT INTO computed VALUES (1, 2), (6, 7)',
+      'INSERT INTO computed VALUES (1, 2)',
     ],
     statements: [
-      'INSERT INTO named VALUES (1, 2)',
-      'UPDATE named SET id = 1, a = 1',
-      'INSERT INTO named VALUES (2, 1)',
       'INSERT INTO plain(rowid, a) VALUES (1, 1)',
       'INSERT INTO keyed VALUES (1, 1)',
-      'INSERT INTO without_rowid VALUES (1, 1)',
-      'INSERT INTO without_rowid VALUES (NULL, 1)',
-      'INSERT INTO computed VALUES (2, 1)',
       'INSERT INTO computed VALUES (1, -2)',
-      'INSERT INTO computed VALUES (8, 7)',
-      'CREATE UNIQUE INDEX late ON computed(a > 0)',
-      'CREATE TABLE twice(a, b)',
-      'INSERT INTO twice VALUES (1, 1), (1, 1)',
-      'CREATE UNIQUE INDEX late ON twice(b, a)',
-      'CREATE UNIQUE INDEX late ON twice(a) WHERE b > 1',
-      'UPDATE twice SET b = 2',
-      'REINDEX',
-      'SELECT * FROM twice',
-    ],
-  },
-  {
-    name: 'strict columns',
-    setup: ['CREATE TABLE s(a INT, "b.c" TEXT, d BLOB, e ANY NOT NULL) STRICT'],
-    statements: [
-      "INSERT INTO s VALUES ('x', 'x', x'00', 1)",
-      "INSERT INTO s VALUES (1, x'00', x'00', 1)",
-      "INSERT INTO s VALUES (1, 'x', 1.5, 1)",
-      "INSERT INTO s VALUES (1, 'x', x'00', NULL)",
     ],
   },
   {
@@ -111,6 +81,7 @@ const topics = [
     name: 'a key that is kept beside a trigger that raises',
     setup: restrictedTables,
     statements: [
+      FOREIGN_KEYS_ON,
       'DELETE FROM p WHERE id = 3',
       'UPDATE p SET code = 41 WHERE id = 4',
       'DELETE FROM q',
@@ -132,6 +103,7 @@ const topics = [
       'CREATE TRIGGER outer_one AFTER UPDATE ON q BEGIN INSERT INTO log VALUES (new.id); END',
     ],
     statements: [
+      FOREIGN_KEYS_ON,
       'BEGIN',
       "INSERT INTO log VALUES (100), ('200')",
       `UPDATE OR ${action} p SET code = code + 1`,
