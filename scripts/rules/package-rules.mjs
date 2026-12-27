@@ -3,11 +3,7 @@
 import { findNestedBlockEnd } from '../text/nested-block.mjs';
 import { parseMarkdownTable } from './markdown-table.mjs';
 
-const unconfinedFilePaths = [
-  'packages/sqlite/src/connection.rt',
-  'packages/sqlite/src/settings.rt',
-  'packages/sqlite_vfs/src/linux.rt',
-];
+const unconfinedFilePaths = ['packages/sqlite/src/connection.rt', 'packages/sqlite_vfs/src/linux.rt'];
 const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
 const CRATE_NAME_PREFIX = 'rattlebell__';
 const TABLE_NAME_PREFIX = 'sqlite_';
