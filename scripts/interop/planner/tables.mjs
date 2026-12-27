@@ -1,6 +1,6 @@
 import { buildEdgeValues, collations, encodeText, pickOperand } from '../values.mjs';
 import { writeWord } from './expressions.mjs';
-import { writeConflictClause } from './sql-parts.mjs';
+import { buildNumbers, writeConflictClause } from './sql-parts.mjs';
 
 // A table made from a seed: { name, keys, conflictTargets, columns, indexes, setup, isStrict, hasSamples }. keys holds
 // each name by which a statement reaches the rowid or the first column of the key, in the order of which the rows
@@ -321,7 +321,7 @@ const repeatRow = (random, { name, columns }) =>
   const row = `(SELECT * FROM ${name} LIMIT 1 OFFSET ${random.pickBelow(10)})`;
 
   return [
-    `WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < ${count}) ` +
+    `${buildNumbers(count)} ` +
       `INSERT OR IGNORE INTO ${name}(${written.join(', ')}) SELECT ${written.join(', ')} FROM n, ${row}`,
   ];
 };
