@@ -31,10 +31,12 @@ use crate::bound::query::{
 };
 use crate::bound::QueryId;
 use crate::depth::{INNER_EXPANSION_LEVELS, INNER_QUERY_LEVELS, SOURCE_QUERY_LEVELS};
-use crate::environment::Action;
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
-use crate::walk::{core_at, walk_all, walk_expression, walk_joined_expressions, Node, Step, Visitor};
+use crate::walk::{
+    core_at, walk_all, walk_clauses_behind, walk_expression, walk_joined_expressions, ClausesBehind, Node, Step,
+    Visitor,
+};
 
 /// A query whose sources and stars are known, and whose names are not looked at yet.
 pub(crate) struct ExpandedSelect<'a> {
@@ -44,6 +46,8 @@ pub(crate) struct ExpandedSelect<'a> {
     pub(crate) source: &'a [u8],
     pub(crate) order_by: &'a [OrderingTerm],
     pub(crate) limit: Option<&'a RowLimit>,
+    /// The common tables that can be read around its WITH.
+    pub(crate) reach_around: Reach<'a>,
     /// Set for a common table that reads itself.
     pub(crate) recursion: Option<Recursion>,
     /// Where the name of the common table stands that it is the query of.
@@ -278,7 +282,7 @@ impl<'a> Binder<'a> {
     ) -> Nested<T> {
         let was_in_query = std::mem::replace(&mut self.queries.is_in_query, true);
         if !was_in_query {
-            self.queries.outer_cause = self.text.cause;
+            self.queries.outer_cause = self.text.cause.of_program;
         }
         let outer_fault = self.type_fault.take();
         let mut bound = bind(self);
@@ -344,18 +348,27 @@ impl<'a> Binder<'a> {
         select: &'a Select,
         order_by: &'a [OrderingTerm],
     ) -> Nested<ExpandedSelect<'a>> {
+        let behind = ClausesBehind { order_by, limit: select.limit.as_ref() };
+        let operators = select.compounds.iter().map(|compound| compound.operator);
+        let (inside, outside) = if self.queries.expands_all && self.orders_outside(operators, order_by)? {
+            (ClausesBehind::default(), behind)
+        } else {
+            (behind, ClausesBehind::default())
+        };
         let outer = self.enter_with(&select.with)?;
-        let cores = self.expand_cores(select, order_by, 0..select.compounds.len() + 1, None);
-        self.queries.reach = outer;
-        Ok(ExpandedSelect::new(select, order_by, self.text.bytes, cores?))
+        let cores = self.expand_cores(select, inside, 0..select.compounds.len() + 1, None);
+        self.queries.reach = outer.clone();
+        let cores = cores?;
+        self.expand_inner_queries(|found| walk_clauses_behind(outside, found))?;
+        Ok(ExpandedSelect { reach_around: outer, ..ExpandedSelect::new(select, order_by, self.text.bytes, cores) })
     }
 
-    /// Some queries of a compound with these terms as its ORDER BY. `own` is the common table whose query it is, for those
-    /// of them that read it.
+    /// Some queries of a compound with these clauses behind its last one. `own` is the common table whose query it is,
+    /// for those of them that read it.
     pub(crate) fn expand_cores(
         &mut self,
         select: &'a Select,
-        order_by: &'a [OrderingTerm],
+        behind: ClausesBehind<'a>,
         places: std::ops::Range<usize>,
         own: Option<&OwnTable<'a>>,
     ) -> Nested<Vec<ExpandedCore<'a>>> {
@@ -366,7 +379,7 @@ impl<'a> Binder<'a> {
                 let is_star_fault = expanded.as_ref().is_err_and(|(_, is_star_fault)| *is_star_fault);
                 if expanded.is_ok() || is_star_fault {
                     // SQLite goes on behind a star that means nothing, and shows the fault it meets last.
-                    self.expand_inner_queries(|found| walk_joined_expressions(select, order_by, place, found))?;
+                    self.expand_inner_queries(|found| walk_joined_expressions(select, behind, place, found))?;
                 }
             }
             let kinds = expanded.map_err(|(fault, _)| fault)?;
@@ -441,7 +454,7 @@ impl<'a> Binder<'a> {
     ) -> Nested<Box<BoundResults>> {
         let outer_cause = self.queries.outer_cause;
         if expanded.is_computed_apart() {
-            self.queries.outer_cause = self.text.cause;
+            self.queries.outer_cause = self.text.cause.of_program;
         }
         let bound = self.bind_whole_select(expanded, is_statement);
         self.queries.outer_cause = outer_cause;
@@ -457,7 +470,7 @@ impl<'a> Binder<'a> {
         let is_ordered_outside = self.is_ordered_outside(expanded)?;
         let permission = self.ask_for_whole_select(expanded, is_statement, is_ordered_outside)?;
         let limit = match expanded.limit {
-            Some(limit) => Some(self.bind_limit_of(expanded, limit)?),
+            Some(limit) => Some(self.bind_limit_of(expanded, is_ordered_outside, limit)?),
             None => None,
         };
         let limit = if permission == Permission::Ignored { Some(no_rows()) } else { limit };
@@ -478,13 +491,7 @@ impl<'a> Binder<'a> {
         is_statement: bool,
         is_ordered_outside: bool,
     ) -> Nested<Permission> {
-        let cause = self.text.cause;
-        if std::mem::take(&mut self.queries.is_unnamed) {
-            self.text.cause = None;
-        }
-        let answer = self.authorize(Action::Select, None);
-        self.text.cause = cause;
-        let permission = match answer {
+        let permission = match self.authorize_query() {
             Err(fault) if is_statement => return Err(Box::new(fault)),
             answer => self.unless_denied(answer),
         };
@@ -524,11 +531,14 @@ impl<'a> Binder<'a> {
             }
         }
         let mut parts = parts.into_iter();
-        let mut first = parts.next().unwrap_or_else(|| BoundPart::of_core(BoundCore::nothing()));
+        let mut first = match parts.next() {
+            Some(first) => first,
+            None => BoundPart::of_core(BoundCore::nothing(self.numbering.next_query()?)),
+        };
         let mut compounds = Vec::with_capacity(expanded.cores.len());
         let mut last_types = first.last_descriptions.take();
         for (operator, part) in expanded.operators().zip(parts) {
-            let core = if part.is_ignored { BoundCore::nothing() } else { part.core };
+            let core = if part.is_ignored { BoundCore::nothing(part.core.original()) } else { part.core };
             compounds.push(BoundCompound { operator, core });
             last_types = Some(part.descriptions);
         }
@@ -545,7 +555,7 @@ impl<'a> Binder<'a> {
         });
         let select = BoundSelect {
             columns: columns.collect(),
-            first: if first.is_ignored { BoundCore::nothing() } else { first.core },
+            first: if first.is_ignored { BoundCore::nothing(first.core.original()) } else { first.core },
             compounds,
             compound_collations,
             order_by,
@@ -617,7 +627,7 @@ impl<'a> Binder<'a> {
 
     /// Asks the authorizer for a query that SQLite comes by only once it writes the program.
     pub(crate) fn ask_for_select(&mut self) -> Permission {
-        let answer = self.authorize(Action::Select, None);
+        let answer = self.authorize_query();
         self.unless_denied(answer)
     }
 
@@ -630,9 +640,16 @@ impl<'a> Binder<'a> {
         })
     }
 
-    /// The clause belongs to the last query, so a query in it reads the common tables that this one does.
-    fn bind_limit_of(&mut self, expanded: &ExpandedSelect<'a>, limit: &'a RowLimit) -> Nested<Box<BoundLimit>> {
-        let reach = expanded.cores.last().map(|last| last.reach.clone()).unwrap_or_default();
+    /// The clause belongs to the last query, so a query in it reads the common tables that this one does, or to the
+    /// query that SQLite puts around the compound, outside of its WITH.
+    fn bind_limit_of(
+        &mut self,
+        expanded: &ExpandedSelect<'a>,
+        is_ordered_outside: bool,
+        limit: &'a RowLimit,
+    ) -> Nested<Box<BoundLimit>> {
+        let last = expanded.cores.last().filter(|_| !is_ordered_outside);
+        let reach = last.map_or(&expanded.reach_around, |last| &last.reach).clone();
         self.within_reach(reach, |binder| binder.bind_limit(limit))
     }
 
@@ -916,7 +933,15 @@ impl<'a> ExpandedSelect<'a> {
 
     /// Queries with no clause behind them.
     pub(crate) fn of_cores(cores: Vec<ExpandedCore<'a>>, source: &'a [u8]) -> ExpandedSelect<'a> {
-        ExpandedSelect { cores, source, order_by: &[], limit: None, recursion: None, common_table_at: None }
+        ExpandedSelect {
+            cores,
+            source,
+            order_by: &[],
+            limit: None,
+            reach_around: Reach::default(),
+            recursion: None,
+            common_table_at: None,
+        }
     }
 
     /// A query that SQLite makes up, of its sources and columns alone.
