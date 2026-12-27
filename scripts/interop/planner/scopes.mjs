@@ -91,6 +91,18 @@ export const pickTable = (random, { tables, ...source }) =>
   return buildSource(random, { ...source, table: random.pickFrom(tables) });
 };
 
+// What write gives for a place where no compound of the statement is ordered by a COLLATE, since sqlite3 loses rows by it
+// there. What is written in between looks at the statement.
+export const writeWithoutCollatedOrder = (statement, write) =>
+{
+  const { losesCollatedRows = false } = statement;
+  statement.losesCollatedRows = true;
+  const written = write();
+  statement.losesCollatedRows = losesCollatedRows;
+
+  return written;
+};
+
 export const mergeScopes = (random, scopes) =>
 {
   const merge = (part) => scopes.flatMap((scope) => scope[part]);

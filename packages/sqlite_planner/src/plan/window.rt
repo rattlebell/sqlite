@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+//! How the rows of a query go through a window.
+
+use rattlebell__sqlite_functions::Implementation;
+use rattlebell__sqlite_schema::{BoundExpression, BoundFrameBound};
+use rattlebell__sqlite_syntax::{FrameExclusion, FrameUnit};
+
+use crate::expression::constant::literal_integer;
+use crate::expression::window::{WindowArguments, WindowStep};
+use crate::plan::loops::LoopPlan;
+use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
+
+/// The rows of a query with windows. Those of a partition stand in a table until no frame needs them any more, and each
+/// one goes out once all rows of its frame are there.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowPlan {
+    /// The loop over the query within, `WindowStep::input`.
+    pub(crate) loops: LoopPlan<SelectPlan>,
+    pub(crate) step: WindowStep<SelectPlan>,
+    /// The turn behind which nobody reads a row any more, so that it leaves the table. There is none where the rows
+    /// stay as long as their partition. `eDelete` of `WindowCodeArg` in `window.c`.
+    pub(crate) last_turn: Option<RowTurn>,
+}
+
+/// What each row of a partition has its turn for, one behind the other. `WINDOW_AGGSTEP` and its siblings in `window.c`.
+#[derive(Debug, Clone, Copy, std::cmp::PartialEq)]
+pub(crate) enum RowTurn {
+    /// It comes into the frame.
+    TakenIn,
+    /// It goes out of the frame.
+    TakenOut,
+    /// It goes to the query around, with what the calls give for its frame.
+    GivenOut,
+}
+
+impl WindowPlan {
+    pub(crate) fn new(loops: LoopPlan<SelectPlan>, step: WindowStep<SelectPlan>) -> WindowPlan {
+        let last_turn = step.last_turn();
+        WindowPlan { loops, step, last_turn }
+    }
+
+    /// The expressions that are computed for the rows or for a partition.
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &PlannedExpression> {
+        let of_calls = self.step.calls.iter().flat_map(|call| match &call.arguments {
+            WindowArguments::Computed(arguments) => &arguments[..],
+            WindowArguments::Columns(_) => &[],
+        });
+        of_calls.chain([&self.step.frame.start, &self.step.frame.end].into_iter().filter_map(distance_of))
+    }
+}
+
+/// How far away from the row at hand a frame begins or ends, where it says so.
+pub(crate) fn distance_of(bound: &BoundFrameBound<SelectPlan>) -> Option<&PlannedExpression> {
+    match bound {
+        BoundFrameBound::Preceding(distance) | BoundFrameBound::Following(distance) => Some(distance),
+        BoundFrameBound::Unbounded | BoundFrameBound::CurrentRow => None,
+    }
+}
+
+impl WindowStep<SelectPlan> {
+    /// Whether the rows of each frame are gathered anew, as EXCLUDE has it. SQLite does so for EXCLUDE NO OTHERS too,
+    /// which a sum shows by how it is rounded.
+    pub(crate) fn gathers_anew(&self) -> bool {
+        self.frame.exclusion != FrameExclusion::Unwritten
+    }
+
+    /// Whether a function reads rows of the frame by their places, or each frame is gathered anew, so that rows stay
+    /// for that. `windowCacheFrame`.
+    fn looks_back(&self) -> bool {
+        self.gathers_anew()
+            || self.calls.iter().any(|call| {
+                matches!(call.function.implementation(), Implementation::FrameRow { .. } | Implementation::OffsetRow(_))
+            })
+    }
+
+    fn last_turn(&self) -> Option<RowTurn> {
+        // A distance that is known to be more than 0. The rows of RANGE have others by their values.
+        let is_apart = |distance: &BoundExpression<SelectPlan>| {
+            self.frame.unit != FrameUnit::Range && literal_integer(distance).is_some_and(|distance| distance > 0)
+        };
+        match (&self.frame.start, &self.frame.end) {
+            (BoundFrameBound::Following(distance), _) => is_apart(distance).then_some(RowTurn::GivenOut),
+            (BoundFrameBound::Unbounded, _) if self.looks_back() => None,
+            (BoundFrameBound::Unbounded, BoundFrameBound::Preceding(distance)) => {
+                is_apart(distance).then_some(RowTurn::TakenIn)
+            }
+            (BoundFrameBound::Unbounded, _) => Some(RowTurn::GivenOut),
+            (BoundFrameBound::Preceding(_) | BoundFrameBound::CurrentRow, _) => Some(RowTurn::TakenOut),
+        }
+    }
+}

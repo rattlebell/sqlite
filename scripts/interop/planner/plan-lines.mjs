@@ -2,7 +2,8 @@
 
 const numberPattern = /\b(SUBQUERY |subquery-|join-)(\d+)/gu;
 
-// The plan where each query behind an IN that has its lines a second time is said to be used again.
+// The plan where each query behind an IN that has its lines a second time is said to be used again. SQLite writes one
+// that reads the row at hand from a copy each time, so the queries that it makes for the windows there have new numbers.
 export const withReusedSets = (plan) =>
 {
   const seenNumbers = new Set();
@@ -11,7 +12,7 @@ export const withReusedSets = (plan) =>
   return plan.flatMap((line) =>
   {
     const { id, parent, detail } = line;
-    const number = /^LIST SUBQUERY (\d+)$/u.exec(detail)?.[1];
+    const number = /^(?:CORRELATED )?LIST SUBQUERY (\d+)$/u.exec(detail)?.[1];
     const isSeen = seenNumbers.has(number);
 
     if (leftOut.has(parent) || isSeen)
@@ -29,6 +30,45 @@ export const withReusedSets = (plan) =>
 
     return [line];
   });
+};
+
+const listLinesBelow = (plan, place) =>
+{
+  const ids = new Set([plan[place].id]);
+  const end = plan.findIndex(({ id, parent }, i) => i > place && !(ids.has(parent) && ids.add(id)));
+
+  return plan.slice(place + 1, end < 0 ? plan.length : end);
+};
+
+const hasSameShape = (lines, others) =>
+{
+  const write = (listed) => listed.map(({ detail }) => detail.replaceAll(numberPattern, '$1')).join('\n');
+
+  return write(lines) === write(others);
+};
+
+// The plan where a query for a value that has its lines a second time has the numbers of the first time there. SQLite
+// writes the first operand of a BETWEEN and of a CASE from a copy each time too.
+export const withFirstNumbers = (plan) =>
+{
+  const firstPlaces = new Map();
+  const numbered = [...plan];
+
+  for (const [place, { detail }] of plan.entries())
+  {
+    const number = /^(?:CORRELATED )?SCALAR SUBQUERY (\d+)$/u.exec(detail)?.[1];
+    const firstPlace = firstPlaces.get(number) ?? place;
+    const lines = listLinesBelow(numbered, place);
+    const firstLines = listLinesBelow(numbered, firstPlace);
+
+    if (number !== undefined && hasSameShape(lines, firstLines))
+    {
+      firstPlaces.set(number, firstPlace);
+      numbered.splice(place + 1, lines.length, ...lines.map((line, i) => ({ ...line, detail: firstLines[i].detail })));
+    }
+  }
+
+  return numbered;
 };
 
 // The lines of a plan as a reader wants to see them, each indented below the one it belongs to. The numbers of the

@@ -1,7 +1,7 @@
 import { isPicked, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { writeCondition, writeSearched, writeSearchTerm } from './conditions.mjs';
-import { mergeScopes, pickTable } from './scopes.mjs';
+import { mergeScopes, pickTable, writeWithoutCollatedOrder } from './scopes.mjs';
 import { innerQueriesOver, writeQuery } from './statements.mjs';
 
 // Queries made from a seed over several tables of tables.mjs, each a source of scopes.mjs. A new form of an ON is a
@@ -30,12 +30,8 @@ const terms = repeatByWeight([
 const writeOn = (random, joined, before) =>
 {
   const count = random.pickFrom([1, 1, 1, 2, 2, 3]);
-  const { statement } = joined;
-  const { isInOn = false } = statement;
-  // What is written in between looks at it.
-  statement.isInOn = true;
-  const conditions = Array.from({ length: count }, () => random.pickFrom(terms)(random, joined, before));
-  statement.isInOn = isInOn;
+  const conditions = writeWithoutCollatedOrder(joined.statement, () =>
+    Array.from({ length: count }, () => random.pickFrom(terms)(random, joined, before)));
 
   return ` ON ${conditions.join(' AND ')}`;
 };

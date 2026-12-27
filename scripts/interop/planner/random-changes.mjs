@@ -11,6 +11,7 @@ import {
 } from './statements.mjs';
 import { writeStoredValue } from './tables.mjs';
 import { writeUpserts } from './upserts.mjs';
+import { withoutLongTexts } from './windows.mjs';
 
 // Changes made from a seed over a table of tables.mjs. The target of one is
 // { table, scope, written, writeRead, pickJoined }: scope is that of the rows that change, written names the table as an
@@ -254,12 +255,10 @@ const pickTableOf = (random, { tables, ...source }) =>
   return pickTable(random, { ...source, tables: listStoredTables(tables) });
 };
 
-// A statement that changes one of the tables of buildViewedTables, whose expressions hold queries over all of them. A
-// third has common tables in front.
-export const buildChangeWithQueries = (random, database, encoding) =>
+const buildChangeOver = (traits) => (random, database, encoding) =>
 {
   const table = random.pickFrom(listStoredTables(database.tables));
-  const statement = { hasFault: !isPicked(random, 4), takesCompounds: isPicked(random, 4) };
+  const statement = { ...traits, hasFault: !isPicked(random, 4), takesCompounds: isPicked(random, 4) };
   const count = isPicked(random, 3) ? 1 + random.pickBelow(2) : 0;
   const { written: named, tables } = writeNamedTables(random, database.tables, encoding, { statement, count });
   // By its own name, which RETURNING knows alone, and which no query within the statement has.
@@ -280,3 +279,10 @@ export const buildChangeWithQueries = (random, database, encoding) =>
 
   return encodeStatement(`${named}${change}`);
 };
+
+// A statement that changes one of the tables of buildViewedTables, whose expressions hold queries over all of them. A
+// third has common tables in front.
+export const buildChangeWithQueries = buildChangeOver({});
+
+// The same, where many of the queries have calls over windows.
+export const buildChangeWithWindows = withoutLongTexts(buildChangeOver({ takesWindows: true }));
