@@ -10,12 +10,13 @@ use rattlebell__sqlite_vm::{Affinity, BinaryOperator};
 
 use crate::bind::column::affinity_of_joined;
 use crate::bind::query::{BoundPart, ExpandedCore, ExpandedCoreKind, ExpandedSelect, Nested};
+use crate::bind::result_name::ResultDescription;
 use crate::binder::{Binder, Scope};
 use crate::bound::comparison::ValueType;
 use crate::bound::expression::{
     BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, ExpressionCollation, RowField, RowReference,
 };
-use crate::bound::query::{BoundCore, BoundQuery, BoundSourceKind, RowForm};
+use crate::bound::query::{BoundCore, BoundQuery, BoundResultColumn, BoundSourceKind, RowForm};
 use crate::bound::{CommonTableId, SourceId};
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
@@ -155,29 +156,46 @@ fn collated_result(parts: &[BoundPart], column: usize) -> Option<(&BoundPart, &B
     })
 }
 
+/// What a column of a query is for the one that reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnType {
+    pub(crate) value: ValueType,
+    /// `BoundResultColumn::is_text_with_numbers`.
+    pub(crate) is_text_with_numbers: bool,
+}
+
+impl ColumnType {
+    pub(crate) fn of_column(column: &BoundResultColumn) -> ColumnType {
+        ColumnType { value: ValueType::of_column(column), is_text_with_numbers: column.is_text_with_numbers }
+    }
+}
+
 /// The types of the columns of a compound, which the leftmost query that has one gives. Where another query gives values
 /// that do not fit it, the column takes everything. `own` is the common table whose query it is: SQLite looks for the
 /// types from the first column on, and each reads there what is known so far. `scopes` are those of the queries around
 /// it, as `Scope::lacks_types_of` counts for them. `sqlite3SubqueryColumnTypes` in `select.c`.
-pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>, scopes: &[Scope]) -> Vec<ValueType> {
-    let queries: Vec<TypedQuery<'_>> = parts.iter().flat_map(|part| typed_queries(&part.core, own)).collect();
+pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>, scopes: &[Scope]) -> Vec<ColumnType> {
+    let queries: Vec<TypedQuery<'_>> = parts.iter().flat_map(|part| typed_queries(part, own)).collect();
     let count = parts.first().map_or(0, |part| part.descriptions.len());
-    let mut types = Vec::with_capacity(count);
+    let mut types: Vec<ColumnType> = Vec::with_capacity(count);
     // The columns behind the current one have no affinity yet.
     let mut known: Vec<Option<Affinity>> = Vec::with_capacity(count);
     for column in 0..count {
         known.push(None);
-        let mut kinds = 0;
+        // The kinds of the values of the query that gives the type, which alone need not fit it, and those of all others.
+        let (mut own_kinds, mut kinds) = (0, 0);
         for query in &queries {
             let result = query.result(column);
-            if known[column].is_none() {
+            let is_typed = known[column].is_some();
+            if !is_typed {
                 known[column] = result.and_then(|result| query.known_types(&known, scopes).affinity_of(result));
-                if known[column].is_some() {
-                    // The values of the query that gives the type are the only ones that need not fit it.
-                    continue;
-                }
             }
-            kinds |= result.map_or(ANYTHING, |result| kinds_of(result, query.known_types(&known, scopes)));
+            let found = result.map_or(ANYTHING, |result| kinds_of(result, query.known_types(&known, scopes)));
+            if !is_typed && known[column].is_some() {
+                own_kinds = found;
+            } else {
+                kinds |= found;
+            }
         }
         let first = queries.first().and_then(|query| query.result(column));
         if queries.len() > 1 {
@@ -185,9 +203,14 @@ pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>, scop
             known[column] = known[column].map(|affinity| fit(affinity, kinds, is_cast));
         }
         let collated = first.filter(|first| !takes_untyped_collation(first, scopes));
-        types.push(ValueType {
-            affinity: known[column],
-            collation: collated.and_then(|collated| collated.collation.clone()),
+        let is_text_with_numbers = known[column] == Some(Affinity::Text)
+            && (own_kinds & NUMBER != 0 || queries.iter().any(|query| query.is_text_with_numbers(column, &types)));
+        types.push(ColumnType {
+            value: ValueType {
+                affinity: known[column],
+                collation: collated.and_then(|collated| collated.collation.clone()),
+            },
+            is_text_with_numbers,
         });
     }
     types
@@ -198,6 +221,7 @@ pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>, scop
 struct TypedQuery<'q> {
     /// Its results, or `None` for a routine, whose columns are those of a table without types.
     results: Option<&'q [BoundExpression]>,
+    descriptions: &'q [ResultDescription],
     /// The source that is the common table it stands in.
     own_source: Option<SourceId>,
 }
@@ -214,6 +238,21 @@ struct KnownTypes<'k> {
 impl<'q> TypedQuery<'q> {
     fn result(&self, column: usize) -> Option<&'q BoundExpression> {
         self.results.and_then(|results| results.get(column))
+    }
+
+    /// Whether a result is a column that `BoundResultColumn::is_text_with_numbers` tells of. `types` are those that are
+    /// known of the common table it stands in, as `column_types` finds them.
+    fn is_text_with_numbers(&self, column: usize, types: &[ColumnType]) -> bool {
+        match self.result(column).map(|result| &result.without_collations().kind) {
+            Some(BoundExpressionKind::Column(BoundColumn {
+                row: RowReference::Source(source),
+                field: RowField::Column(index),
+                ..
+            })) if self.own_source == Some(*source) => {
+                types.get(index.position()).is_some_and(|own| own.is_text_with_numbers)
+            }
+            _ => self.descriptions.get(column).is_some_and(|result| result.is_text_with_numbers),
+        }
     }
 
     fn known_types<'k>(&self, affinities: &'k [Option<Affinity>], scopes: &'k [Scope]) -> KnownTypes<'k> {
@@ -266,16 +305,15 @@ fn takes_untyped_collation<'s>(result: &BoundExpression, scopes: impl IntoIterat
     }
 }
 
-/// The queries that SQLite has for a core: one for each row of VALUES that is none of a routine.
-fn typed_queries(core: &BoundCore, own: Option<CommonTableId>) -> Vec<TypedQuery<'_>> {
-    match core {
-        BoundCore::Query(query) => {
-            vec![TypedQuery { results: Some(&query.results), own_source: own_source(query, own) }]
-        }
+/// The queries that SQLite has for a part of a compound: one for each row of VALUES that is none of a routine.
+fn typed_queries(part: &BoundPart, own: Option<CommonTableId>) -> Vec<TypedQuery<'_>> {
+    let typed = |results, own_source| TypedQuery { results, descriptions: &part.descriptions, own_source };
+    match &part.core {
+        BoundCore::Query(query) => vec![typed(Some(&query.results[..]), own_source(query, own))],
         BoundCore::Values { form: RowForm::Queries, rows, .. } => {
-            rows.iter().map(|row| TypedQuery { results: Some(row), own_source: None }).collect()
+            rows.iter().map(|row| typed(Some(&row[..]), None)).collect()
         }
-        BoundCore::Values { form: RowForm::Routine, .. } => vec![TypedQuery { results: None, own_source: None }],
+        BoundCore::Values { form: RowForm::Routine, .. } => vec![typed(None, None)],
     }
 }
 
