@@ -197,6 +197,15 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     statement gives it, and without those that give nothing a value. They held every value that was written. Only beside
     a FROM, for a stored table and for a view, they still do. Those of a virtual table stand in the order of its columns
     there, behind that of the key.
+- tell a planner what functions over windows need (#107)
+  - `BoundQuery` has the fields `ends_values`, whether it is the last row of rows of VALUES that are queries of their
+    own, and `is_copy`, whether SQLite copied it behind an alias. `Numbering::renew` sets that one.
+  - `BoundWindowCall` has the field `is_from_alias`, whether it came into a term of ORDER BY with the alias of a result.
+  - `BoundAggregate` has the field `keeps_asked_subtype` and `ResultOrder` the field `copied`, for a planner that moves
+    them. `prepare` gives `false` and `None`.
+  - The parts of a `BoundWindowCall` come in the order of SQLite: the arguments, the ORDER BY, the PARTITION BY, and the
+    FILTER. The FILTER came before the window, and the PARTITION BY before the ORDER BY.
+  - The queries in a window behind WINDOW keep the `original` of the first use for each call that names the window.
 
 ### Features
 
@@ -257,9 +266,17 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     which gives what an assignment assigns, and `BoundCore::nothing`, a query without a row, are public.
 - tell the fields that find a row (#105)
   - `Table::key_fields` gives the rowid, or the columns of the key of a table WITHOUT ROWID.
+- tell a planner what functions over windows need (#107)
+  - `BoundWindow::is_same` answers whether calls over two windows go through the rows together, as in SQLite.
 
 ### Fixes
 
+- tell a planner what functions over windows need (#107)
+  - Of the faults that SQLite finds only as it writes the queries of a compound, that of the first query is reported. It
+    was that of the last one. A call with OVER in GROUP BY goes before such a fault in the sources, the results, and the
+    WHERE of its query: `SELECT b = b COLLATE nope, row_number() OVER () FROM t GROUP BY 2` is
+    `misuse of window function row_number()`.
+  - A compound behind WINDOW that a COLLATE orders sorts its rows outside, as anywhere else. SQLite loses rows there.
 - hold the query of an UPDATE with a FROM clause to the limit on columns (#105)
   - SQLite computes such an UPDATE by a query with the key of the row and a value for each assigned column. Where these
     are more than `Limit::Columns` allows, 2000 by default, the statement is `too many columns in result set`. It was

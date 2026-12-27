@@ -301,6 +301,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     an `UPDATE sqlite_schema`.
 - tell the attached databases from those that every connection has (#99)
   - `DatabaseId::is_attached` answers it.
+- tell a planner what functions over windows need (#107)
+  - `Instruction::ResetAccumulator` has an accumulator begin anew without asking for its value, for a frame that is
+    computed from its first row again.
 
 ### Fixes
 
