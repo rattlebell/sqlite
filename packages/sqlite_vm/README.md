@@ -144,8 +144,9 @@ The machine:
   whether it is open. With `is_query_only` each statement that would write fails.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
   of its whole family, 19 there. `VmError::needs_log_rights` tells a write-ahead log that the program may not have from
-  a missing file, which can have the same code. The error itself says what the machine met and names nothing of the
-  database: the text of SQLite for the person who wrote the statement is `message`.
+  a missing file, which can have the same code, and `VmError::needs_journal_rights` a journal that it may not create.
+  The error itself says what the machine met and names nothing of the database: the text of SQLite for the person who
+  wrote the statement is `message`.
 
 A database as a whole, for what no program can say:
 
