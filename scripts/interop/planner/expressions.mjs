@@ -205,6 +205,11 @@ const kinds = [
 export const writeSubquery = (random, scope, resultCount = 1) =>
   `(${scope.writeInnerQuery(random, scope, resultCount)})`;
 
+// The set of an IN or a NOT IN. That of a NOT IN can be rows of VALUES, since no loop searches by it: the package
+// gathers those again for a condition behind such a loop, as its README says.
+export const writeSetQuery = (random, scope, operator, resultCount = 1) =>
+  `(${scope.writeInnerQuery(random, scope, resultCount, { canBeRows: operator === 'NOT IN' })})`;
+
 const writeRowOverQuery = (random, scope, write) =>
 {
   const count = 2 + random.pickBelow(2);
@@ -214,12 +219,19 @@ const writeRowOverQuery = (random, scope, write) =>
   return `${row} ${operator} ${writeSubquery(random, scope, count)}`;
 };
 
+const writeMembership = (random, scope, write) =>
+{
+  const operator = random.pickFrom(['IN', 'NOT IN']);
+
+  return `${write()} ${operator} ${writeSetQuery(random, scope, operator)}`;
+};
+
 // Those that hold a query, beside the others.
 const kindsWithQueries = [
   ...kinds,
   [4, (random, scope) => writeSubquery(random, scope)],
   [2, (random, scope) => `${random.pickFrom(['', 'NOT '])}EXISTS ${writeSubquery(random, scope)}`],
-  [3, (random, scope, write) => `${write()} ${random.pickFrom(['', 'NOT '])}IN ${writeSubquery(random, scope)}`],
+  [3, writeMembership],
   [1, writeRowOverQuery],
 ];
 

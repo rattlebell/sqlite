@@ -1,6 +1,6 @@
 import { repeatByWeight } from '../random.mjs';
 import { collations } from '../values.mjs';
-import { pickCalled, writeExpression, writeLiteral, writeRow, writeSubquery } from './expressions.mjs';
+import { pickCalled, writeExpression, writeLiteral, writeRow, writeSetQuery, writeSubquery } from './expressions.mjs';
 
 // The conditions of WHERE, made from a seed over a scope as statements.mjs builds it. A condition is one or more terms
 // that hold together. Half of the terms ask for a value that a tree of the table is ordered by: a new form of such a
@@ -66,7 +66,9 @@ const writeSetSearch = (random, scope) =>
   const count = random.pickFrom([1, 1, 1, 2, 3]);
   const searched = count === 1 ? writeSearched(random, scope) : writeRow(count, () => writeSearched(random, scope));
 
-  return `${searched} ${pickMembership(random)} ${writeSubquery(random, scope, count)}`;
+  const operator = pickMembership(random);
+
+  return `${searched} ${operator} ${writeSetQuery(random, scope, operator, count)}`;
 };
 
 const writeNullTest = (random, scope) =>
