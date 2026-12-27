@@ -343,10 +343,10 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   whole transaction, also one begun by hand. Only a long value under a statement that just reads costs nothing. SQLite
   keeps a journal of a program that can write several rows and can fail by itself. The first is what
   `ProgramBuilder::set_writes_several_rows` says. A program that says nothing counts as such a one, so its writer says
-  `false` for one row. The second `build` reads off the instructions, such as a `Fail` that aborts, a function, or a
-  `CreateTree` of an index, and `ProgramBuilder::allow_abort` says it where SQLite calls a function and the program does
-  not. An `Invoke` counts as one that can fail, whatever its routine does, so behind a trigger that cannot fail a
-  transaction goes on that SQLite rolls back.
+  `false` for one row. The second `build` reads off the instructions of every routine, such as a `Fail` that aborts or a
+  function, and off their calls: a routine that calls itself can come to the limit of nested ones.
+  `ProgramBuilder::allow_abort` says it where no instruction shows it, such as for the violation of a foreign key that
+  no action mends.
 - `COMMIT` that finds another program in its way is `VmError::Btree` with `PagerError::Busy` and leaves the transaction
   open. The next step tries again. Where the flag of `Waiting` ends that wait, it is `VmError::Interrupted`, and the
   transaction is rolled back, as after any other interrupted write.
