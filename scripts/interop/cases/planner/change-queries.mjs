@@ -1,14 +1,9 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
+import {
+  LOG, clauses, createChangeCases, noteBy, queriedTables, takeBack, withCounters,
+} from '../../planner/change-topics.mjs';
 
 // Queries within the expressions of an INSERT, an UPDATE, and a DELETE, on both sides, with the rows of each table
 // behind each change.
-
-const source = [
-  'CREATE TABLE u(x INT, y TEXT, z)',
-  "INSERT INTO u VALUES (1, 'one', 10), (2, 'two', 20), (2, 'again', NULL), (4, '4', 40), (NULL, 'none', 50)",
-  'CREATE INDEX by_x ON u(x)',
-  'CREATE VIEW sums AS SELECT x, count(*) AS n, total(z) AS s FROM u GROUP BY x',
-];
 
 // Statements over a table t(a, b, c) with the key a and rows up to 5, which every shape of t takes.
 const listChanges = () =>
@@ -37,6 +32,8 @@ const listChanges = () =>
     'UPDATE t SET (b) = (SELECT max(x) FROM u), (c, b) = (SELECT x, z FROM u WHERE x = a)',
     'UPDATE t SET (b, c) = (SELECT 1)',
     'UPDATE t SET (b, c) = (SELECT 1, 2, 3)',
+    'UPDATE t SET (b, c) = (VALUES (a, 2))',
+    'UPDATE t SET (c, b) = (VALUES (a, 2), (3, 4))',
     'UPDATE t SET c = c + (SELECT count(*) FROM sums WHERE x <= a)',
 
     // A query over the table that changes sees the rows that changed before.
@@ -89,6 +86,11 @@ const listChanges = () =>
     'UPDATE t SET (b, c) = (SELECT max(i.y), o.z FROM u AS i WHERE i.x = o.x) FROM u AS o WHERE o.x = a',
     'UPDATE t SET c = o.z FROM u AS o WHERE o.x = a AND o.z = (SELECT max(z) FROM u WHERE x = o.x)',
     'UPDATE t SET c = (SELECT sum(c) FROM t AS i) FROM u AS o WHERE o.x = a RETURNING a, (SELECT sum(c) FROM t)',
+    'UPDATE t SET (b, c) = (VALUES (1, 2)) FROM u WHERE x = a',
+    'UPDATE t SET (b, c) = (VALUES (y, z)) FROM u WHERE x = a',
+    'UPDATE t SET (b, c) = (VALUES (1, 2), (3, 4)) FROM u WHERE x = a',
+    'UPDATE t SET (b, c) = (VALUES (y, z), (3, 4)) FROM u WHERE x = a RETURNING *',
+    'UPDATE t SET (b, c) = (VALUES (max(y), count(*)), (3, 4)) FROM u WHERE x = a',
   ];
 };
 
@@ -107,11 +109,11 @@ const shapes = [
   },
 ];
 
-const filling = "INSERT INTO t VALUES (1, 10, 5), (2, 20, 10), (3, 10, 15), (4, 'x', 20), (5, NULL, 25)";
+const FILLING = "INSERT INTO t VALUES (1, 10, 5), (2, 20, 10), (3, 10, 15), (4, 'x', 20), (5, NULL, 25)";
 
 const overShapes = shapes.map(({ name, creation }) => ({
   name: `queries within a change of ${name}`,
-  setup: [...creation, filling, ...source],
+  setup: [...creation, FILLING, ...queriedTables],
   statements: takeBack(listChanges()),
 }));
 
@@ -135,6 +137,19 @@ const failAtThirdRow = (clause) =>
   ];
 };
 
+// Each operand that SQLite copies before it computes it, as the rowid of the only row, which it asks for once more behind
+// the BEFORE triggers.
+const copiedOperands = [
+  'CASE (SELECT count(*) FROM u) WHEN 5 THEN 10 ELSE 20 END',
+  '10 + ((SELECT max(x) FROM u) BETWEEN 1 AND 4)',
+  '10 + (((SELECT count(*) FROM u), 1) IN (VALUES (5, 1), (6, 2)))',
+  '10 + (((SELECT count(*) FROM u), 1) IN (SELECT 5, 1))',
+];
+
+const changesOfRead = [
+  "INSERT INTO u VALUES (new.b, 'new', 5)", 'DELETE FROM u WHERE x = 4', 'UPDATE u SET x = x + 10 WHERE x = 4',
+];
+
 const readBehind = ['SELECT count(*), sum(a), sum(b) FROM t'];
 
 const inTransaction = (changes) => changes.flatMap((sql) =>
@@ -143,11 +158,49 @@ const inTransaction = (changes) => changes.flatMap((sql) =>
 const topics = [
   ...overShapes,
   {
+    // All columns take their values of one row, and what the index holds is read there within it too.
+    name: 'the row of an UPDATE with FROM over an index on an expression',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, d)', 'INSERT INTO t(a) VALUES (1), (2), (3), (4)', ...queriedTables,
+      'CREATE INDEX of_sum ON u(x, z + 1)',
+    ],
+    statements: takeBack([
+      'UPDATE t SET (b, c, d) = (SELECT z + 1, x, z + 1) FROM u WHERE x = a',
+      'UPDATE t SET (b, c) = (SELECT z + 1, n FROM sums WHERE sums.x = u.x) FROM u WHERE u.x = a',
+      'UPDATE t SET (b, c) = (SELECT s, n FROM sums WHERE s > z + 1 ORDER BY s), d = z + 1 FROM u WHERE u.x = a',
+      'UPDATE t SET (b, c) = (VALUES (z + 1, x), (0, 0)), d = z + 1 FROM u WHERE x = a',
+      'UPDATE t SET (b, c) = (VALUES (z + 1, x), (0, 0)), (d, c) = (VALUES (z + 1, 1), (0, 0)) FROM u WHERE x = a',
+      // An aggregate in a row that several columns share also reads its columns by themselves, which the index lacks.
+      'UPDATE t SET (b, c) = (SELECT max(z + 1), count(*)), d = max(z + 1) FROM u WHERE x = a',
+      'UPDATE t SET d = max(z + 1), (b, c) = (SELECT max(z + 1), count(*)) FROM u WHERE x = a',
+      'UPDATE t SET (b) = (SELECT max(z + 1)), d = max(z + 1) FROM u WHERE x = a',
+      'UPDATE t SET (b, c) = (VALUES (max(z + 1), count(*)), (0, 0)) FROM u WHERE x = a',
+    ]),
+  },
+  {
+    // SQLite takes an aggregate behind a row for another one than the same in the row, if several columns share that and
+    // it reads the rows. Alone, `max()` looks for the first row in its order, and DISTINCT for an index.
+    name: 'an aggregate within and beside the row of an UPDATE with FROM',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, d, e)', 'INSERT INTO t(a) VALUES (1), (2), (3), (4)',
+      ...queriedTables, 'CREATE INDEX of_z ON u(z)',
+    ],
+    statements: takeBack([
+      'UPDATE t SET (b, c) = (SELECT max(z), 1), d = max(z) FROM u',
+      'UPDATE t SET (c, b) = (SELECT 1, max(z)), d = max(z), e = max(z) FROM u WHERE x = a',
+      'UPDATE t SET (b, c) = (SELECT max(z), 1), (d, e) = (SELECT max(z), 1) FROM u',
+      'UPDATE t SET (b, c) = (SELECT count(DISTINCT z), 1), d = count(DISTINCT z) FROM u',
+      'UPDATE t SET (b) = (SELECT max(z)), d = max(z) FROM u',
+      'UPDATE t SET d = max(z), (b, c) = (SELECT max(z), 1), e = max(z) FROM u',
+      'UPDATE t SET (b, c) = (SELECT max(7), 1), d = max(7) FROM u',
+    ]),
+  },
+  {
     // The clauses of an upsert see the row that is in the way, the new one, and the table with the rows before it.
     name: 'queries within an upsert',
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c)', "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 'x')",
-      ...source,
+      ...queriedTables,
     ],
     statements: takeBack([
       'INSERT INTO t VALUES (1, 9, 9) ON CONFLICT DO UPDATE SET c = (SELECT count(*) FROM t)',
@@ -173,7 +226,7 @@ const topics = [
     // A query behind the first row sees what the triggers did for that one.
     name: 'queries within a change that starts triggers',
     setup: [
-      'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)', filling, ...source, LOG,
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)', FILLING, ...queriedTables, LOG,
       noteBy('note_insert', 'AFTER INSERT', 'new.a, new.b, new.c'),
       noteBy('note_update', 'BEFORE UPDATE', 'old.a, new.b, new.c'),
       noteBy('note_delete', 'AFTER DELETE', 'old.a, old.b, old.c'),
@@ -194,6 +247,30 @@ const topics = [
       'DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE x = t.a)',
       'DELETE FROM t WHERE (SELECT count(*) FROM log) < 2 RETURNING a, (SELECT count(*) FROM log)',
     ]),
+  },
+  {
+    name: 'a rowid whose query a BEFORE INSERT trigger changes the rows of',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)', 'INSERT INTO t VALUES (10, 1, 1), (11, 2, 2)', ...queriedTables,
+    ],
+    tables: ['t', 'u'],
+    statements: changesOfRead.flatMap((step) => [
+      `CREATE TRIGGER x BEFORE INSERT ON t BEGIN ${step}; END`,
+      ...takeBack(copiedOperands.flatMap((key) => [
+        `INSERT INTO t VALUES (${key} - 5, 7, (SELECT count(*) FROM u)) RETURNING *, (SELECT count(*) FROM u)`,
+        `INSERT INTO t VALUES (${key}, 7, 7) ON CONFLICT DO UPDATE SET c = excluded.a + 100`,
+      ])),
+      'DROP TRIGGER x',
+    ]),
+  },
+  {
+    // A condition that is always true writes nothing, so the line of the scan goes with that of the DISTINCT.
+    name: 'DISTINCT behind conditions that are always true in a change',
+    setup: ['CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)', FILLING, ...queriedTables],
+    statements: takeBack(['3', '3 IS TRUE', 'NOT 0', '0 IS NOT TRUE', '(1 AND 2 IS TRUE)'].flatMap((condition) => [
+      `INSERT INTO t(b, c) SELECT DISTINCT q, q FROM (SELECT x = z AS q FROM u) WHERE 0 = q AND ${condition}`,
+      `UPDATE t SET b = m FROM (SELECT DISTINCT q AS m FROM (SELECT x = z AS q FROM u) WHERE ${condition}) WHERE a = 1`,
+    ])),
   },
   {
     name: 'queries within a change over foreign keys',
@@ -233,17 +310,15 @@ const topics = [
   {
     name: 'the counters behind a change with queries',
     isPlanLeftOut: true,
-    setup: ['CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)', ...source],
-    statements: [
-      'INSERT INTO t VALUES ((SELECT max(a) + 5 FROM t), (SELECT changes()))',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
-      'INSERT INTO t(b) VALUES ((SELECT last_insert_rowid())), ((SELECT last_insert_rowid()))',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
-      'UPDATE t SET b = (SELECT total_changes()) WHERE a IN (SELECT x FROM u)',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
-      'DELETE FROM t WHERE a > (SELECT max(x) FROM u) RETURNING (SELECT changes())',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)', ...queriedTables,
     ],
+    statements: withCounters([
+      'INSERT INTO t VALUES ((SELECT max(a) + 5 FROM t), (SELECT changes()))',
+      'INSERT INTO t(b) VALUES ((SELECT last_insert_rowid())), ((SELECT last_insert_rowid()))',
+      'UPDATE t SET b = (SELECT total_changes()) WHERE a IN (SELECT x FROM u)',
+      'DELETE FROM t WHERE a > (SELECT max(x) FROM u) RETURNING (SELECT changes())',
+    ]),
   },
 ];
 

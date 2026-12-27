@@ -1,4 +1,4 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack, withCounters } from '../../planner/change-topics.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // UPDATE and DELETE of a view with INSTEAD OF triggers, on both sides: which rows of the view the triggers see, what
@@ -70,6 +70,7 @@ const listChanges = () =>
     'UPDATE v SET b = max(y) FROM u WHERE x = v.a',
     'UPDATE v SET b = max(y) FROM u WHERE x = v.a AND 0',
     'UPDATE v SET b = y FROM u WHERE 0',
+    'UPDATE v SET (b, c) = (VALUES (y, z), (3, 4)) FROM u WHERE x = v.a',
   ];
 };
 
@@ -130,6 +131,12 @@ const topics = [
       "UPDATE v SET whole = '5', words = '5', real = '5', signed = '5', cast_real = '5', joined = '5' RETURNING *",
       "UPDATE v SET whole = '5', words = 5, real = '5', signed = 5 FROM (SELECT 1) RETURNING *",
       'UPDATE v SET real = 5 WHERE real = 1 RETURNING real, typeof(real), real / 2',
+      // In a column of reals an integer stays one until somebody reads the column itself.
+      'UPDATE v SET real = 4 RETURNING typeof(real), coalesce(real, 7), real, coalesce(signed, 7)',
+      'UPDATE v SET words = 4 RETURNING typeof(real), coalesce(real, 7), real, coalesce(cast_real, 7)',
+      'UPDATE v SET real = n FROM (SELECT 4 AS n) RETURNING typeof(real), coalesce(real, 7), real',
+      'UPDATE v SET words = n FROM (SELECT 4 AS n) RETURNING typeof(real), coalesce(real, 7), real',
+      'DELETE FROM v RETURNING typeof(real), coalesce(real, 7), real',
       'UPDATE v SET words = 7 WHERE words = 1',
       'DELETE FROM v WHERE cast_real = 1 RETURNING *, typeof(cast_real)',
     ]),
@@ -206,16 +213,12 @@ const topics = [
       'CREATE VIEW v AS SELECT * FROM t', LOG, ...passOn,
       'CREATE VIEW idle AS SELECT a FROM t', 'CREATE TRIGGER idles INSTEAD OF UPDATE ON idle BEGIN SELECT 1; END',
     ],
-    statements: [
+    statements: withCounters([
       'UPDATE v SET b = 5 WHERE a > 1',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'UPDATE v SET b = changes() RETURNING changes(), total_changes()',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'DELETE FROM v WHERE a = 1',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'UPDATE idle SET a = 1 RETURNING a',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
-    ],
+    ]),
   },
   {
     name: 'changes of a view within a trigger, and of a view over a view',

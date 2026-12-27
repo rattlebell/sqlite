@@ -1,5 +1,5 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
-import { FAILING } from '../../planner/sql-parts.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack, withCounters } from '../../planner/change-topics.mjs';
+import { COUNTERS, FAILING } from '../../planner/sql-parts.mjs';
 
 // INSERT into a view with INSTEAD OF triggers, on both sides: what the triggers see of a row, what they do with it, and
 // what RETURNING gives of it. view-changes.mjs has UPDATE and DELETE of a view.
@@ -111,13 +111,10 @@ const topics = [
       'CREATE TRIGGER x INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES (new.a, new.b), (NULL, 0); END',
       'CREATE VIEW idle AS SELECT 1 AS a', 'CREATE TRIGGER y INSTEAD OF INSERT ON idle BEGIN SELECT 1; END',
     ],
-    statements: [
-      'SELECT changes(), total_changes(), last_insert_rowid()',
+    statements: [COUNTERS, ...withCounters([
       'INSERT INTO v VALUES (10, 1), (20, 2)',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'INSERT INTO idle VALUES (5), (6) RETURNING a, changes(), total_changes()',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
-    ],
+    ])],
   },
   {
     name: 'a view within the trigger of a view',

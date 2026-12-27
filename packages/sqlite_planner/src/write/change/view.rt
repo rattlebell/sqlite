@@ -6,80 +6,92 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_schema::RowField;
-use rattlebell__sqlite_vm::{Instruction, Label, RegisterRange};
+use rattlebell__sqlite_vm::Instruction;
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::change::{UpdatedColumn, ViewChangePlan, ViewRows};
+use crate::plan::change::{SearchedView, UpdatedValues, ViewChangePlan, ViewRows, ViewWork};
+use crate::plan::select::SelectPlan;
+use crate::write::change::pass::OldRow;
 use crate::write::routine::RoutineWriter;
 use crate::write::row_key::RowKeyValues;
 use crate::write::scope::{DerivedPlace, DerivedTable, RowPlace, RowRegisters, TableRow};
 use crate::write::select::RowDestination;
 
-/// A row of the view that changes.
-struct FoundRow {
-    row: TableRow,
-    /// Its place in the table of the rows, or NULL where the statement joins it to others.
-    key: RowKeyValues,
-    /// The value of each assignment of an UPDATE with FROM.
-    joined: Option<RegisterRange>,
-    /// Where the statement goes on with the next one.
-    next_row: Label,
-}
-
 impl RoutineWriter<'_> {
     pub(crate) fn write_view_change(&mut self, change: &ViewChangePlan) -> Result<(), PlanError> {
-        let column_count = change.table.columns.len();
-        match &change.rows {
-            ViewRows::Searched { query, rows } => {
-                let tree = self.code.ephemeral_table();
-                let cursor = self.cursor_on_ephemeral(tree, column_count);
-                self.emit_rows(query, RowDestination::Table(cursor))?;
-                let filled = DerivedTable { tree, column_count, filled_by: None };
-                self.scope.put_derived(rows.source, DerivedPlace::Table(filled));
-                self.change_rows(&change.table, rows, |_| false, |writer, found| {
-                    let (key, next_row) = (found.key, found.next_row);
-                    let row = found.target.stored_row()?;
-                    writer.run_instead_of_change(change, &FoundRow { row, key, joined: None, next_row })
-                })
+        match &change.work {
+            ViewWork::Update { rows: ViewRows::Searched(rows), values } => {
+                self.change_searched_view(change, rows, Some(values))
             }
-            ViewRows::Joined(query) => self.for_rows_of_query(query, |_| Ok(()), |writer, (), values, next_row| {
-                let assigned_count = values.len().saturating_sub(column_count);
-                let columns = values.part(0, column_count).ok_or(PlanErrorKind::Inconsistent)?;
-                let joined = values.part(column_count, assigned_count).ok_or(PlanErrorKind::Inconsistent)?;
-                let rowid = writer.code.register();
-                writer.code.push(Instruction::Load { value: Value::Null, into: rowid.into() });
-                let place = RowPlace::Registers(RowRegisters::in_order(Some(rowid), columns));
-                let row = TableRow { table: Arc::clone(&change.table), place, computed: None };
-                let key = RowKeyValues::Rowid(rowid);
-                writer.run_instead_of_change(change, &FoundRow { row, key, joined: Some(joined), next_row })
-            }),
+            ViewWork::Update { rows: ViewRows::Joined(query), values } => {
+                self.update_joined_view(change, query, values)
+            }
+            ViewWork::Delete(rows) => self.change_searched_view(change, rows, None),
         }
+    }
+
+    /// `values` are those of the new rows of an UPDATE.
+    fn change_searched_view(
+        &mut self,
+        change: &ViewChangePlan,
+        SearchedView { query, rows }: &SearchedView,
+        values: Option<&UpdatedValues>,
+    ) -> Result<(), PlanError> {
+        let column_count = change.table.columns.len();
+        let tree = self.code.ephemeral_table();
+        let cursor = self.cursor_on_ephemeral(tree, column_count);
+        self.emit_rows(query, RowDestination::Table(cursor))?;
+        let filled = DerivedTable { tree, column_count, filled_by: None };
+        self.scope.put_derived(rows.source, DerivedPlace::Table(filled));
+        self.change_rows(&change.table, rows, |_| false, |writer, found| {
+            writer.run_instead_of_change(change, values, &found.old)
+        })
+    }
+
+    fn update_joined_view(
+        &mut self,
+        change: &ViewChangePlan,
+        query: &SelectPlan,
+        values: &UpdatedValues,
+    ) -> Result<(), PlanError> {
+        let column_count = change.table.columns.len();
+        self.for_rows_of_query(query, |_| Ok(()), |writer, (), given, next_row| {
+            let assigned_count = given.len().saturating_sub(column_count);
+            let columns = given.part(0, column_count).ok_or(PlanErrorKind::Inconsistent)?;
+            let joined = given.part(column_count, assigned_count).ok_or(PlanErrorKind::Inconsistent)?;
+            // SQLite has no rowid for such a row.
+            let rowid = writer.code.register();
+            writer.code.push(Instruction::Load { value: Value::Null, into: rowid.into() });
+            let place = RowPlace::Registers(RowRegisters::in_order(Some(rowid), columns));
+            let row = TableRow { table: Arc::clone(&change.table), place, computed: None };
+            let old = OldRow { row, key: RowKeyValues::Rowid(rowid), joined: Some(joined), next_row };
+            writer.run_instead_of_change(change, Some(values), &old)
+        })
     }
 
     /// Runs the triggers for one row, of which RETURNING can be the only one. An UPDATE converts the new row to the types
     /// of the view for any other, which an INSERT does not.
-    fn run_instead_of_change(&mut self, change: &ViewChangePlan, found: &FoundRow) -> Result<(), PlanError> {
-        let ViewChangePlan { table, values, effects, .. } = change;
-        let FoundRow { row, key, joined, next_row } = found;
+    fn run_instead_of_change(
+        &mut self,
+        ViewChangePlan { table, effects, .. }: &ViewChangePlan,
+        values: Option<&UpdatedValues>,
+        old: &OldRow,
+    ) -> Result<(), PlanError> {
         let images = self.view_images(table.columns.len())?;
         let new = images.new_registers()?;
         if let Some(values) = values {
-            self.write_new_rowid(values, table, *key, *joined, &new)?;
+            self.write_new_rowid(values, old, &new)?;
         }
-        self.read_old_image(&images, effects, row, *key)?;
+        self.read_old_image(&images, effects, &old.row, old.key)?;
+        let mut stored_reals = Vec::new();
         if let Some(values) = values {
-            self.write_new_values(&values.columns, &new, |writer, value, column, into| match value {
-                UpdatedColumn::Kept => writer.write_field(row, RowField::Column(column), into),
-                UpdatedColumn::Joined(place) => writer.copy_value(*joined, *place, into),
-                // Only the action of a foreign key asks for one.
-                UpdatedColumn::Default => Err(PlanErrorKind::Inconsistent.into()),
-            })?;
+            self.write_updated_columns(values, old, &new)?;
             if effects.has_trigger_before() {
                 self.convert_columns(table, &new, true)?;
+                stored_reals = images.stored_reals(&table.table)?;
             }
         }
-        self.run_programs(effects.before(), &images, *next_row)?;
-        self.run_triggers_after(effects, &images, &[], *next_row)
+        self.run_programs(effects.before(), &images, old.next_row)?;
+        self.run_triggers_after(effects, &images, &stored_reals, old.next_row)
     }
 }

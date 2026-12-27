@@ -14,6 +14,7 @@ import { createTopicCases } from '../topics.mjs';
 import { parseLoggedCode, parseRefusalCode } from './logged-codes.mjs';
 import { formatPlan } from './plan-lines.mjs';
 import { normalizeRow, parseQuotedRows } from './quoted-rows.mjs';
+import { COUNTERS } from './sql-parts.mjs';
 
 // Statements that sqlite3 and the package run, each over its own copy of one database file. A statement is a string
 // with one character for each of its bytes, as scripts/interop/syntax/questions.mjs has it, so one with a character
@@ -375,7 +376,7 @@ const findPlanDifference = async (session, statement, { parameters, toComparedPl
 
 const findCounterDifference = async ({ sqlite, packageProgram }, toComparedCounters) =>
 {
-  const sqliteLine = await sqlite.ask('SELECT changes(), total_changes(), last_insert_rowid();');
+  const sqliteLine = await sqlite.ask(`${COUNTERS};`);
 
   // A schema that cannot be read is in the way of every query, and the package is asked for them by no query.
   if (/^Parse error/u.test(sqliteLine))
