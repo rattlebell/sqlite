@@ -413,6 +413,11 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   aggregate stands, once a query with windows holds a compound that has the aggregate in another query than its last
   one. As in `SELECT (SELECT max(t.a) UNION SELECT 1), sum(t.a) OVER () FROM t GROUP BY t.b`, it refuses that with
   `misuse of aggregate: max()`. Here the statement runs.
+- **FILTER over a frame that begins behind its row.** For a frame such as `ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED
+  FOLLOWING`, without EXCLUDE, SQLite 3.55.0 has a function pass over the first two rows of a partition, which are in no
+  frame, but does not count those that FILTER leaves out. So it passes over later rows in their place, which belong to
+  a frame. Over the numbers from 1 to 6, `group_concat(a) FILTER (WHERE a % 2) OVER (ORDER BY a ROWS BETWEEN 2 FOLLOWING
+  AND UNBOUNDED FOLLOWING)` gives `5` for the first row there, and `3,5` here. `min` and `max` are right on both sides.
 - **Two faults in a query with windows.** SQLite makes a query of its own for the windows as it writes the program, and
   finds two faults only then: a HAVING whose aggregates all stand in windows, and a misused aggregate. The first of
   these is found here as the statement is planned, so that a fault of a name or a value anywhere in it goes first.

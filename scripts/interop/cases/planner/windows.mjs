@@ -1,5 +1,6 @@
+import { createBothAnswersCases } from '../../planner/both-answers.mjs';
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { exclusions, frameUnits, listFrames } from '../../planner/windows.mjs';
+import { exclusions, frameUnits, listFrames, losesFilteredRows } from '../../planner/windows.mjs';
 
 // The rows and the plans of queries with functions over windows.
 
@@ -29,19 +30,23 @@ const frameSetup = [
   'CREATE TABLE none(a, b, c, d)',
 ];
 
-const calls = [
-  'sum(b)', 'count(*)', 'min(b)', 'max(d)', 'avg(b) FILTER (WHERE b > 1)', 'group_concat(d, a)', 'json_group_array(d)',
-  'first_value(d)', 'nth_value(d, 2)', 'last_value(d)', 'row_number()', 'lead(a)',
+const writeCalls = (frame) => [
+  ...['sum(b)', 'count(*)', 'min(b)', 'max(d)', `${losesFilteredRows(frame) ? 'max' : 'avg'}(b) FILTER (WHERE b > 1)`],
+  ...['group_concat(d, a)', 'json_group_array(d)', 'first_value(d)', 'nth_value(d, 2)', 'last_value(d)'],
+  ...['row_number()', 'lead(a)'],
 ].map((call) => `${call} OVER w`).join(', ');
 
-const writeFramed = (table, window) => `SELECT a, ${calls} FROM ${table} WINDOW w AS (${window})`;
+const writeFramed = (table, order, frame) =>
+  `SELECT a, ${writeCalls(frame)} FROM ${table} WINDOW w AS (${order} ${frame})`;
 
-const framed = (unit) => listFrames(unit, ['1', '2']).flatMap((bounds) => exclusions.flatMap((exclusion) => [
-  writeFramed('many', `ORDER BY c ${bounds}${exclusion}`),
-  writeFramed('many', `PARTITION BY a % 2 ORDER BY c DESC NULLS FIRST ${bounds}${exclusion}`),
-  writeFramed('one', `ORDER BY c ${bounds}${exclusion}`),
-  writeFramed('none', `ORDER BY c ${bounds}${exclusion}`),
-]));
+const framed = (unit) => listFrames(unit, ['1', '2'])
+  .flatMap((bounds) => exclusions.map((exclusion) => `${bounds}${exclusion}`))
+  .flatMap((frame) => [
+    writeFramed('many', 'ORDER BY c', frame),
+    writeFramed('many', 'PARTITION BY a % 2 ORDER BY c DESC NULLS FIRST', frame),
+    writeFramed('one', 'ORDER BY c', frame),
+    writeFramed('none', 'ORDER BY c', frame),
+  ]);
 
 const frameForms = [
   'SELECT a, sum(b) OVER (ORDER BY c) FROM many',
@@ -113,7 +118,20 @@ const functions = [
   'SELECT y, count(*) OVER w, min(y) OVER w, group_concat(y) OVER (ORDER BY y COLLATE binary) FROM u ' +
     'WINDOW w AS (PARTITION BY y)',
   "SELECT a, count(*) FILTER (WHERE b > 1) OVER (ORDER BY a), sum(b) FILTER (WHERE c = 'x') " +
-    'OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t',
+    'OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM t',
+  // FILTER over other frames whose first rows are in none, and beside calls that count rows.
+  ...[
+    'GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING', 'RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING',
+    'ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE NO OTHERS', 'ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING',
+    'ROWS BETWEEN 0 FOLLOWING AND 2 FOLLOWING',
+  ].map((frame) =>
+    'SELECT a, group_concat(a) FILTER (WHERE a % 2) OVER w, count(*) FILTER (WHERE a > 2) OVER w, sum(b) OVER w, ' +
+      `first_value(a) OVER w FROM t WINDOW w AS (ORDER BY a ${frame})`),
+  'SELECT a, max(b) FILTER (WHERE a % 2) OVER w, first_value(a) OVER w, sum(b) OVER w FROM t ' +
+    'WINDOW w AS (ORDER BY a ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING)',
+  // An argument that fails for a row in no frame.
+  ...['', 'FILTER (WHERE a <> 3)'].map((filter) =>
+    `SELECT a, json_group_array(json(c)) ${filter} OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t`),
   'SELECT a, nth_value(d, 1.0) OVER () FROM t',
   'SELECT a, nth_value(d, 0) OVER () FROM t',
   "SELECT a, nth_value(d, 'x') OVER () FROM t",
@@ -474,6 +492,19 @@ const faults = [
   'CREATE INDEX bad ON t(sum(b) OVER ())',
 ];
 
+// abs fails for the second row of u, which only a common table that is computed as a whole comes to.
+const commonTableSetup = [
+  'CREATE TABLE t(a, b)',
+  'CREATE TABLE u(x, y)',
+  'INSERT INTO t VALUES (1, 2)',
+  'INSERT INTO u VALUES (1, 2), (-9223372036854775808, 3)',
+];
+
+const overCommonTable = [
+  'WITH c AS (SELECT abs(x) AS x FROM u) ' +
+    'SELECT (SELECT sum(x) OVER w FROM u WINDOW w AS (ORDER BY sum((SELECT x FROM c) + o.a))) FROM t AS o',
+];
+
 export const plannerWindowCases = createPlannerCases([
   ...frameUnits.map((unit) => ({ name: `every frame of ${unit}`, statements: framed(unit), setup: frameSetup })),
   { name: 'the bounds of a frame', statements: frameForms, setup: frameSetup },
@@ -496,4 +527,33 @@ export const plannerWindowCases = createPlannerCases([
   { name: 'windows in the FROM of an UPDATE', statements: joinedChanges, setup: setup },
   { name: 'windows in a trigger', statements: triggered, setup: setup },
   { name: 'faults of windows', statements: faults, setup: setup },
+  { name: 'a common table within a window with a name', statements: overCommonTable, setup: commonTableSetup },
 ]);
+
+// What losesFilteredRows tells of.
+const filteredFrames = [
+  {
+    name: 'a count of filtered rows',
+    statements: [
+      'SELECT count(*) FILTER (WHERE a > 2) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t',
+    ],
+    sqliteAnswer: ['i:0', 'i:1', 'i:2', 'i:2', 'i:2', 'i:1', 'i:0'],
+    packageAnswer: ['i:1', 'i:2', 'i:2', 'i:2', 'i:2', 'i:1', 'i:0'],
+  },
+  {
+    name: 'a sum of filtered rows up to the last one',
+    statements: [
+      'SELECT sum(a) FILTER (WHERE a % 2) OVER (ORDER BY a ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) ' +
+        'FROM t LIMIT 1',
+    ],
+    sqliteAnswer: ['i:12'],
+    packageAnswer: ['i:15'],
+  },
+];
+
+export const plannerFilteredFrameCases = createBothAnswersCases({
+  subject: 'planner: FILTER over a frame behind its row',
+  commandSet: 'planner',
+  setup: setup,
+  topics: filteredFrames,
+});
