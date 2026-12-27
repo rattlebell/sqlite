@@ -154,6 +154,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundSource` has the field `original`, the number of the source that it is a copy of, or its own.
     `Numbering::renew` keeps it.
   - `QueryOrigin::View` has the field `database`, the one whose schema has the view.
+  - `BoundCore::Values` has the field `original` too, which says of rows of VALUES what that of a `BoundQuery` says of a
+    SELECT, and `Numbering::renew` keeps it. Whoever builds such a core takes a number from the `Numbering` for it.
+    `BoundCore::original` gives the number of either, and `BoundSelect::last_core` the query whose number a compound
+    has.
   - The `columns` of a `BoundSelect` behind FROM have the names by which the source is read, such as `a:1` for the second
     `a`. They had those of its results.
 
@@ -260,6 +264,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - A COLLATE behind the first value of a row is none for a compound, as in
     `SELECT (b, a COLLATE rtrim) = (2, 3) FROM p UNION SELECT b COLLATE nocase FROM q`, which compares by `BINARY` where
     `b` has a collation of its own, and by `nocase` with a constant in its place. It compared by `rtrim`.
+  - The authorizer hears of no cause for a query within a query behind FROM that has no name, such as the queries of a
+    compound there or those in its expressions. It heard the view or the common table around, but for the first one.
+  - The LIMIT and the OFFSET of a compound that a query around it orders, because of a COLLATE, do not read the common
+    tables of its WITH, but those of a WITH around it, as in `WITH c AS (SELECT 1) SELECT a FROM t UNION SELECT 9 ORDER
+    BY 1 COLLATE nocase LIMIT (SELECT count(*) FROM c)`, which is `no such table: c`. They read the ones of its own.
 - complete what a planner asks of constants and triggers (#61)
   - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
     where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
