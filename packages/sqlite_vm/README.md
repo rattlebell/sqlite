@@ -534,9 +534,10 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `Machine::reader`, runs an `Instruction::VirtualSettle` first, by which every such table hears both.
 - **Sorting.** `sorter` gives a `Sorter` over the temporary files and the memory limit of the machine. It belongs to the
   module, and no statement ends it.
-- **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the instruction limit
-  of the statement around them and, where that asks the progress hook, for this too. The other limits of the machine
-  hold for each. So a `sync` that never ends is stopped by the instruction limit alone.
+- **Bounds.** Nested statements go at most 16 deep, then `VmError::StatementsTooDeep`, since each one takes a part of the
+  stack. They count for the instruction limit of the statement around them and, where that asks the progress hook, for
+  this too. The other limits of the machine hold for each. So a `sync` that never ends is stopped by the instruction
+  limit alone.
 
 ## What the compiler of a connection has to hold
 
@@ -606,6 +607,9 @@ argument itself.
   SQLite.
 - A text, a blob, and a record have at most `MachineSettings::length_limit` bytes, and calls of routines nest at most
   `MachineSettings::depth_limit` deep. The defaults are those of SQLite. `instruction_limit` has none.
+- Calls of routines take no stack, and statements that nest do, up to 16 kB each. So 16 go within one, by no setting.
+  SQLite has no such bound: tables of FTS5 of which each has the one before for its content take one statement each, and
+  1000 of them ended it by an overflow of a stack of 512 kB.
 - A stored record can be longer than `length_limit`, or say so in a damaged file. The machine asks for its length before
   it reads it: a value of it that is short enough is read alone, and all that needs the whole record is
   `VmError::TooLong`. A seek in an index and the integrity check compare keys within `sqlite_btree`, which holds them

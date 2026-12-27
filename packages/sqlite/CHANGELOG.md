@@ -100,3 +100,6 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
 - compile in place where the stack is deep enough
   - `spawn_with_deep_stack` starts a thread of the program with a stack of 16 MB. A connection on it starts no thread to
     compile a text or to read a schema, which costs about 35 microseconds each time elsewhere.
+  - At most 16 statements run within each other, such as those of `fts5` over a content that is a virtual table, where
+    100 did. The next one is `ErrorKind::Failed` with `statements nested too deep`. So no file and no text needs more
+    than the 512 kB of stack that the README asks for, where 100 took up to 1.8 MB.

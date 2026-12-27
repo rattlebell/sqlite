@@ -109,6 +109,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - leave it to the compiler of a connection how much stack is left
   - `SqlCompiler::read_schema` takes the database and the `SchemaRowUse` in place of a `SchemaRead`, which is gone. Its
     `is_nested` could not say how much the statement around has used.
+  - Nested statements go at most 16 deep, where they went 100, and one more is `VmError::StatementsTooDeep`, where it was
+    `VmError::CallsTooDeep`. That one is for the calls of routines alone, whose message speaks of triggers.
 
 ### Features
 

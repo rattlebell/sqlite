@@ -7,7 +7,8 @@ use std::iter::repeat;
 use std::thread::{self, Builder};
 
 use rattlebell__sqlite::{
-    spawn_with_deep_stack, ArgumentCount, Connection, Flag, FunctionDefinition, MemoryVfs, Value,
+    spawn_with_deep_stack, ArgumentCount, Connection, ErrorKind, Flag, FunctionDefinition, MemoryVfs, TextSettings,
+    Value,
 };
 use sqlite_schema_tests::nests::{chained_columns, chained_views, NESTS_OF_EXPRESSIONS, NESTS_OF_SOURCES};
 
@@ -23,6 +24,7 @@ pub fn run() {
     a_large_value_of_the_program_counts(&hostile);
     a_thread_is_as_its_builder_says();
     a_small_stack_is_enough();
+    a_nest_of_statements_is_bounded();
     deep_json_needs_no_deep_stack();
     a_deep_schema_needs_no_deep_stack();
 }
@@ -333,6 +335,125 @@ fn a_small_stack_is_enough() {
         }
     });
     small.unwrap().join().unwrap();
+}
+
+/// The bytes that the README asks a program to leave to a call.
+const CALL_STACK: usize = 512 * 1024;
+
+/// A statement with as many others within each other as the machine takes, and one with one more.
+struct Nest {
+    files: MemoryVfs,
+    taken: &'static str,
+    refused: &'static str,
+}
+
+impl Nest {
+    fn new(script: &str, taken: &'static str, refused: &'static str) -> Nest {
+        let files = MemoryVfs::new(1, 0);
+        let connection = connect_with_run(&files);
+        connection.set_flag(Flag::WritableSchema, true).unwrap();
+        connection.run_script(script).unwrap();
+        Nest { files, taken, refused }
+    }
+}
+
+/// A connection with a function that runs the SQL it gets, as the extension `eval` of SQLite does.
+fn connect_with_run(files: &MemoryVfs) -> Connection {
+    let connection = connect(files);
+    let run = FunctionDefinition::hosted("run", ArgumentCount::Exactly(1), |arguments, _, host| {
+        let Value::Text(sql) = &arguments[0].value else { panic!("a text") };
+        let statement = host.prepare_sql(str::from_utf8(sql).unwrap(), TextSettings::default(), Vec::new())?;
+        host.run_to_end(statement)?;
+        Ok(Value::Null.into())
+    });
+    connection.add_function(run.unwrap()).unwrap();
+    connection
+}
+
+/// Tables of the full text search `n1`, `n2`, … whose content is the one before, over `content`. SQLite lets a scan
+/// alone go down there, and 1000 tables ended it by an overflow of a stack of 512 kB.
+fn chained_tables(content: &str, column: &str) -> String {
+    let mut before = String::from(content);
+    let mut script = String::new();
+    for table in 1..=16 {
+        script.push_str(&format!("CREATE VIRTUAL TABLE n{table} USING fts5({column}, content='{before}');"));
+        before = format!("n{table}");
+    }
+    script
+}
+
+/// A table `s` of statements, each of which runs the one before, down to `last` with the number 0.
+fn chained_calls(last: &str) -> String {
+    let mut script = format!("CREATE TABLE s(i INTEGER PRIMARY KEY, sql); INSERT INTO s VALUES(0, '{last}');");
+    for call in 1..=16 {
+        let before = call - 1;
+        script.push_str(&format!("INSERT INTO s VALUES({call}, 'SELECT run(sql) FROM s WHERE i = {before}');"));
+    }
+    script
+}
+
+/// R-trees `n1`, `n2`, … each of which inserts into the one before, by a trigger on a table that it keeps for itself.
+/// No statement makes such a trigger, but a file can have it.
+fn chained_inserts() -> String {
+    let mut script = String::from("CREATE TABLE s(i INTEGER PRIMARY KEY, sql); INSERT INTO s VALUES(0, 'SELECT 1');");
+    for table in 1..=9 {
+        let before = table - 1;
+        script.push_str(&format!(
+            "CREATE VIRTUAL TABLE n{table} USING rtree(id, a, b);
+             INSERT INTO s VALUES({table}, 'INSERT INTO n{table} VALUES(NULL, 2, 3)');
+             INSERT INTO sqlite_schema VALUES('trigger', 'r{table}', 'n{table}_rowid', 0, 'CREATE TRIGGER r{table}
+                 AFTER INSERT ON n{table}_rowid BEGIN SELECT run(sql) FROM s WHERE i = {before}; END');",
+        ));
+    }
+    script
+}
+
+fn deepest_nests() -> [Nest; 6] {
+    let rtree = "CREATE VIRTUAL TABLE n0 USING rtree(x, a, b); INSERT INTO n0 VALUES(1, 2, 3);";
+    let full_text = "CREATE VIRTUAL TABLE f USING fts5(x); CREATE VIRTUAL TABLE v USING fts5vocab(f, row);";
+    let [run_13, run_14, run_15, run_16] = [
+        "SELECT run(sql) FROM s WHERE i = 13",
+        "SELECT run(sql) FROM s WHERE i = 14",
+        "SELECT run(sql) FROM s WHERE i = 15",
+        "SELECT run(sql) FROM s WHERE i = 16",
+    ];
+    let (over_rtree, over_pragma) = (chained_tables("n0", "x"), chained_tables("pragma_table_list", "name"));
+    let (insert, read_terms) = (chained_calls("INSERT INTO f VALUES(1)"), chained_calls("SELECT * FROM v"));
+    [
+        // The costliest one. The R-tree at its end reads a table too.
+        Nest::new(&format!("{rtree} {over_rtree}"), "SELECT x FROM n15", "SELECT x FROM n16"),
+        Nest::new(&over_pragma, "SELECT name FROM n15", "SELECT name FROM n16"),
+        Nest::new(&chained_calls("SELECT 1"), run_15, run_16),
+        // The last one of these needs one more within it, and two where the tables of `v` are not connected yet.
+        Nest::new(&format!("{full_text} {insert}"), run_14, run_15),
+        Nest::new(&format!("{full_text} {read_terms}"), run_13, run_15),
+        Nest::new(&chained_inserts(), "INSERT INTO n8 VALUES(NULL, 2, 3)", "INSERT INTO n9 VALUES(NULL, 2, 3)"),
+    ]
+}
+
+/// Virtual tables and functions run statements within the one that they serve, each on the stack below the one before.
+/// So the machine bounds how deep they nest, also where a file alone brings them.
+fn a_nest_of_statements_is_bounded() {
+    let small = Builder::new().stack_size(CALL_STACK).spawn(|| {
+        for Nest { files, taken, refused } in deepest_nests() {
+            let too_deep = (ErrorKind::Failed, 1, String::from("statements nested too deep"));
+            assert_eq!(failure(connect_with_run(&files).query(refused, ())), too_deep, "{refused}");
+            // The tables are connected by the first statement, which is a nested one too.
+            let connection = connect_with_run(&files);
+            assert!(connection.query(taken, ()).is_ok(), "{taken}");
+            assert_eq!(failure(connection.query(refused, ())), too_deep, "{refused}");
+        }
+    });
+    small.unwrap().join().unwrap();
+
+    // A compile at the end of a nest is in place too, below all that the program may take.
+    let deep = spawn_with_deep_stack(Builder::new(), || {
+        for Nest { files, taken, .. } in deepest_nests() {
+            let work = || drop(connect_with_run(&files).query(taken, ()).unwrap());
+            assert_eq!(below_frames(PROGRAM_BYTES, || threads_started_by(work)), 0, "{taken}");
+        }
+    });
+    deep.unwrap().join().unwrap();
 }
 
 /// The functions of JSON take values of 1000 levels from a row, as a text and as JSONB, and refuse what nests deeper.
