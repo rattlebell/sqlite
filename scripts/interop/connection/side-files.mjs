@@ -106,10 +106,39 @@ const findStepDifferences = (session, step) =>
     : findStatementDifferences(session, step, findSideOptions);
 };
 
+// What another connection does beside the statements of a session, such as to lock a file or to run ANALYZE: a step that
+// runs statements by a third sqlite3, over side.db and its pair at once, with one lock on both.
+const OTHER_CONNECTION = 'by another connection: ';
+
+export const byOtherConnection = (sql) => `${OTHER_CONNECTION}${sql}`;
+
+const createStepComparison = () =>
+{
+  let other = null;
+
+  return async (session, step) =>
+  {
+    if (!step.startsWith(OTHER_CONNECTION))
+    {
+      return findStepDifferences(session, step);
+    }
+
+    if (other === null)
+    {
+      other = session.bench.startSqlite({ databaseName: 'side.db' });
+      await expectAnswer(other, `ATTACH '${toPackageFile('side.db')}' AS package;`, '');
+    }
+
+    await expectAnswer(other, `${step.slice(OTHER_CONNECTION.length)};`, '');
+
+    return [];
+  };
+};
+
 // Holds the package to sqlite3 for statements that run one behind the other, and then for every file they left. In
-// place of a statement can stand one of the commands of copies.mjs. files has a field for each file that is there
-// before, whose value says what writeSideFile makes of it, in the encoding of the main one where it names none. open
-// opens the session, as openSession does, and the other options are those of startDatabase.
+// place of a statement can stand one of the commands of copies.mjs, or what byOtherConnection gives. files has a field
+// for each file that is there before, whose value says what writeSideFile makes of it, in the encoding of the main one
+// where it names none. open opens the session, as openSession does, and the other options are those of startDatabase.
 export const compareSideStatements = async (
   bench,
   statements,
@@ -124,7 +153,7 @@ export const compareSideStatements = async (
   }
 
   await startDatabase(session, { encoding: encoding, ...options });
-  const differences = await findSessionDifferences(session, statements, { findStepDifferences: findStepDifferences });
+  const differences = await findSessionDifferences(session, statements, { findStepDifferences: createStepComparison() });
   // Both leave their files, some of which would be locked otherwise.
   await openSessionFiles(session, { sqliteFile: ':memory:', packageFile: '-' });
   const names = new Set([...Object.keys(files), ...statements.flatMap((sql) => sql.match(SIDE_FILE) ?? [])]);
