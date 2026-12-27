@@ -1,0 +1,154 @@
+#![dialect(Rust)]
+
+//! Whether the stack that a call runs on takes the deepest tree, and a thread for what it does not take.
+//!
+//! The word of a caller is no proof, so it is measured. A thread that this module starts notes where its stack ends, and
+//! `run_deep` compares the address of a value in the present frame with that. A thread that anybody else starts has no
+//! note, so nothing is known of its stack and it counts as too small.
+//!
+//! The measure rests on three things. A stack grows towards the lower addresses, as on x86-64. `Builder::stack_size` is
+//! no less than was asked for. And what a thread takes of that before its first own frame is no more than `START_BYTES`.
+//! No value of a program is part of that, however large it is: what its job holds stays in a box up to a frame below the
+//! note, and a thread with a large answer, which goes up through the first frames, notes nothing.
+
+use std::cell::Cell;
+use std::hint::black_box;
+use std::io;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::thread::{self, Builder, JoinHandle};
+
+/// What the deepest tree takes that the limits of a statement and of a schema allow. A statement of 15 bytes over a
+/// hostile view needed 7 MB in an optimized build, so no look at a text can tell how much it needs.
+const TREE_BYTES: usize = 8 * 1024 * 1024;
+
+/// More than a thread has taken of its stack where it notes the end. Those are the frames of `std` that start it, since
+/// the thread-locals and what the runtime needs come on top of the size that was asked for. Nothing of a program without
+/// `unsafe` tells how much that was, and memory that nobody touches costs nothing.
+const START_BYTES: usize = 1024 * 1024;
+
+/// The most that an answer takes of the stack of a thread that notes its end. The frames of `std` hold it more than once.
+const ANSWER_BYTES: usize = 16 * 1024;
+
+/// What the frames of this package take from one measure to the next: from the call of a program to the measure of a
+/// script, and from there to that of a compile. The most that was measured is 302 kB, where statements nest within each
+/// other as deep as the machine lets them, by `MAX_DEPTH` in its `nested.rt`. So a compile there is in place too.
+const PACKAGE_BYTES: usize = 512 * 1024;
+
+/// What a script needs, so that each compile in it finds `TREE_BYTES`.
+const SCRIPT_BYTES: usize = PACKAGE_BYTES + TREE_BYTES;
+
+/// What the README leaves to the frames of a program around a call.
+const PROGRAM_BYTES: usize = 6 * 1024 * 1024;
+
+thread_local! {
+    /// The stack of this thread, or `None` in one that nobody here started. It has no drop, so it is there up to the end
+    /// of the thread, also for a connection in another thread-local.
+    static STACK: Cell<Option<NotedStack>> = const { Cell::new(None) };
+}
+
+/// The part of a stack that is known to be there, by the addresses of its bytes.
+#[derive(Clone, Copy)]
+struct NotedStack {
+    /// The frame that noted it, above every other one that asks.
+    start: usize,
+    /// Where the room for frames ends, or a place above that.
+    end: usize,
+}
+
+/// Shows that the code runs on a stack that takes the deepest tree. `run_deep` alone makes one, so whatever walks down a
+/// tree asks for it as an argument and cannot run elsewhere.
+pub(crate) struct DeepStack {
+    /// It holds for the thread it was made on, so it goes to no other.
+    _here: PhantomData<Rc<()>>,
+}
+
+/// What `job` answers on a deep stack: here, where the present one has enough left, or on a thread of its own that ends
+/// with this call. `None` is a system that starts no thread, so `job` did not run. A thread costs 35 microseconds, a
+/// small part of what a compile takes.
+///
+/// The thread has the size of a tree and no more, because that is also the default of Linux, and the runtime keeps the
+/// stacks of ended threads for the next ones at the default size alone. A larger one takes more than twice the time to
+/// start. So nothing is left there for a job within this one, which would start a thread of its own.
+///
+/// A tree in the answer, such as that of a schema, is neither walked nor dropped on the stack of the caller, but goes
+/// into a state, which `HeldState` drops here.
+pub(crate) fn run_deep<Answer: Send>(job: impl FnOnce(&DeepStack) -> Answer + Send) -> Option<Answer> {
+    run_here_or_with(TREE_BYTES, TREE_BYTES, job)
+}
+
+/// What `script` answers, a job that calls `run_deep` for one statement after the other. These stay in place there, so
+/// the whole script starts at most one thread. `None` is as in `run_deep`.
+pub(crate) fn run_deep_script<Answer: Send>(script: impl FnOnce() -> Answer + Send) -> Option<Answer> {
+    run_here_or_with(SCRIPT_BYTES, START_BYTES + SCRIPT_BYTES, |_| script())
+}
+
+/// What `job` answers here, or on a thread with a stack of `size` bytes where the present one has less than `room` left.
+fn run_here_or_with<Answer: Send>(
+    room: usize,
+    size: usize,
+    job: impl FnOnce(&DeepStack) -> Answer + Send,
+) -> Option<Answer> {
+    if bytes_left() >= room {
+        return Some(job(&DeepStack { _here: PhantomData }));
+    }
+    let job = Box::new(move || job(&DeepStack { _here: PhantomData }));
+    thread::scope(|scope| {
+        let started = Builder::new().stack_size(size).spawn_scoped(scope, move || on_noted_stack(size, job));
+        // A panic of the job ends the program, as it would without the thread, so the join has no error.
+        let Ok(answer) = started.ok()?.join();
+        Some(answer)
+    })
+}
+
+/// Starts a thread, such as one for a connection of its own, on which a call compiles a statement and reads a schema in
+/// place, where it starts a thread for each of them elsewhere. That spares about 35 microseconds each time.
+///
+/// It sets the size of the stack, 16 MB, whatever `builder` says, and gives what `Builder::spawn` gives. The frames of
+/// the program around a call may take 6 MB of it. With more there, a compile starts a thread as elsewhere, so a program
+/// that is wrong about its frames loses time and nothing else. The same holds for the whole thread where `Answer` itself
+/// takes more than 16 kB, so answer a large value in a `Box`.
+pub fn spawn_with_deep_stack<Answer: Send + 'static>(
+    builder: Builder,
+    job: impl FnOnce() -> Answer + Send + 'static,
+) -> io::Result<JoinHandle<Answer>> {
+    let size = START_BYTES + PROGRAM_BYTES + PACKAGE_BYTES + SCRIPT_BYTES;
+    let job = Box::new(job);
+    builder.stack_size(size).spawn(move || on_noted_stack(size, job))
+}
+
+/// What `job` answers, the whole work of a thread that was started with a stack of `size` bytes.
+fn on_noted_stack<Answer>(size: usize, job: Box<impl FnOnce() -> Answer>) -> Answer {
+    if size_of::<Answer>() <= ANSWER_BYTES {
+        let start = frame_address();
+        STACK.with(|stack| stack.set(Some(NotedStack { start, end: start.saturating_sub(size - START_BYTES) })));
+    }
+    run_boxed(job)
+}
+
+/// What `job` answers. A call takes what a job holds out of its box, and does so in the frame here, below the one that
+/// `on_noted_stack` measures. Inlined there, it would come into that one, above the note.
+#[inline(never)]
+fn run_boxed<Answer>(job: Box<impl FnOnce() -> Answer>) -> Answer {
+    job()
+}
+
+/// The bytes of the stack below the present frame, or 0 where nothing is known of them.
+///
+/// A program can run a call on a stack that it made itself, such as that of a coroutine, on a thread that has a note of
+/// another one. An address above the start can only be there. One below the end leaves nothing either way.
+fn bytes_left() -> usize {
+    let frame = frame_address();
+    match STACK.with(|stack| stack.get()) {
+        Some(NotedStack { start, end }) if frame <= start => frame.saturating_sub(end),
+        Some(_) | None => 0,
+    }
+}
+
+/// The address of a value in the frame of this call, which stands below the whole frame of its caller. So whatever the
+/// compiler puts into that frame counts as used.
+#[inline(never)]
+fn frame_address() -> usize {
+    let marker = 0u8;
+    black_box(&marker) as *const u8 as usize
+}
