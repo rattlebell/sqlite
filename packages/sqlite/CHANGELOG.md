@@ -60,7 +60,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - The way out of WAL mode is `ErrorKind::Busy` while another connection is open that has used the database.
   - The code 15, `locking protocol`, is `ErrorKind::Busy`, which was `ErrorKind::Internal`: the others left the call no
     moment for its locks, so try it again later.
-- say as values which constraint was broken (#90)
+- say as values which constraint was broken
   - `Error::broken_constraint` gives a `BrokenConstraint` with the kind, the table, the columns, and the name of the
     index or of the CHECK, or the condition of a CHECK without a name. The message and the code stay as they were.
   - `ConstraintKind::Restrict` is a foreign key that `ON DELETE RESTRICT` or `ON UPDATE RESTRICT` keeps, which was
