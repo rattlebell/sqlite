@@ -205,6 +205,11 @@ const kinds = [
 export const writeSubquery = (random, scope, resultCount = 1) =>
   `(${scope.writeInnerQuery(random, scope, resultCount)})`;
 
+// The set of an IN or a NOT IN. That of a NOT IN can be rows of VALUES, since no loop searches by it: the package
+// gathers those again for a condition behind such a loop, as its README says.
+export const writeSetQuery = (random, scope, operator, resultCount = 1) =>
+  `(${scope.writeInnerQuery(random, scope, resultCount, { canBeRows: operator === 'NOT IN' })})`;
+
 const writeRowOverQuery = (random, scope, write) =>
 {
   const count = 2 + random.pickBelow(2);
@@ -214,12 +219,19 @@ const writeRowOverQuery = (random, scope, write) =>
   return `${row} ${operator} ${writeSubquery(random, scope, count)}`;
 };
 
+const writeMembership = (random, scope, write) =>
+{
+  const operator = random.pickFrom(['IN', 'NOT IN']);
+
+  return `${write()} ${operator} ${writeSetQuery(random, scope, operator)}`;
+};
+
 // Those that hold a query, beside the others.
 const kindsWithQueries = [
   ...kinds,
   [4, (random, scope) => writeSubquery(random, scope)],
   [2, (random, scope) => `${random.pickFrom(['', 'NOT '])}EXISTS ${writeSubquery(random, scope)}`],
-  [3, (random, scope, write) => `${write()} ${random.pickFrom(['', 'NOT '])}IN ${writeSubquery(random, scope)}`],
+  [3, writeMembership],
   [1, writeRowOverQuery],
 ];
 
@@ -231,14 +243,17 @@ const leafKinds = [writeLiteral, writeColumn, writeColumn];
 const FAULT_SHARE = 60;
 
 // An expression of depth operations inside of each other at most. An operand that is more than a name or a number
-// stands in parentheses, but for a few, so that the order in which the operators bind counts too.
+// stands in parentheses, but for a few, so that the order in which the operators bind counts too. In a text of the
+// schema, isInSchema of the statement, each of them does, since some expressions without are none for the grammar.
 export const writeExpression = (random, scope, depth = 3) =>
 {
   const writeOperand = () =>
   {
     const operand = writeExpression(random, scope, depth - 1 - random.pickBelow(2));
 
-    return /^[\w.]+$/u.test(operand) || random.pickBelow(8) === 0 ? operand : `(${operand})`;
+    const isBare = /^[\w.]+$/u.test(operand) || (random.pickBelow(8) === 0 && !scope.statement.isInSchema);
+
+    return isBare ? operand : `(${operand})`;
   };
 
   const writeCalled = scope.hasSamples ? () => `(${pickCalled(scope, writeColumn(random, scope))})` : writeOperand;

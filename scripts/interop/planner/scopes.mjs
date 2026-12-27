@@ -25,12 +25,12 @@ export const writeSource = (random, { table, indexes }) =>
   return `${table}${random.pickBelow(8) === 0 ? random.pickFrom(hints) : ''}`;
 };
 
-const names = /"[^"]*"|'[^']*'|\w+/gu;
+const words = /"[^"]*"|'[^']*'|\w+/gu;
 
 // The expression of an index with the alias in front of each column in it.
 const qualify = (expression, alias, columns) =>
 {
-  return expression.replaceAll(names, (name) => (columns.includes(name) ? `${alias}.${name}` : name));
+  return expression.replaceAll(words, (name) => (columns.includes(name) ? `${alias}.${name}` : name));
 };
 
 // A table under an alias: { names, written, scope }, where names holds its columns, written is how a statement reads
@@ -59,6 +59,28 @@ export const buildSource = (
       statement: statement,
       writeInnerQuery: writeInnerQuery,
     },
+  };
+};
+
+// What gives rows by a text of its own, such as a query or a call, as a source with these columns. keys are the names
+// that a loop can search it by, which are all of its columns where an index over its rows is the only way.
+export const nameSource = (
+  { written, names, keys = names, alias, encoding, statement, writeInnerQuery = null },
+) =>
+{
+  const qualifyAll = (columns) => columns.map((column) => `${alias}.${column}`);
+  const table = {
+    name: alias,
+    columns: qualifyAll(names).map((column) => ({ name: column })),
+    keys: qualifyAll(keys),
+    indexes: [],
+    hasSamples: false,
+  };
+
+  return {
+    names: names,
+    written: `${written} AS ${alias}`,
+    scope: { ...buildScope(table, encoding), statement: statement, writeInnerQuery: writeInnerQuery },
   };
 };
 

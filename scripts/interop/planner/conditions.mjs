@@ -1,6 +1,6 @@
 import { repeatByWeight } from '../random.mjs';
 import { collations } from '../values.mjs';
-import { pickCalled, writeExpression, writeLiteral, writeRow, writeSubquery } from './expressions.mjs';
+import { pickCalled, writeExpression, writeLiteral, writeRow, writeSetQuery, writeSubquery } from './expressions.mjs';
 
 // The conditions of WHERE, made from a seed over a scope as statements.mjs builds it. A condition is one or more terms
 // that hold together. Half of the terms ask for a value that a tree of the table is ordered by: a new form of such a
@@ -66,7 +66,9 @@ const writeSetSearch = (random, scope) =>
   const count = random.pickFrom([1, 1, 1, 2, 3]);
   const searched = count === 1 ? writeSearched(random, scope) : writeRow(count, () => writeSearched(random, scope));
 
-  return `${searched} ${pickMembership(random)} ${writeSubquery(random, scope, count)}`;
+  const operator = pickMembership(random);
+
+  return `${searched} ${operator} ${writeSetQuery(random, scope, operator, count)}`;
 };
 
 const writeNullTest = (random, scope) =>
@@ -87,8 +89,12 @@ const exchangedOperators = { '=': '=', '<': '>', '<=': '>=', '>': '<', '>=': '<=
 // The same with half of the comparisons of a column and a digit the other way round.
 const exchangeSides = (random, sql) =>
 {
-  const column = String.raw`(?:\w+\.)?(?:"d e"|[a-z]\w*)`;
-  const comparison = new RegExp(String.raw`(${column}|\b\d) ([<>]=?|=) (${column}|\d\b)`, 'gu');
+  const column = String.raw`(?:\w+\.)?(?:"[cd] [de]"|[a-z]\w*)`;
+  // The names of a collation and of a function and the x of a BLOB look like the name of a column, and that of a table
+  // stands before one.
+  const beginning = String.raw`(?<![\w."]|COLLATE )`;
+  const end = String.raw`${column}(?![\w(.'])|\d\b(?!\.)`;
+  const comparison = new RegExp(String.raw`${beginning}(${column}|\d) ([<>]=?|=) (${end})`, 'gu');
 
   return sql.replaceAll(comparison, (whole, left, operator, right) =>
     (random.pickBelow(2) === 0 ? whole : `${right} ${exchangedOperators[operator]} ${left}`));

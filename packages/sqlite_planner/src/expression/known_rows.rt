@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    may_lack_row, BoundColumn, BoundExpression, BoundExpressionKind, BoundInSet, BoundSource, BoundSourceKind,
-    BoundTable, BoundVirtualTable, RowReference, SourceId,
+    may_lack_row, BoundColumn, BoundComparison, BoundCore, BoundExpression, BoundExpressionKind, BoundInSet,
+    BoundSource, BoundSourceKind, BoundTable, BoundVirtualTable, ColumnIndex, RowField, RowForm, RowReference, SourceId,
 };
+use rattlebell__sqlite_vm::Affinity;
 
-use crate::expression::definition::is_same_place;
+use crate::expression::definition::{is_deterministic_but_for, is_same_place};
 use crate::expression::indexed::can_give_subtype;
 
 /// What is known of the rows that a query reads, right where it is planned: those of its sources and of the sources
@@ -17,6 +18,8 @@ use crate::expression::indexed::can_give_subtype;
 pub(crate) struct KnownRows {
     /// The sources with a table of the queries planned so far. A query comes before those within it.
     sources: BTreeMap<SourceId, KnownSource>,
+    /// The columns of queries behind FROM whose values can be numbers though the affinity is TEXT.
+    texts_with_numbers: BTreeSet<BoundColumn>,
     /// The first number of a source that is no row of the statement itself, but one computed for the plan.
     first_added: SourceId,
     /// The rows that a query around gathers right now, which the arguments of its functions read. They count as
@@ -26,6 +29,10 @@ pub(crate) struct KnownRows {
     pub(crate) over_correlated_queries: BTreeSet<BoundColumn>,
     /// The values of functions that can have a subtype.
     pub(crate) with_subtypes: BTreeSet<BoundColumn>,
+    /// The values of functions whose arguments are not deterministic.
+    pub(crate) over_changing_values: BTreeSet<BoundColumn>,
+    /// The rows that hold the values of functions.
+    pub(crate) functions: BTreeSet<SourceId>,
 }
 
 /// A source as each query that can name its columns knows it.
@@ -47,10 +54,13 @@ impl KnownRows {
     pub(crate) fn new(first_added: SourceId) -> KnownRows {
         KnownRows {
             sources: BTreeMap::new(),
+            texts_with_numbers: BTreeSet::new(),
             first_added,
             gathered: BTreeSet::new(),
             over_correlated_queries: BTreeSet::new(),
             with_subtypes: BTreeSet::new(),
+            over_changing_values: BTreeSet::new(),
+            functions: BTreeSet::new(),
         }
     }
 
@@ -60,7 +70,15 @@ impl KnownRows {
             let table = match &source.kind {
                 BoundSourceKind::Table { table, .. } => KnownTable::Stored(Arc::clone(table)),
                 BoundSourceKind::Virtual { table, .. } => KnownTable::Virtual(Arc::clone(table)),
-                BoundSourceKind::Query { .. } | BoundSourceKind::Recursive(_) => continue,
+                BoundSourceKind::Query { query, .. } => {
+                    let row = RowReference::Source(source.id);
+                    let columns = query.columns.iter().enumerate().filter(|(_, column)| column.is_text_with_numbers);
+                    let field = |place| RowField::Column(ColumnIndex::new(place));
+                    self.texts_with_numbers.extend(columns.map(|(place, _)| BoundColumn { row, field: field(place) }));
+                    continue;
+                }
+                // No query that has it behind its own FROM can gather groups.
+                BoundSourceKind::Recursive(_) => continue,
             };
             let can_lack_row = may_lack_row(sources.iter().map(|source| source.join), place);
             self.sources.insert(source.id, KnownSource { table, can_lack_row });
@@ -88,6 +106,28 @@ impl KnownRows {
         })
     }
 
+    /// Whether a value of an expression can be a number though its affinity is TEXT, since that was never applied to it.
+    /// A CAST applies it, and a column holds values it was applied to, but for one of a query that tells otherwise and
+    /// for one of a changed row, which stands in a register. `sqlite3ExprTextMayBeNumeric` in `expr.c`.
+    pub(crate) fn is_text_with_numbers(&self, mut expression: &BoundExpression) -> bool {
+        if expression.affinity != Some(Affinity::Text) {
+            return false;
+        }
+        loop {
+            match &expression.kind {
+                BoundExpressionKind::Collate(operand)
+                | BoundExpressionKind::Plus(operand)
+                | BoundExpressionKind::IfMatched { value: operand, .. } => expression = operand,
+                BoundExpressionKind::Cast { .. } => return false,
+                BoundExpressionKind::Column(column) => {
+                    let RowReference::Source(source) = column.row else { return true };
+                    return self.texts_with_numbers.contains(column) && !self.is_computed(source);
+                }
+                _ => return true,
+            }
+        }
+    }
+
     fn source(&self, source: SourceId) -> Option<&KnownSource> {
         self.sources.get(&source).filter(|_| !self.is_computed(source))
     }
@@ -113,6 +153,61 @@ impl KnownRows {
     /// `can_give_subtype` for an expression that can read the functions of computed rows.
     pub(crate) fn can_give_subtype(&self, expression: &BoundExpression) -> bool {
         can_give_subtype(expression, |column| self.with_subtypes.contains(column))
+    }
+
+    /// `definition::is_deterministic` for an expression that can read the functions of computed rows: SQLite looks into
+    /// the arguments of an aggregate too, though its value stands already.
+    pub(crate) fn is_deterministic(&self, expression: &BoundExpression) -> bool {
+        is_deterministic_but_for(expression, |column| self.over_changing_values.contains(column))
+    }
+
+    /// Whether a value that a column equals is one of the column as it is, with no conversion by the affinity of
+    /// either. SQLite tells a column without an affinity, as a query behind FROM can have one, from a value that has
+    /// none: `SQLITE_AFF_NONE` from 0. `exprAnalyzeOrTerm` in `whereexpr.c`, `wherePathSatisfiesOrderBy` in `where.c`.
+    pub(crate) fn keeps_affinity(&self, BoundComparison { left, right, .. }: &BoundComparison) -> bool {
+        match (left.affinity, right.affinity) {
+            (left_affinity, Some(right_affinity)) => left_affinity == Some(right_affinity),
+            (Some(_), None) => !self.is_column_without_affinity(right),
+            (None, None) => self.is_column_without_affinity(left) || !self.is_column_without_affinity(right),
+        }
+    }
+
+    /// Whether SQLite finds the affinity of an expression without one in a column. `sqlite3ExprAffinity` in `expr.c`.
+    fn is_column_without_affinity(&self, expression: &BoundExpression) -> bool {
+        let mut place = 0;
+        let mut inner = expression;
+        loop {
+            inner = match &inner.kind {
+                BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
+                    return !self.functions.contains(source);
+                }
+                BoundExpressionKind::Collate(value) | BoundExpressionKind::IfMatched { value, .. } => value,
+                BoundExpressionKind::Element { row, place: element } => {
+                    place = *element;
+                    row
+                }
+                BoundExpressionKind::Row(values) => match values.get(std::mem::take(&mut place)) {
+                    Some(value) => value,
+                    None => return false,
+                },
+                BoundExpressionKind::Subquery(subquery) => {
+                    let query = &subquery.query;
+                    let results = match query.last_core() {
+                        // The query around it, which orders it, reads its columns.
+                        _ if query.is_ordered_outside => return true,
+                        BoundCore::Query(core) => Some(&core.results),
+                        // Their columns are those of the routine.
+                        BoundCore::Values { form: RowForm::Routine, .. } => return true,
+                        BoundCore::Values { form: RowForm::Queries, rows, .. } => rows.last(),
+                    };
+                    match results.and_then(|results| results.get(std::mem::take(&mut place))) {
+                        Some(result) => result,
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            };
+        }
     }
 
     /// Whether a row is a computed one.

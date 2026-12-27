@@ -1,9 +1,7 @@
 import { isPicked, maybe, repeatByWeight } from '../random.mjs';
-import { encodeStatement } from '../syntax/questions.mjs';
 import { writeSubquery } from './expressions.mjs';
-import { buildJoin } from './joins.mjs';
-import { buildScope, pickTable } from './scopes.mjs';
-import { innerQueriesOver, writeQuery } from './statements.mjs';
+import { buildJoin, buildQueryOver } from './joins.mjs';
+import { nameSource, pickTable } from './scopes.mjs';
 
 // Queries made from a seed that read json_each and json_tree, alone, beside each other, beside the tables of
 // tables.mjs, and in the queries within them. The texts hold the values that conditions.mjs asks for.
@@ -50,25 +48,14 @@ const writeArguments = (random, { earlier, encoding, statement, writeInnerQuery 
 // A call as a source of scopes.mjs. Without arguments it has rows only where a condition gives its text.
 const buildCall = (random, source) =>
 {
-  const { alias, earlier, encoding, statement, writeInnerQuery } = source;
+  const { earlier, writeInnerQuery } = source;
   const name = random.pickFrom(['json_each', 'json_tree']);
   const written = isPicked(random, 12) ? name : `${name}(${writeArguments(random, source)})`;
-  const qualify = (columns) => columns.map((column) => `${alias}.${column}`);
   // Of a text that is computed sqlite3 can give another value for json, as the README of the package says.
   const hiddenColumns = earlier.length === 0 && writeInnerQuery === null ? ['json', 'root'] : ['root'];
-  const table = {
-    name: alias,
-    columns: qualify(shownColumns).map((column) => ({ name: column })),
-    keys: qualify([...shownColumns, ...hiddenColumns, 'rowid']),
-    indexes: [],
-    hasSamples: false,
-  };
+  const keys = [...shownColumns, ...hiddenColumns, 'rowid'];
 
-  return {
-    names: shownColumns,
-    written: `${written} AS ${alias}`,
-    scope: { ...buildScope(table, encoding), statement: statement, writeInnerQuery: writeInnerQuery },
-  };
+  return nameSource({ ...source, written: written, names: shownColumns, keys: keys });
 };
 
 const pickSource = (random, source) =>
@@ -76,22 +63,17 @@ const pickSource = (random, source) =>
   return isPicked(random, 3) ? pickTable(random, source) : buildCall(random, source);
 };
 
-const buildQueryOverCall = (random, { tables }, encoding) =>
+const buildQueryOverCall = (random, database, encoding) =>
 {
-  const { written, scope } = buildCall(random, {
-    alias: 's1',
-    earlier: [],
-    encoding: encoding,
-    statement: { hasFault: false },
-    writeInnerQuery: isPicked(random, 3) ? innerQueriesOver(tables, pickSource) : null,
+  return buildQueryOver(random, database, encoding, {
+    pickSource: pickSource,
+    buildRead: (source) => buildCall(random, source),
   });
-
-  return encodeStatement(writeQuery(random, scope, ` FROM ${written}`));
 };
 
 const queryKinds = repeatByWeight([
   [1, buildQueryOverCall],
-  [2, (random, database, encoding) => buildJoin(random, database, encoding, pickSource)],
+  [2, (random, database, encoding) => buildJoin(random, database, encoding, { pickSource: pickSource })],
 ]);
 
 // A query over the tables of buildJoinedTables and over calls.
