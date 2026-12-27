@@ -325,12 +325,18 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   written. SQLite takes many of them up into the query around them, or passes them conditions from there. It drops an
   ORDER BY that nobody sees and results that nobody reads, and counts the rows of a view over UNION ALL by those of its
   tables. So a condition on a view can search an index there and is held to each row of the view here. The rows are the
-  same, but without ORDER BY they can come in another order, and with LIMIT they can be other ones. In four cases the
+  same, but without ORDER BY they can come in another order, and with LIMIT they can be other ones. In these cases the
   answer itself is another one:
   - A MATCH on an fts5 table finds its rows in SQLite also through a view, a common table, or a query behind FROM, since
     it then stands beside the table. Here it is the error `unable to use function MATCH in the requested context`.
   - A result of a query behind FROM that nobody reads is computed here, also below `count(*)`. If that fails, as
     `abs(-9223372036854775807 - 1)` does with `integer overflow`, the statement fails. SQLite never computes it.
+  - A result that is read is computed here for each row of the query behind FROM, also for one that a WHERE or a LIMIT
+    around it leaves out. SQLite computes it only for the rows that are left, so a value that fails for another row,
+    such as `json_extract(b, '$.x')` for a text that is no JSON, ends the statement here alone.
+  - A result that is another value each time, such as `random()`, has one value for a row here, however often the query
+    around it names the result. SQLite writes the expression in each of these places, so
+    `SELECT x = x FROM (SELECT random() AS x FROM t)` gives 1 here and 0 there.
   - A constant of a query behind FROM is a column of a row here, and so NULL beside an aggregate over no row:
     `SELECT one, count(*) FROM (SELECT 1 AS one FROM t WHERE a > 5)` gives NULL and 0. SQLite puts the constant itself
     in its place and gives 1 and 0.
