@@ -22,6 +22,10 @@ What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest 
 - tell the size of a file that nobody has to open (#92)
   - `Vfs` has the new method `size_of`, the bytes of the file at a path, or `None` where none is. A file system of a
     program has to add it in the place of `exists`, which it has by that now.
+- let the error grow without breaking a file system
+  - `VfsError`, `VfsErrorKind`, and `VfsOperation` are `#[non_exhaustive]`: a `match` over one of the enums needs an arm
+    for the rest, and a file system of a program makes its error by `VfsError::without_errno` or the new
+    `VfsError::with_errno`.
 
 ### Features
 

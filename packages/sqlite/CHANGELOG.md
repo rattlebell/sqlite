@@ -108,3 +108,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     that `locking_mode` kept, and sets the counters to 0. The page cache, the schemas, and the compiled statements stay.
     It waits for no lock of another connection.
   - `Rows::is_read_only` tells whether the statement that runs changes no database.
+- let the public types grow without breaking a program
+  - `Column`, `ColumnFault`, `CommitError`, `DatabasePlace`, `Flag`, `ParameterList`, `RowChange`, and `TraceEvent` are
+    `#[non_exhaustive]`, with those of the packages below that a program is given: a `match` over such an enum needs an
+    arm for the rest, and a pattern of such a struct ends with `..`. "Types that can grow" of the README names them, and
+    says why the others stay open.
+  - `ColumnConstraint`, which `IndexQuestion::constraints_on` gives, is exported.

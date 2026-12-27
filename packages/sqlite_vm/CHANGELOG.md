@@ -111,6 +111,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `is_nested` could not say how much the statement around has used.
   - Nested statements go at most 16 deep, where they went 100, and one more is `VmError::StatementsTooDeep`, where it was
     `VmError::CallsTooDeep`. That one is for the calls of routines alone, whose message speaks of triggers.
+- let what a function and a module are given grow without breaking them
+  - `CallError`, `ColumnConstraint`, `ConstructorCall`, `Counters`, `FilterCall`, `FunctionCall`, `FunctionContext`,
+    `IndexConstraint`, `IndexQuestion`, `OrderTerm`, and `StatementCounters` are `#[non_exhaustive]`, so a pattern of
+    one ends with `..`. What a test makes of them comes of the new `ConstructorCall::new`, `FilterCall::new`,
+    `FunctionCall::new`, `IndexConstraint::new`, `IndexQuestion::new`, and `OrderTerm::new`, and the counters of their
+    `Default`.
+  - `ConstraintOperator`, `ConstraintSubject`, `DeclarationError`, and `RowsWanted` are `#[non_exhaustive]` too, so a
+    `match` over one needs an arm for the rest.
 
 ### Features
 
