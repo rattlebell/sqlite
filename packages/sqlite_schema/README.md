@@ -183,9 +183,16 @@ What a planner does with a bound statement:
   place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
   over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`), and whether
   the entry in an index is written again (`touches`).
-- `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, or `Default`, by which SET DEFAULT of a
-  foreign key names the DEFAULT of its column. That stands once, in the `BoundTable` of the target, however many keys
-  set it.
+- `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, a query `OfRow` for a list of columns in
+  parentheses, or `Default`, by which SET DEFAULT of a foreign key names the DEFAULT of its column. That stands once, in
+  the `BoundTable` of the target, however many keys set it.
+- `BoundUpsertUpdate::common_tables` and `BoundReturning::common_tables` say how often a copy of that part reads each
+  common table in front of the change. SQLite writes the part for every place that asks for it, so
+  `BoundCommonTable::use_count` leaves it out, and a planner adds it for each copy.
+- `BoundQuery::is_correlated` tells that a query can give other rows each time it runs in one statement, for which SQLite
+  makes no Bloom filter in a change.
+- `BoundInsert::is_in_order` says that the values of a row stand in the order of the columns, so that SQLite computes
+  them right where the row is written from.
 - `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
   are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
   for it. Where it has not, SQLite reads nothing else of the statement, so its HAVING and its ON CONFLICT clauses are
