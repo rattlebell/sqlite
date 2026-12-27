@@ -191,7 +191,7 @@ fn sell(connection: &mut Connection, title: &str) -> Result<bool, Error> {
   fn commit_with_patience(mut transaction: Transaction<'_>) -> Result<(), Error> {
       for _ in 0..10 {
           match transaction.commit() {
-              Err(CommitError { error, transaction: Some(open) }) if error.kind() == ErrorKind::Busy => {
+              Err(CommitError { error, transaction: Some(open), .. }) if error.kind() == ErrorKind::Busy => {
                   transaction = open;
               }
               ended => return Ok(ended?),
@@ -1133,6 +1133,42 @@ The types of the packages below that these name are here too, such as `Value`, `
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
 values, which can be a real; `Settings` holds a time zone; and `Connection`, `Statement`, `Rows`,
 `Transaction`, `Backup`, `Blob`, `CommitError`, and `InterruptHandle` stand for an open database.
+
+### Types that can grow
+
+A later version can add to a type that is `#[non_exhaustive]`, and the program still compiles. A `match` over such an
+enum needs an arm `_`, and a pattern of such a struct ends with `..`. A case that is there keeps its fields: what has
+more to say comes as a new case.
+
+- **What went wrong, and what a program names**: `ErrorKind`, `ConstraintKind`, `VmError`, `ColumnFault`, `FormatError`,
+  `VfsErrorKind`, `VfsOperation`, `DefinitionError`, `DeclarationError`, `Flag`, `DatabasePlace`, and `ParameterList`.
+- **What a module or an authorizer is asked about**: `Action`, `ConstraintSubject`, `ConstraintOperator`, and
+  `RowsWanted`. An authorizer had best deny an `Action` that it does not know, and a module leaves a constraint that
+  it does not know to the statement.
+- **What a program is given**: `Column`, `RowChange`, `TraceEvent`, `CommitError`, `Access`, `CacheCounters`,
+  `CopyProgress`, `StatementCounters`, `Counters`, `IndexQuestion`, `IndexConstraint`, `ColumnConstraint`, `OrderTerm`,
+  `FunctionContext`, `FunctionCall`, `ConstructorCall`, and `FilterCall`. Its fields can be read. Those that a test of a
+  function or of a module needs have a `new`, and the counters a `Default`.
+- **The errors that a program makes too**: a file system makes a `VfsError` by `VfsError::with_errno` or
+  `VfsError::without_errno`, and a function a `CallError` by `CallError::failed` or `CallError::new`.
+
+The others stay open, and one more case or field in them is a breaking change:
+
+- **What a program fills in** is written as a struct, whole or with `..Default::default()`, which the attribute would
+  forbid: `Settings`, `Limits`, `TransactionOptions`, `BlobPlace`, `NewDatabase`, `LikeShape`, `FunctionProperties`,
+  `SubtypedValue`, `IndexPlan`, `PlannedArgument`, `ColumnDeclaration`, `KeyTerm`, `TableOverload`, and `TextSettings`.
+- **The format of the file** closes `Value`, `ValueRef`, `TextEncoding`, `AutoVacuum`, `SortDirection`, and
+  `ObjectKind`.
+- **The interface of SQLite** closes these, and a program chooses among their cases or answers each of them:
+  `JournalMode`, `LockingMode`, `Synchronous`, `SecureDelete`, `TemporaryStorage`, `TransactionMode`,
+  `TransactionOperation`, `SavepointOperation`, `Authorization`, `ConflictResolution`, `Trust`, `Comparison`,
+  `Affinity`, `RowChangeKind`, `TableChange`, `Step`, and `BlobAccess`.
+- **What a function or a module says of itself, and what a file system is asked for**, needs an answer for each case,
+  and the build shall ask for a new one: `ArgumentCount`, `Stability`, `SchemaPlace`, `InlineFunction`,
+  `AggregateShortcut`, `FixedFrame`, `FrameRow`, `OffsetRow`, `Implementation`, `AccumulatorFunction`, `Creation`,
+  `KeyDeclaration`, `ColumnUse`, `RowUse`, `Collation`, `OpenMode`, `SyncMode`, and `LockKind`.
+
+A type without a public field or case, such as `BrokenConstraint`, can grow by itself.
 
 ## License
 
