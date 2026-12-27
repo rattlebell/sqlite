@@ -202,6 +202,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- count a table without a CREATE as one of the main database
+  - `PreparedStatement::databases` names the main database for a statement that reads a virtual table by the name of its
+    module, so that it is prepared anew once a table of the schema takes that name. It named no database for it.
 - keep a temporary trigger behind the DETACH of the database of its table (#81)
   - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
     `no such trigger`, and a database attached again under the old name set the trigger off.
