@@ -66,7 +66,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - `ConstraintKind::Restrict` is a foreign key that `ON DELETE RESTRICT` or `ON UPDATE RESTRICT` keeps, which was
     `ConstraintKind::Trigger`, as a trigger that calls `RAISE`. Its code stays 1811.
   - `ConstraintKind` is `#[non_exhaustive]`, so a `match` over it needs an arm for the rest.
-- lock every attached database in one transaction
+- lock every attached database in one transaction (#93)
   - `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` take the lock of each database, so a lock on a second file can keep other
     processes out. Both failed while a database was attached.
   - A transaction still changes one database beside the temporary one. The statement that would change a second one is
