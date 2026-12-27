@@ -1,13 +1,10 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, queriedTables, takeBack } from '../../planner/change-topics.mjs';
 
 // Queries within the programs of triggers, on both sides: in the condition, in each kind of step, and behind the FROM of
 // an UPDATE. The rows of each table are compared behind each change that sets the triggers off.
 
 const source = [
-  'CREATE TABLE u(x INT, y TEXT, z)',
-  "INSERT INTO u VALUES (1, 'one', 10), (2, 'two', 20), (2, 'again', NULL), (4, '4', 40), (NULL, 'none', 50)",
-  'CREATE INDEX by_x ON u(x)',
-  'CREATE VIEW sums AS SELECT x, count(*) AS n, total(z) AS s FROM u GROUP BY x',
+  ...queriedTables,
   'CREATE TABLE goal(a INTEGER PRIMARY KEY, b, c)',
   'INSERT INTO goal VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)',
 ];
@@ -32,17 +29,18 @@ const changesOf = {
   DELETE: ['DELETE FROM t WHERE a = 2', 'DELETE FROM t', 'DELETE FROM t WHERE a IN (SELECT x FROM u)'],
 };
 
-// Each step in a trigger of its own, which is gone before the next one comes. {row} is what the step calls the row by.
+// {row} in a condition or a step is what a trigger for an event calls the row by.
+const nameRow = (sql, event) => sql.replaceAll('{row}', event === 'DELETE' ? 'old' : 'new');
+
+// Each step in a trigger of its own, which is gone before the next one comes.
 const stepTopic = ({ name, steps, event = 'INSERT', time = 'AFTER', condition = '' }) =>
 {
-  const row = event === 'DELETE' ? 'old' : 'new';
-
   return {
     name: name,
     setup: [...source, TARGET, FIRST_ROWS, LOG],
     tables: ['t', 'goal', 'log'],
     statements: steps.flatMap((step) => [
-      `CREATE TRIGGER x ${time} ${event} ON t${condition} BEGIN ${step.replaceAll('{row}', row)}; END`,
+      `CREATE TRIGGER x ${time} ${event} ON t${condition} BEGIN ${nameRow(step, event)}; END`,
       ...takeBack(changesOf[event]),
       'DROP TRIGGER x',
     ]),
@@ -60,17 +58,18 @@ const conditions = [
   '(WITH w(m) AS (SELECT {row}.b UNION ALL SELECT 5) SELECT sum(m) FROM w) > 6',
 ];
 
+const noteWhen = (event, time) =>
+{
+  const values = nameRow('{row}.a, {row}.b, {row}.c', event);
+
+  return conditions.map((condition, i) =>
+    noteBy(`when_${i}`, `${time} ${event}`, values, 't', nameRow(condition, event)));
+};
+
 const conditionTopics = ['INSERT', 'UPDATE', 'DELETE'].flatMap((event) =>
   ['BEFORE', 'AFTER'].map((time) => ({
     name: `queries in WHEN of a trigger ${time} ${event}`,
-    setup: [
-      ...source, TARGET, FIRST_ROWS, LOG,
-      ...conditions.map((condition, i) => noteBy(
-        `when_${i}`,
-        `${time} ${event}`,
-        event === 'DELETE' ? 'old.a, old.b, old.c' : 'new.a, new.b, new.c',
-      ).replace(' ON t BEGIN', ` ON t WHEN ${condition.replaceAll('{row}', event === 'DELETE' ? 'old' : 'new')} BEGIN`)),
-    ],
+    setup: [...source, TARGET, FIRST_ROWS, LOG, ...noteWhen(event, time)],
     tables: ['t', 'log'],
     statements: takeBack(changesOf[event]),
   })));
@@ -116,6 +115,13 @@ const changeSteps = [
   'SELECT x, (SELECT RAISE(IGNORE) FROM sums WHERE sums.x = {row}.b AND n = 2) FROM u',
   "SELECT RAISE(ABORT, 'refused') WHERE {row}.b IN (SELECT x FROM u WHERE z IS NULL)",
   "SELECT (SELECT CASE count(*) WHEN 2 THEN RAISE(FAIL, 'two') END FROM u WHERE x = {row}.b)",
+  // A set of the row of the trigger alone, over a table and over an index whose column has the same place.
+  'UPDATE goal SET c = 0 WHERE a IN (SELECT {row}.a - 5 FROM goal)',
+  'UPDATE goal SET c = 0 WHERE a IN (SELECT {row}.a FROM t)',
+  'UPDATE goal SET c = 0 WHERE a IN (SELECT DISTINCT {row}.a FROM u ORDER BY x)',
+  'DELETE FROM goal WHERE a NOT IN (SELECT {row}.a FROM goal)',
+  "SELECT RAISE(ABORT, 'refused') WHERE 3 IN (SELECT {row}.a FROM goal)",
+  "SELECT RAISE(ABORT, 'refused') WHERE 4 IN (SELECT {row}.a FROM u)",
 ];
 
 const updateFromSteps = [

@@ -1,4 +1,4 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack, withCounters } from '../../planner/change-topics.mjs';
 
 // INSERT with the rows of a query over other queries, views, and common tables, on both sides, with the rows of the
 // tables behind each change.
@@ -213,21 +213,15 @@ const topics = [
       'CREATE TABLE copy(a INTEGER PRIMARY KEY, b, c)', 'CREATE VIEW mirror AS SELECT * FROM t',
     ],
     tables: ['t', 'copy'],
-    statements: [
-      ...otherRows.slice(0, 5).flatMap((query) =>
-        [`INSERT OR REPLACE INTO t ${query}`, 'SELECT changes(), total_changes(), last_insert_rowid()']),
+    statements: withCounters([
+      ...otherRows.slice(0, 5).map((query) => `INSERT OR REPLACE INTO t ${query}`),
       'INSERT INTO t(b, c) SELECT last_insert_rowid(), total_changes() FROM (SELECT * FROM mirror LIMIT 3)',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'INSERT INTO copy SELECT * FROM t',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'INSERT OR IGNORE INTO t SELECT a - 1, b, c FROM (SELECT * FROM t ORDER BY a DESC)',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'INSERT INTO t SELECT * FROM (SELECT * FROM u) WHERE 0',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'DELETE FROM copy',
       'INSERT INTO copy DEFAULT VALUES',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
-    ],
+    ]),
   },
 ];
 

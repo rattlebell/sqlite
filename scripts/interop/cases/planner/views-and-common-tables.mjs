@@ -170,8 +170,33 @@ const written = [
 
 // A condition that is always true as it is written is none that is looked at first, so the line of the loop goes with
 // that of the DISTINCT behind it. A sign makes it another one, and so does a number of more than 32 bits.
-const alwaysTrue = ['1', '7', 'TRUE', '-1', '+1', '1.0', "'1'", '1 + 1', '2147483647', '2147483648', 'b = 5 AND -1']
-  .map((condition) => `SELECT DISTINCT 3 FROM (SELECT b FROM plain) WHERE ${condition}`);
+const alwaysTrue = [
+  '1', '7', 'TRUE', '-1', '+1', '1.0', "'1'", '1 + 1', '2147483647', '2147483648', 'b = 5 AND -1',
+  // What joins such conditions writes nothing for them either.
+  '3 IS TRUE', '3 IS FALSE', '0 IS NOT TRUE', '0 IS FALSE', 'NULL IS NOT TRUE', '3 IS NOT NULL', 'NOT 0', 'NOT 1',
+  'NOT NULL', 'NOT NOT 7', 'NOT (0 IS TRUE)', '(3 IS TRUE) IS TRUE', '(1 AND 7)', '(1 AND NOT 0)', '(1 OR b)',
+  '(b OR 1)', '(0 OR 3 IS TRUE)', 'NOT (0 AND b)', 'NOT (0 OR 0 IS TRUE)', 'b = 5 AND 3 IS TRUE', '(b = 3 AND NOT 0) OR b = 4',
+].map((condition) => `SELECT DISTINCT 3 FROM (SELECT b FROM plain) WHERE ${condition}`);
+
+// SQLite notes how many rows a view has each time that it writes a query that reads the view, and the last pass of a
+// RIGHT JOIN goes by that number too. A query behind the loops of the join has then set it anew.
+const oneRow = `SELECT 1 AS x, 1 AS y, 5 AS a
+  FROM (SELECT (SELECT 1 FROM (SELECT 1) JOIN t GROUP BY a) FROM t WHERE a = 3)`;
+
+const lastPasses = ['RIGHT', 'FULL'].flatMap((join) => [
+  `SELECT 1, 2 FROM one AS p ${join} JOIN one AS q ON q.x = p.x WHERE 0 IN (SELECT y FROM one ORDER BY q.a)`,
+  `SELECT 1, 2 FROM one AS p ${join} JOIN one AS q ON q.x = p.x WHERE 0 IN (SELECT y FROM other ORDER BY q.a)`,
+  `SELECT 1, 2 FROM one AS p ${join} JOIN one AS q ON q.x = p.x WHERE 0 IN (SELECT y FROM one WHERE q.a > 1)`,
+  `SELECT 1, 2 FROM t AS p ${join} JOIN one AS q ON q.x = p.a WHERE 0 IN (SELECT y FROM one ORDER BY q.a)`,
+  `SELECT 1, 2 FROM t AS p ${join} JOIN plain AS q ON q.a = p.a WHERE 3 IN (SELECT b FROM plain AS o WHERE o.a = q.a)`,
+  `SELECT 1, count(*) FROM one AS p ${join} JOIN one AS q ON q.x = p.x WHERE 0 IN (SELECT y FROM one ORDER BY q.a)`,
+  `SELECT q.a, count(*) FROM one AS p ${join} JOIN one AS q ON q.x = p.x WHERE 0 IN (SELECT y FROM one ORDER BY q.a)
+    GROUP BY q.a`,
+  `WITH c AS (SELECT * FROM one) SELECT 1, 2 FROM c AS p ${join} JOIN c AS q ON q.x = p.x
+    WHERE 0 IN (SELECT y FROM c ORDER BY q.a)`,
+  `INSERT INTO i SELECT 1, 2, 3 FROM one AS p ${join} JOIN one AS q ON q.x = p.x
+    WHERE 0 IN (SELECT y FROM one ORDER BY q.a)`,
+]);
 
 export const plannerViewAndCommonTableCases = createPlannerCases([
   { name: 'views', statements: views, setup: setup },
@@ -179,4 +204,9 @@ export const plannerViewAndCommonTableCases = createPlannerCases([
   { name: 'copies of a read of a common table', statements: copied, setup: setup },
   { name: 'the order in which queries are written', statements: written, setup: setup },
   { name: 'conditions that are always true', statements: alwaysTrue, setup: setup },
+  {
+    name: 'the last pass of a RIGHT JOIN over a view',
+    statements: lastPasses,
+    setup: [...setup, `CREATE VIEW one AS ${oneRow}`, `CREATE VIEW other AS ${oneRow}`],
+  },
 ]);

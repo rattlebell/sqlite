@@ -318,10 +318,9 @@ const topics = [
     ],
     statements: [
       `PRAGMA trusted_schema = ${isTrusted}`,
-      // The planner takes no query behind FROM yet, so only the refusal of a view is the same on both sides.
-      ...(isTrusted === 'OFF'
-        ? ["SELECT * FROM columns WHERE t = 'book'", 'SELECT * FROM enforced', 'SELECT * FROM enforced, author']
-        : []),
+      "SELECT * FROM columns WHERE t = 'book'",
+      'SELECT * FROM enforced',
+      'SELECT * FROM enforced, author',
       "SELECT * FROM pragma_table_info('columns')",
       "SELECT * FROM pragma_table_info('enforced')",
       "INSERT INTO author VALUES (3, 'book')",

@@ -1,4 +1,4 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack, withCounters } from '../../planner/change-topics.mjs';
 
 // UPDATE with FROM, on both sides: the ways to the joined rows, and the rows of each table behind the change.
 
@@ -257,15 +257,12 @@ const topics = [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)',
       'CREATE TABLE s(k, v)', 'INSERT INTO s VALUES (1, 10), (2, 20), (2, 21)',
     ],
-    statements: [
+    statements: withCounters([
       'UPDATE t SET b = v FROM s WHERE k = a',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'UPDATE t SET a = a + 10 FROM s WHERE k = a RETURNING changes(), total_changes()',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'UPDATE t SET b = 0 FROM s WHERE 0',
-      'SELECT changes(), total_changes()',
       'UPDATE t SET b = total_changes() FROM s',
-    ],
+    ]),
   },
 ];
 

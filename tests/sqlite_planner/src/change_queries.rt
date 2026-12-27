@@ -2,20 +2,18 @@
 //! each encoding, with what the connection counts, and the bounds of what is written.
 //! `scripts/interop/cases/planner/change-queries.mjs` and `insert-queries.mjs` have the rules themselves.
 
-use rattlebell__sqlite_vm::Counters;
 use sqlite_test_support::corpus::column_names;
 use sqlite_test_support::pages::ENCODINGS;
 
 use super::changes::{check_failure, check_rows, TOO_MANY_EXPRESSIONS};
-use super::support::{empty_connection, joined, FailureStage, PlannedConnection};
-
-const NOT_NULL: i32 = 1299;
+use super::support::{counted, empty_connection, joined, FailureStage, PlannedConnection, NOT_NULL};
 
 const ALL: &str = "SELECT a, b, c FROM t NOT INDEXED";
 
 pub fn run() {
     for encoding in ENCODINGS {
         check_answers(PlannedConnection::in_memory(encoding));
+        check_copied_operands(PlannedConnection::in_memory(encoding));
     }
     check_plans(empty_connection());
     check_clauses(empty_connection());
@@ -36,9 +34,6 @@ fn with_source(mut connection: PlannedConnection) -> PlannedConnection {
 
 fn check_answers(connection: PlannedConnection) {
     let mut connection = with_source(connection);
-    let counted = |changes: i64, total_changes: i64, last_insert_rowid: i64| {
-        Counters { changes, total_changes, last_insert_rowid }
-    };
     // Each row sees those before it.
     let insert = "INSERT INTO t VALUES \
         ((SELECT max(x) FROM u), (SELECT n FROM sums WHERE x = 2), EXISTS (SELECT 1 FROM t)), \
@@ -79,6 +74,24 @@ fn check_answers(connection: PlannedConnection) {
     assert_eq!(connection.counters(), counted(3, 22, 29));
 }
 
+/// SQLite copies the first operand of CASE and of BETWEEN and a row before IN, so a query in one runs anew where the rowid
+/// of the only row is asked for once more behind the BEFORE triggers.
+fn check_copied_operands(mut connection: PlannedConnection) {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b)",
+        "CREATE TABLE u(x)",
+        "CREATE TRIGGER filling BEFORE INSERT ON t BEGIN INSERT INTO u VALUES (new.b); END",
+    ]);
+    for key in [
+        "CASE (SELECT count(*) FROM u) WHEN 1 THEN 10 ELSE 20 END",
+        "10 + 10 * ((SELECT max(x) FROM u) BETWEEN 5 AND 9)",
+        "20 - 10 * (((SELECT count(*) FROM u), 1) IN (VALUES (1, 1), (5, 5)))",
+    ] {
+        connection.rows("DELETE FROM t; DELETE FROM u; INSERT INTO u VALUES (1)");
+        check_rows(&mut connection, &format!("INSERT INTO t VALUES ({}, 7) RETURNING a", key), &[[20]]);
+    }
+}
+
 fn check_plans(connection: PlannedConnection) {
     let mut connection = with_source(connection);
     let of_view = ["CO-ROUTINE sums", "  SCAN u", "  USE TEMP B-TREE FOR GROUP BY", "SCAN sums"];
@@ -92,6 +105,15 @@ fn check_plans(connection: PlannedConnection) {
         (
             "INSERT INTO copy SELECT * FROM (SELECT DISTINCT * FROM t)",
             lines(&["CO-ROUTINE (subquery-1)", "  SCAN t", "SCAN (subquery-1)"]),
+        ),
+        // A condition that is always true writes nothing, so the line of the loop goes with that of the DISTINCT.
+        (
+            "INSERT INTO copy SELECT DISTINCT q, q, q FROM (SELECT x = y AS q FROM u) WHERE 1 = q AND 3 IS TRUE",
+            lines(&["CO-ROUTINE (subquery-1)", "  SCAN u"]),
+        ),
+        (
+            "INSERT INTO copy SELECT DISTINCT q, q, q FROM (SELECT x = y AS q FROM u) WHERE 1 = q AND 3 IS FALSE",
+            lines(&["CO-ROUTINE (subquery-1)", "  SCAN u", "SCAN (subquery-1)"]),
         ),
         ("INSERT INTO copy SELECT x, n, s FROM sums", lines(&of_view)),
         (
@@ -123,12 +145,14 @@ fn check_plans(connection: PlannedConnection) {
 }
 
 /// What each clause leaves of an INSERT and an UPDATE whose third row gets no value from a query, in a transaction and
-/// outside of one.
+/// outside of one. The same for an INSERT whose trigger has that query, where the clause of the statement counts.
 fn check_clauses(mut connection: PlannedConnection) {
     connection.create(&[
+        "CREATE TABLE s(x)",
         "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL DEFAULT 7)",
         "CREATE TABLE u(x, y)",
         "CREATE VIEW ordered AS SELECT * FROM (SELECT * FROM u ORDER BY x)",
+        "CREATE TRIGGER copying AFTER INSERT ON s BEGIN INSERT INTO t SELECT x, y FROM u ORDER BY x; END",
     ]);
     connection.rows("INSERT INTO u VALUES (4, 40), (3, NULL), (2, 20), (1, 10)");
     let kept = [[1, 0], [2, 0], [3, 0], [4, 0]];
@@ -142,11 +166,14 @@ fn check_clauses(mut connection: PlannedConnection) {
     ] {
         let insert = format!("INSERT {} INTO t SELECT * FROM ordered", clause);
         let update = format!("UPDATE {} t SET b = (SELECT y FROM u WHERE x = a)", clause);
-        for (filling, statement, rows) in [
-            ("DELETE FROM t", &insert, inserted),
-            ("DELETE FROM t; INSERT INTO t VALUES (1, 0), (2, 0), (3, 0), (4, 0)", &update, &updated[..]),
+        let copy = format!("INSERT {} INTO s VALUES (1)", clause);
+        for (filling, statement, rows, copied) in [
+            ("DELETE FROM t", &insert, inserted, 0),
+            ("DELETE FROM t; INSERT INTO t VALUES (1, 0), (2, 0), (3, 0), (4, 0)", &update, &updated[..], 0),
+            ("DELETE FROM t", &copy, inserted, i64::from(!inserted.is_empty())),
         ] {
             for begin in ["", "BEGIN"] {
+                connection.rows("DELETE FROM s");
                 connection.rows(filling);
                 connection.rows(begin);
                 if matches!(clause, "OR IGNORE" | "OR REPLACE") {
@@ -155,6 +182,7 @@ fn check_clauses(mut connection: PlannedConnection) {
                     check_failure(&mut connection, statement, NOT_NULL, "NOT NULL constraint failed: t.b");
                 }
                 check_rows(&mut connection, "SELECT a, b FROM t NOT INDEXED", rows);
+                check_rows(&mut connection, "SELECT count(*) FROM s", &[[copied]]);
                 let is_open = is_open && !begin.is_empty();
                 assert_eq!(connection.is_in_transaction(), is_open, "{} behind {:?}", statement, begin);
                 if is_open {

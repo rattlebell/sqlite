@@ -5,6 +5,8 @@ import { maybe } from '../random.mjs';
 // A call that fails as it runs, with an integer overflow.
 export const FAILING = 'abs(-9223372036854775808)';
 
+export const COUNTERS = 'SELECT changes(), total_changes(), last_insert_rowid()';
+
 // Begins a statement that reads the numbers from 1 to count from the column i of n.
 export const buildNumbers = (count) =>
 {

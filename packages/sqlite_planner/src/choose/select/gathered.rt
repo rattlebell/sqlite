@@ -4,7 +4,6 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
     BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect, ColumnIndex, Likeness, OrderedValue,
@@ -17,6 +16,7 @@ use crate::expression::computed_row::{places_of_operands, read_from, ExpressionP
 use crate::expression::definition::{columns_within, has_query, is_call_of, is_deterministic, read_source};
 use crate::expression::inner_query::{map_with_queries, QueryMap};
 use crate::expression::mapping::Mapped;
+use crate::expression::shared_row::{element_of_query, rows_of_several_values, SharedRows};
 
 /// Columns of the rows that stand in a row of their own, each of them once.
 pub(crate) struct GatheredColumns {
@@ -73,6 +73,8 @@ pub(crate) struct GatheredCall {
     pub(crate) needs_subtype: bool,
     /// The copy of a row that it stands in, if it does.
     pub(crate) copy: Option<RowCopy>,
+    /// Whether SQLite holds a call that is written alike for another one. See `GatheredRow::set_apart`.
+    is_apart: bool,
 }
 
 impl GatheredColumns {
@@ -170,47 +172,54 @@ impl GatheredRow {
         results: &[BoundExpression],
         place: ExpressionPlace,
     ) -> Result<Vec<BoundExpression>, PlanError> {
-        let mut value_counts: BTreeMap<QueryId, usize> = BTreeMap::new();
-        for (query, _) in results.iter().filter_map(element_of_query) {
-            let count = value_counts.entry(query).or_default();
-            *count = count.saturating_add(1);
-        }
-        let mut rows: BTreeMap<QueryId, Arc<BoundExpression>> = BTreeMap::new();
+        let of_several = rows_of_several_values(results);
+        let mut rows = SharedRows::new();
         let mut read = Vec::with_capacity(results.len());
+        let mut first_call = 0;
         for result in results {
-            let Some((query, element)) = element_of_query(result) else {
-                read.push(self.read(result, place)?);
-                continue;
-            };
-            read.push(match rows.get(&query) {
-                Some(row) => {
-                    let kind = BoundExpressionKind::Element { row: Arc::clone(row), place: element };
-                    BoundExpression { kind, ..result.clone() }
+            let element = element_of_query(result);
+            let is_shared = element.is_some_and(|(query, _)| of_several.contains(&query));
+            let copy = is_shared.then_some(RowCopy::Shared);
+            let call_count = self.calls.len();
+            read.push(rows.map(result, |result| self.read_copy(result, place, copy))?);
+            match element {
+                Some((_, 0)) => {
+                    first_call = call_count;
+                    self.read_copy(result, place, Some(RowCopy::Unread))?;
                 }
-                None => {
-                    let has_several = value_counts.get(&query).is_some_and(|count| *count > 1);
-                    let value = self.read_copy(result, place, has_several.then_some(RowCopy::Shared))?;
-                    if let BoundExpressionKind::Element { row, .. } = &value.kind {
-                        rows.insert(query, Arc::clone(row));
-                    }
-                    value
-                }
-            });
-            if element == 0 {
-                self.read_copy(result, place, Some(RowCopy::Unread))?;
+                Some((_, 1)) => self.set_apart(result, first_call)?,
+                _ => {}
             }
         }
         Ok(read)
     }
 
+    /// Sets the calls apart that a row brought with its first value, from this place on. With `second`, another value of
+    /// the row, `analyzeAggregate` comes to its calls again and turns their columns into those of the gathered row, so
+    /// that `sqlite3ExprCompare` finds no call behind the row alike. The gathered row keeps these columns, which nobody
+    /// reads, so an index has to hold them to cover the source.
+    fn set_apart(&mut self, second: &BoundExpression, first_call: usize) -> Result<(), PlanError> {
+        for call in self.calls.iter_mut().skip(first_call) {
+            let reads_rows = columns_within(&call.expression).any(|column| self.columns.is_of_rows(column));
+            call.is_apart |= call.copy == Some(RowCopy::Shared) && reads_rows;
+        }
+        for (part, _) in second.descent().expressions() {
+            if is_call_of(part, self.query) {
+                self.columns.read_within(part)?;
+            }
+        }
+        self.check_count(self.columns.values.len())
+    }
+
+    /// `read` for what stands in this copy of a row, if it does in one.
     fn read_copy(
         &mut self,
-        element: &BoundExpression,
+        result: &BoundExpression,
         place: ExpressionPlace,
         copy: Option<RowCopy>,
     ) -> Result<BoundExpression, PlanError> {
         self.copy = copy;
-        let read = self.read(element, place);
+        let read = self.read(result, place);
         self.copy = None;
         read
     }
@@ -278,7 +287,7 @@ impl GatheredRow {
         let is_deterministic = is_deterministic(expression);
         let is_same = |call: &GatheredCall| {
             let is_asked_alike = call.needs_subtype == needs_subtype || !is_deterministic;
-            is_asked_alike && call.expression.likeness(expression) == Likeness::Same
+            !call.is_apart && is_asked_alike && call.expression.likeness(expression) == Likeness::Same
         };
         let found = self.calls.iter().position(is_same);
         let place = found.unwrap_or(self.calls.len());
@@ -287,7 +296,8 @@ impl GatheredRow {
         }
         // Each one is compared with all others, so none comes behind the first one too many.
         if found.is_none() && self.check_count(self.calls.len()).is_ok() {
-            self.calls.push(GatheredCall { expression: expression.clone(), needs_subtype, copy: self.copy });
+            let expression = expression.clone();
+            self.calls.push(GatheredCall { expression, needs_subtype, copy: self.copy, is_apart: false });
         }
         // `analyzeAggFuncArgs` turns the columns of the call that it finds here into those of the gathered row, and
         // leaves all calls alike as they are, so that `sqlite3ExprCompare` tells them apart from then on. In a copy
@@ -337,7 +347,7 @@ impl QueryMap for CallsOverQueries {
     fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
         if self.finds(part) {
             let (expression, needs_subtype) = (part.clone(), place.needs_subtype);
-            self.calls.push(GatheredCall { expression, needs_subtype, copy: None });
+            self.calls.push(GatheredCall { expression, needs_subtype, copy: None, is_apart: false });
             return Mapped::Replaced(part.clone());
         }
         Mapped::Kept(places_of_operands(part, place))
@@ -359,13 +369,6 @@ impl QueryMap for CallsOverQueries {
         map_with_queries((result, place), self)?;
         Ok(())
     }
-}
-
-/// The query whose row an expression takes a value of, and the place of the value there.
-fn element_of_query(expression: &BoundExpression) -> Option<(QueryId, usize)> {
-    let BoundExpressionKind::Element { row, place } = &expression.kind else { return None };
-    let BoundExpressionKind::Subquery(subquery) = &row.kind else { return None };
-    Some((subquery.query.first.original(), *place))
 }
 
 /// SQLite takes one more than it says.

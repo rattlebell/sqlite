@@ -3,14 +3,16 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundIndex, BoundJoinedRows, BoundQuery, BoundSource, BoundSourceKind, BoundTable, BoundUpdate,
-    ChangeTarget, ChangedColumns, RowEffects, RowReference,
+    BoundExpression, BoundIndex, BoundJoinedRows, BoundQuery, BoundSourceKind, BoundTable, BoundUpdate, ChangeTarget,
+    ChangedColumns, RowEffects, RowField, RowReference,
 };
 use rattlebell__sqlite_syntax::ConflictAction;
+use rattlebell__sqlite_vm::ConflictResolution;
 
 use crate::choose::change::assignments::assigned_values;
 use crate::choose::change::checks::{CheckedRow, KeyOrder};
 use crate::choose::change::effects::RowChange;
+use crate::choose::change::rows::SearchedTarget;
 use crate::choose::select::core::{CoreLimit, CoreQuestion};
 use crate::choose::select::WantedRows;
 use crate::choose::Chooser;
@@ -18,9 +20,10 @@ use crate::cost::estimate::LogEstimate;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::definition::{counts_as_query, plain_field};
 use crate::plan::change::{
-    ChangePlan, ChangedRows, RowPass, RowUpdate, UpdatePlan, UpdatedRows, UpdatedValues,
+    ChangePlan, ChangedRows, RowChecks, RowPass, RowUpdate, UpdatePlan, UpdatedRows, UpdatedValues,
 };
 use crate::plan::loops::key_fields;
+use crate::plan::row_program::EffectsPlan;
 use crate::plan::select::{QueryName, SelectPlan};
 
 /// What an UPDATE or a clause of an upsert says of a row that it changes.
@@ -34,6 +37,22 @@ pub(crate) struct ChangedRow<'q> {
     pub(crate) effects: &'q RowEffects,
     /// What another row sets off that goes because of REPLACE.
     pub(crate) replaced: &'q RowEffects,
+}
+
+/// A `RowUpdate` but for the values of the row. How the rows are found depends on it, and the plan of the values on how
+/// often the loops compute them.
+pub(crate) struct UpdateOutcome {
+    changes_key: bool,
+    rewrites_for_keys: bool,
+    checks: RowChecks<ConflictResolution>,
+    pub(crate) effects: EffectsPlan,
+}
+
+impl UpdateOutcome {
+    pub(crate) fn with(self, values: UpdatedValues) -> RowUpdate {
+        let UpdateOutcome { changes_key, rewrites_for_keys, checks, effects } = self;
+        RowUpdate { values, changes_key, rewrites_for_keys, checks, effects }
+    }
 }
 
 impl Chooser<'_> {
@@ -51,7 +70,7 @@ impl Chooser<'_> {
         update: &BoundUpdate,
         target: &Arc<BoundTable>,
     ) -> Result<UpdatePlan, PlanError> {
-        let mut row = self.row_update(ChangedRow {
+        let mut outcome = self.outcome_of(ChangedRow {
             target,
             changed: &update.changed,
             conflict: update.conflict,
@@ -59,34 +78,34 @@ impl Chooser<'_> {
             replaced: &update.replaced,
         })?;
         let assignments = &update.assignments;
-        let rows = match &update.from {
+        let (rows, values) = match &update.from {
             Some(from) => {
-                row.values = UpdatedValues::joined(assignments, target)?;
-                UpdatedRows::Joined(self.joined_rows(update, from, target)?)
+                let key = key_fields(target).ok_or(PlanErrorKind::Inconsistent)?;
+                let rows = UpdatedRows::Joined(self.joined_rows(update, from, key)?);
+                (rows, UpdatedValues::joined(assignments, target)?)
             }
             None => {
-                let (rows, row_count) = self.searched_rows(update, target, &row)?;
+                let (rows, row_count) = self.searched_rows(update, target, &outcome)?;
                 // The loops end before a row changes that is the only one they can find.
                 let is_in_loops = matches!(rows.pass, RowPass::InPlace) && !rows.loops.gives_one_row();
                 let rows_around = if is_in_loops { row_count } else { LogEstimate::ONE };
-                row.values = self.within_rows(rows_around, |chooser| chooser.computed_values(assignments, target))?;
-                UpdatedRows::Searched(rows)
+                let values = self.within_rows(rows_around, |chooser| chooser.computed_values(assignments, target))?;
+                (UpdatedRows::Searched(rows), values)
             }
         };
-        self.return_changed_row(&mut row.effects, update.returning.as_ref(), target.columns.len())?;
-        Ok(UpdatePlan { target: Arc::clone(target), rows, update: row })
+        self.return_changed_row(&mut outcome.effects, update.returning.as_ref(), target.columns.len())?;
+        Ok(UpdatePlan { target: Arc::clone(target), rows, update: outcome.with(values) })
     }
 
-    /// The key of each row that changes, and behind it the values of the assignments.
-    fn joined_rows(
+    /// These fields of each row that changes, and behind them the values of the assignments.
+    pub(crate) fn joined_rows(
         &mut self,
         update: &BoundUpdate,
         from: &BoundJoinedRows,
-        target: &BoundTable,
+        fields: impl IntoIterator<Item = RowField>,
     ) -> Result<SelectPlan, PlanError> {
         let row = RowReference::Source(update.source);
-        let key = key_fields(target).ok_or(PlanErrorKind::Inconsistent)?;
-        let mut results: Vec<BoundExpression> = key.into_iter().map(|field| plain_field(row, field)).collect();
+        let mut results: Vec<BoundExpression> = fields.into_iter().map(|field| plain_field(row, field)).collect();
         for assignment in &update.assignments {
             results.extend(assigned_values(assignment)?);
         }
@@ -131,24 +150,22 @@ impl Chooser<'_> {
         &mut self,
         update: &BoundUpdate,
         target: &Arc<BoundTable>,
-        row: &RowUpdate,
+        outcome: &UpdateOutcome,
     ) -> Result<(ChangedRows, LogEstimate), PlanError> {
-        let named_columns = update.named_columns.clone().ok_or(PlanErrorKind::Inconsistent)?;
-        let kind = BoundSourceKind::Table { table: Arc::clone(target), index: update.index.clone() };
-        let source = BoundSource { named_columns, ..BoundSource::new(update.source, update.name.clone(), kind) };
         // A row that is replaced could be the one that the loops stand on. The clause of the statement counts also
         // where it can replace none. `bReplace`.
-        let replaces = update.conflict == Some(ConflictAction::Replace) || row.checks.replace_rows();
-        let sets_off_nothing = row.effects.is_empty() && update.returning.is_none();
+        let replaces = update.conflict == Some(ConflictAction::Replace) || outcome.checks.replace_rows();
+        let sets_off_nothing = outcome.effects.is_empty() && update.returning.is_none();
         // A DELETE finds a query also behind a COLLATE, where an UPDATE does not.
         let asks_query = update.filter.as_ref().is_some_and(counts_as_query);
-        let allows_many = sets_off_nothing && !row.changes_key && !replaces && !asks_query;
+        let allows_many = sets_off_nothing && !outcome.changes_key && !replaces && !asks_query;
         let is_changed = |index: &BoundIndex| update.changed.touches(target, index);
-        self.changed_rows(source, update.filter.as_ref(), allows_many, false, is_changed)
+        let kind = BoundSourceKind::Table { table: Arc::clone(target), index: update.index.clone() };
+        self.changed_rows(&SearchedTarget::of_update(update)?, (kind, None), allows_many, is_changed)
     }
 
-    /// What becomes of one row, whoever finds it, with every value that it has already. No query stands in that.
-    pub(crate) fn row_update(&mut self, row: ChangedRow<'_>) -> Result<RowUpdate, PlanError> {
+    /// What becomes of one row, whoever finds it. No query stands in that.
+    pub(crate) fn outcome_of(&mut self, row: ChangedRow<'_>) -> Result<UpdateOutcome, PlanError> {
         let effects = self.effects(row.effects, row.target.columns.len(), RowChange::Update)?;
         let changes_key = row.changed.moves_row();
         let checked = CheckedRow {
@@ -159,8 +176,6 @@ impl Chooser<'_> {
             replaced: row.replaced,
         };
         let checks = self.row_checks(&checked, &KeyOrder::of_table(row.target), |_, own| own)?;
-        let rewrites_for_keys = row.changed.rewrites_for_keys();
-        let values = UpdatedValues::kept(row.target);
-        Ok(RowUpdate { values, changes_key, rewrites_for_keys, checks, effects })
+        Ok(UpdateOutcome { changes_key, rewrites_for_keys: row.changed.rewrites_for_keys(), checks, effects })
     }
 }
