@@ -16,10 +16,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    A database reads and writes files, so one file differs from `fundamentals`: `packages/sqlite_vfs/src/linux.rt`, the
    implementation of the file system trait over Linux, marks its functions `#[unconfined]`. Everything above the trait
    stays confined and takes its files, its clock, and its random bytes from there. Only `sqlite` says which
-   implementation that is where a program names none, so what gives or takes these settings is marked too, in
-   `settings.rt` and `connection.rt`; `Connection::open_with` over another file system is not. `scripts/check.sh`
-   refuses the word `unconfined` in the code of any other file, anything else in `src/lib.rt`, and a `root` key in a
-   manifest, which would name another root.
+   implementation that is where a program names none, so the calls that open a connection over Linux are marked too, in
+   `connection.rt`; `Connection::open_on`, which takes a file system, is not. `scripts/check.sh` refuses the word
+   `unconfined` in the code of any other file, anything else in `src/lib.rt`, and a `root` key in a manifest, which
+   would name another root.
 2. **Lawful traits on every public type.** In the dialect, the names `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and
    `Hash` stand for the loose traits, which meet no lawful bound. `std::lang::rust::native` holds the lawful traits of
    the same names: import them from there, so that a derive gives the lawful ones, and write no impl of them by hand,
