@@ -8,6 +8,7 @@ import { createTopicCases } from '../../topics.mjs';
 // which can change the answer. Each one stands with both answers: the rows, or the message of the failure.
 
 const FAR_DOWN = 'abs(-9223372036854775807 - (a = 2))';
+const LISTED = "SELECT value AS v FROM json_each('[[1, 2, 3]]')";
 
 const setup = [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b)',
@@ -15,6 +16,7 @@ const setup = [
   'CREATE VIRTUAL TABLE ft USING fts5(words)',
   "INSERT INTO ft VALUES ('one two'), ('three')",
   'CREATE VIEW found AS SELECT words FROM ft',
+  `CREATE VIEW listed AS ${LISTED}`,
 ];
 
 const topics = [
@@ -55,6 +57,15 @@ const topics = [
     statements: ['SELECT one, count(*) FROM (SELECT 1 AS one FROM t WHERE a > 5)'],
     sqliteAnswer: ['i:1,i:0'],
     packageAnswer: ['null,i:0'],
+  },
+  {
+    name: 'JSON of a table-valued function',
+    // The length of an array is 0 for a string.
+    statements: ['listed', `(${LISTED})`, 'c', `(SELECT 1) CROSS JOIN (${LISTED})`].flatMap((source) =>
+      ['json_array', 'json_group_array'].map((name) =>
+        `WITH c AS (${LISTED}) SELECT json_array_length(${name}(v), '$[0]') FROM ${source}`)),
+    sqliteAnswer: ['i:3'],
+    packageAnswer: ['i:0'],
   },
 ];
 

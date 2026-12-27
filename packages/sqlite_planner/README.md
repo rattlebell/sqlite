@@ -340,6 +340,10 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   - A constant of a query behind FROM is a column of a row here, and so NULL beside an aggregate over no row:
     `SELECT one, count(*) FROM (SELECT 1 AS one FROM t WHERE a > 5)` gives NULL and 0. SQLite puts the constant itself
     in its place and gives 1 and 0.
+  - JSON that a query behind FROM takes from `json_each` or `json_tree` is a plain text to the query around it here, as
+    it is in SQLite behind one that stays on its own, such as one with DISTINCT: `json_array(v)` over
+    `(SELECT value AS v FROM json_each('[[1]]'))` gives `["[1]"]`. SQLite puts the column of the function itself, with
+    its subtype, in the place of `v` and gives `[[1]]`.
   - A view over one table whose query the authorizer ignores is empty here. In SQLite no query of the view is left to
     ask for once it stands in the one around it, so its rows stay.
 - **The samples of `sqlite_stat4`** decide here wherever they are there. The `sqlite3` of sqlite.org does not read them,
