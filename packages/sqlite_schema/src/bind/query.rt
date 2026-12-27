@@ -94,6 +94,8 @@ pub(crate) struct BoundPart {
     pub(crate) has_window: bool,
     /// Whether the authorizer lets it give no row.
     pub(crate) is_ignored: bool,
+    /// Whether it or a query in it reads the table of the RETURNING around it.
+    pub(crate) reads_returned_table: bool,
 }
 
 /// A bound query with what its reader can take the names and the types of its columns from.
@@ -101,6 +103,8 @@ pub(crate) struct BoundResults {
     pub(crate) select: BoundSelect,
     /// The columns of its first query.
     pub(crate) descriptions: Vec<ResultDescription>,
+    /// `OrderPlace::is_wrapped`
+    is_wrapped: bool,
 }
 
 /// What comes of a part of a query on the way to the queries in it.
@@ -117,6 +121,15 @@ pub(crate) struct NestedQuery {
     pub(crate) is_correlated: bool,
     /// Whether it or a query in it reads the table of the RETURNING around it.
     reads_returned_table: bool,
+}
+
+/// Where the ORDER BY of a query stands, with its LIMIT.
+#[derive(Clone, Copy)]
+struct OrderPlace {
+    /// What `Binder::is_ordered_outside` says of the query.
+    is_outside: bool,
+    /// Whether SQLite writes that query around it: `Binder::wraps_compound`.
+    is_wrapped: bool,
 }
 
 /// What `SELECT` holds beside its sources and its results.
@@ -244,6 +257,7 @@ impl<'a> Binder<'a> {
 
     /// Binds a query that another one holds, with a scope of its own.
     pub(crate) fn bind_nested(&mut self, expanded: &ExpandedSelect<'a>) -> Nested<NestedQuery> {
+        let reads_before = self.row_work.returned_reads;
         self.scopes.push(Scope::around_query());
         let bound = self.bind_select(expanded, false);
         let scope = self.close_scope();
@@ -252,7 +266,7 @@ impl<'a> Binder<'a> {
         Ok(NestedQuery {
             results,
             is_correlated: scope.is_correlated,
-            reads_returned_table: scope.reads_returned_table,
+            reads_returned_table: self.row_work.returned_reads > reads_before,
         })
     }
 
@@ -498,12 +512,12 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_whole_select(&mut self, expanded: &ExpandedSelect<'a>, is_statement: bool) -> Nested<Box<BoundResults>> {
-        let is_ordered_outside = self.is_ordered_outside(expanded)?;
-        let is_wrapped = is_ordered_outside && self.wraps_compound(expanded.reach_around.is_in_condition);
+        let is_outside = self.is_ordered_outside(expanded)?;
+        let is_wrapped = is_outside && self.wraps_compound(expanded.reach_around.is_in_condition);
+        let order_place = OrderPlace { is_outside, is_wrapped };
         let permission = self.ask_for_whole_select(expanded, is_statement, is_wrapped)?;
-        let (bound, late_fault) = self.bind_apart(|binder| {
-            binder.bind_asked_select(expanded, is_statement, is_ordered_outside, is_wrapped)
-        });
+        let (bound, late_fault) =
+            self.bind_apart(|binder| binder.bind_asked_select(expanded, is_statement, order_place));
         let mut bound = bound?;
         if permission == Permission::Ignored {
             // SQLite writes nothing of it, and so finds no late fault in it.
@@ -514,19 +528,20 @@ impl<'a> Binder<'a> {
         Ok(bound)
     }
 
-    /// Binds a whole query that the authorizer was asked for. `is_wrapped` is what `wraps_compound` says of it.
+    /// Binds a whole query that the authorizer was asked for.
     fn bind_asked_select(
         &mut self,
         expanded: &ExpandedSelect<'a>,
         is_statement: bool,
-        is_ordered_outside: bool,
-        is_wrapped: bool,
+        order_place: OrderPlace,
     ) -> Nested<Box<BoundResults>> {
+        let reads_before = self.row_work.returned_reads;
         let limit = match expanded.limit {
-            Some(limit) => Some(self.bind_limit_of(expanded, is_wrapped, limit)?),
+            Some(limit) => Some(self.bind_limit_of(expanded, order_place.is_wrapped, limit)?),
             None => None,
         };
-        let (parts, types) = match &expanded.recursion {
+        let does_limit_read = self.row_work.returned_reads > reads_before;
+        let (mut parts, types) = match &expanded.recursion {
             Some(recursion) => self.bind_recursive_parts(expanded, recursion)?,
             None => {
                 let parts = self.bind_parts(expanded, 0..expanded.cores.len(), None)?;
@@ -534,7 +549,12 @@ impl<'a> Binder<'a> {
                 (parts, types)
             }
         };
-        self.finish_select(expanded, is_statement, is_ordered_outside, parts, types, limit)
+        // The clause belongs to the last query, or to the one that SQLite puts around the compound.
+        if let Some(last) = parts.last_mut().filter(|_| !order_place.is_wrapped) {
+            last.reads_returned_table |= does_limit_read;
+        }
+        mark_returned_reads(&mut parts);
+        self.finish_select(expanded, is_statement, order_place, parts, types, limit)
     }
 
     fn ask_for_whole_select(
@@ -558,7 +578,7 @@ impl<'a> Binder<'a> {
         &mut self,
         expanded: &ExpandedSelect<'a>,
         is_statement: bool,
-        is_ordered_outside: bool,
+        order_place: OrderPlace,
         mut parts: Vec<BoundPart>,
         types: Vec<ColumnType>,
         limit: Option<Box<BoundLimit>>,
@@ -566,21 +586,20 @@ impl<'a> Binder<'a> {
         let order_by = match &mut parts[..] {
             [only] => std::mem::take(&mut only.own_order),
             parts => {
-                let order_by = self.bind_compound_order(expanded, parts, is_ordered_outside.then_some(&types[..]))?;
+                let outer_types = order_place.is_outside.then_some(&types[..]);
+                let order_by = self.bind_compound_order(expanded, parts, outer_types)?;
                 self.end_names_behind_order(expanded, parts);
                 order_by
             }
         };
-        mark_behind_correlated(&mut parts);
         let compound_collations = self.compound_collations(expanded, &parts);
         let limit = match &expanded.recursion {
             Some(recursion) if self.check_recursion(recursion, &parts) == Permission::Ignored => Some(no_rows()),
             _ => limit.map(|limit| *limit),
         };
-        let mut names_inside = Vec::new();
-        if let Some(first) = parts.first_mut().filter(|_| is_ordered_outside) {
-            names_inside = unique_names(expanded.column_names(), |_| false).names;
-            for (description, name) in first.descriptions.iter_mut().zip(&names_inside) {
+        let names_inside = order_place.is_outside.then(|| unique_names(expanded.column_names(), |_| false).names);
+        if let (Some(first), Some(names)) = (parts.first_mut(), &names_inside) {
+            for (description, name) in first.descriptions.iter_mut().zip(names) {
                 description.alias = Some(name.clone());
             }
         }
@@ -598,7 +617,7 @@ impl<'a> Binder<'a> {
         }
         let descriptions = first.descriptions;
         // SQLite takes the declared type of a query that another one reads from the last query of the compound.
-        let declared = last_types.filter(|_| !is_statement || is_ordered_outside);
+        let declared = last_types.filter(|_| !is_statement || order_place.is_outside);
         let declared = declared.as_ref().unwrap_or(&descriptions);
         let columns = statement_names(&descriptions, &self.environment.settings).into_iter().zip(types).zip(declared);
         let columns = columns.map(|((name, column_type), description)| BoundResultColumn {
@@ -614,12 +633,11 @@ impl<'a> Binder<'a> {
             compounds,
             compound_collations,
             order_by,
-            is_ordered_outside,
             names_inside,
             limit,
             recursion: expanded.recursion,
         };
-        Ok(Box::new(BoundResults { select, descriptions }))
+        Ok(Box::new(BoundResults { select, descriptions, is_wrapped: order_place.is_wrapped }))
     }
 
     /// Asks for the sources that nobody reads and keeps the named columns of all, where the ORDER BY of the compound
@@ -658,9 +676,11 @@ impl<'a> Binder<'a> {
             let is_compound_ignored = is_compound && self.ask_for_select() == Permission::Ignored;
             let is_routine_ignored = is_routine && self.ask_for_select() == Permission::Ignored;
             let is_ignored = is_compound_ignored || is_routine_ignored;
+            let reads_before = self.row_work.returned_reads;
             self.within_reach(core.reach.clone(), |binder| binder.bind_core(&core.kind, &end, &mut parts))?;
             if let Some(part) = parts.last_mut() {
                 part.is_ignored = is_ignored;
+                part.reads_returned_table = self.row_work.returned_reads > reads_before;
             }
             end.behind = CoreBehind::new(core);
         }
@@ -792,10 +812,6 @@ impl<'a> Binder<'a> {
         if is_distinct {
             self.require_collations(&results);
         }
-        // The sources were bound before the scope was there.
-        let reads_returned_table = scope.reads_returned_table
-            || query.sources.iter().any(|source| self.is_returned_table(&source.visible))
-            || sources.iter().any(gives_other_rows);
         BoundPart {
             core: BoundCore::Query(Arc::new(BoundQuery {
                 id,
@@ -807,7 +823,7 @@ impl<'a> Binder<'a> {
                 group_by: clauses.group_by,
                 having: clauses.having.map(|having| *having),
                 is_aggregate: clauses.is_aggregate,
-                is_correlated: reads_returned_table,
+                gives_other_rows: false,
             })),
             descriptions: clauses.descriptions,
             last_descriptions: None,
@@ -816,6 +832,7 @@ impl<'a> Binder<'a> {
             is_aggregate: clauses.is_aggregate,
             has_window,
             is_ignored: false,
+            reads_returned_table: false,
         }
     }
 
@@ -889,8 +906,8 @@ impl<'a> Binder<'a> {
     ) -> Nested<()> {
         let mut results = Vec::with_capacity(columns.len());
         for column in columns {
-            let bound = self.bind_result(column)?;
-            self.name_result(column, bound, &mut results, descriptions);
+            let result = self.bind_result(column)?;
+            self.name_result(column, result, &mut results, descriptions);
         }
         self.change_scope(|scope| scope.results = results);
         Ok(())
@@ -960,36 +977,24 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// Whether a source is a query with one that has `BoundQuery::is_correlated`.
-fn gives_other_rows(source: &BoundSource) -> bool {
-    let BoundSourceKind::Query { query, .. } = &source.kind else { return false };
-    query.cores().any(|core| matches!(core, BoundCore::Query(core) if core.is_correlated))
-}
-
-/// Marks each query of a compound behind one that is marked, since SQLite finds that one from it.
-fn mark_behind_correlated(parts: &mut [BoundPart]) {
-    let mut is_behind = false;
-    for part in parts {
-        if let BoundCore::Query(core) = &mut part.core {
-            if is_behind && !core.is_correlated {
-                Arc::make_mut(core).is_correlated = true;
-            }
-            is_behind = core.is_correlated;
-        }
+/// Marks each query of a compound that reads the table of the RETURNING around it, and all behind it, since SQLite goes
+/// from a query to those before it. `sqlite3ReturningSubqueryCorrelated` in `trigger.c`.
+fn mark_returned_reads(parts: &mut [BoundPart]) {
+    for part in parts.iter_mut().skip_while(|part| !part.reads_returned_table) {
+        part.core.mark_other_rows();
     }
 }
 
 impl NestedQuery {
+    /// The query as one within an expression, which can give other rows for each row around it. SQLite notes that at the
+    /// query the expression holds: the last one of a compound, or the one that it puts around it. `resolveExprStep` in
+    /// `resolve.c`.
     pub(crate) fn into_subquery(self) -> Box<BoundSubquery> {
-        let mut query = self.results.select;
-        let is_correlated = self.is_correlated || self.reads_returned_table;
-        let last = query.compounds.last_mut().map_or(&mut query.first, |compound| &mut compound.core);
-        if let BoundCore::Query(last) = last {
-            if is_correlated {
-                Arc::make_mut(last).is_correlated = true;
-            }
+        let BoundResults { select: mut query, is_wrapped, .. } = *self.results;
+        if let Some(last) = query.cores_mut().last().filter(|_| self.is_correlated && !is_wrapped) {
+            last.mark_other_rows();
         }
-        Box::new(BoundSubquery { query, is_correlated })
+        Box::new(BoundSubquery { query, is_correlated: self.is_correlated || self.reads_returned_table })
     }
 }
 
@@ -1005,6 +1010,7 @@ impl BoundPart {
             is_aggregate: false,
             has_window: false,
             is_ignored: false,
+            reads_returned_table: false,
         }
     }
 }
