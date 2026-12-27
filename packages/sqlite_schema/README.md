@@ -279,7 +279,8 @@ and `ModuleCall` hold the handle of a virtual table, and so a module. `CheckedRe
   apart for a new or changed row, for the row an upsert updates, and in `replaced` for a row that a constraint of
   REPLACE removes. The triggers are one list whatever the time of each, since SQLite asks all those of an UPDATE and a
   DELETE for the columns they read before it runs one. A foreign key without a parent to look in is there with `None`,
-  and one that the change cannot break is not there.
+  and one that the change does not touch is not there. `BoundForeignKey::holds_for_sure` is said of one that is touched
+  and stays whole all the same, by its action or because that action fills it with NULL.
 - **The programs of rows stand in the order SQLite writes them**, which decides whose fault is reported. An UPDATE and a
   DELETE write those of all triggers first, the newest trigger first whether it is BEFORE or AFTER, then those of a
   replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. So of two programs with a
