@@ -271,6 +271,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `SELECT count(*) COLLATE nocase FROM t GROUP BY count(*) COLLATE nocase` is `misuse of aggregate: count()`, as in
     SQLite, which finds that behind all names. It was `aggregate functions are not allowed in the GROUP BY clause`, also
     where a name in WHERE is not there.
+- count the fault of an aggregate wherever it stands (#105)
+  - SQLite computes the aggregates of a query before its expressions, so `SELECT 0 AND (group_concat(DISTINCT a, b), 1) +
+    1 FROM t` is `DISTINCT aggregates must have exactly one argument`. It was taken where the value that nobody needs had
+    another fault too, and where the aggregate belongs to a query further out, as in `SELECT (SELECT 1 OR sum((t.a, 1)))
+    FROM t`.
 - tell when a change reads a common table and gathers its rows (#104)
   - `BoundJoinedRows::is_aggregate` goes by the assigned values alone. An aggregate that a query in WHERE names and
     nobody computes counted too, as in `UPDATE t SET b = u.z FROM u WHERE x = a AND (SELECT max(u.z) NOT IN ())`, which
