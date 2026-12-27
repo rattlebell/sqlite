@@ -81,6 +81,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     first change of a second one, where it came before the first lock.
   - Such a program rolls back a copy of `Machine::copy_pages` that stands by half in a database it names, also where it
     is refused later.
+  - `Instruction::VirtualCreate`, `VirtualDestroy`, `VirtualRename`, and `VirtualUpdate` have the new field `database`,
+    the one that the table is in. It counts as changed before the module is called.
+  - `Instruction::ClearTree` leaves an empty tree as it is, and changes no database there.
 
 ### Features
 

@@ -90,10 +90,12 @@ Trees:
 
 - `create_tree(kind: TreeKind) -> PageNumber`: an empty `Table` or `Index`.
 - `clear_tree(root, goes_on) -> u64` takes every entry out and answers how many there were.
-  `count_entries(root, goes_on) -> u64` reads the whole tree to count them.
+  `count_entries(root, goes_on) -> u64` reads the whole tree to count them, and `has_entries(root) -> bool` the page of
+  its root alone.
 - `drop_tree(root, goes_on) -> Option<PageMove>`: with auto-vacuum the root of another tree may move into the gap, from
   `PageMove::from` to `PageMove::to`, and the caller has to rename it in its schema.
 - `incremental_vacuum(pages) -> u32`: gives back up to `pages` free pages and answers how many, 0 without auto-vacuum.
+  `can_vacuum() -> bool` says whether there is one to give back.
 - `check_integrity(roots, scope: IntegrityScope, limit, goes_on) -> IntegrityReport` reads the trees at `roots`, in that
   order, and answers in `faults` what is wrong with them, at most `limit` faults, none for sound ones, and in
   `entry_counts` how many entries each has. With `IntegrityScope::Database` it checks the whole database, and `roots`

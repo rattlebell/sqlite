@@ -247,7 +247,7 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   cursor that closes, as each does once its statement ends or fails, lets go of its tree.
 - `ClearTree` empties a stored tree by its root and opens no cursor. `Clear` empties the tree of a cursor, such as an
   ephemeral one. Each change of a database looks at every cursor that is open on it, so a program that clears many
-  stored trees does it by `ClearTree`.
+  stored trees does it by `ClearTree`. On an empty tree it changes nothing, where SQLite writes the root anew.
 - `StoreAsInteger` marks a real in a register as one that a record holds as an integer where it can, as SQLite keeps
   the value of a column of the type REAL for RETURNING. Only a record, a function that hands on its argument, and
   `SubtypedValue::is_stored_as_integer` see the mark: the value stays a real for `typeof`, a comparison, and a text.
@@ -307,8 +307,9 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 - One transaction holds the lock of each database that its programs name to write, and changes one durable database, and
   the temporary one beside it. The first change of a second durable one is `VmError::SeveralDatabasesChanged` before it
   happens, because a commit of two needs a super-journal, which `sqlite_pager` does not write. What a savepoint takes
-  back was no change. A database of `attach_copy` does not count here, and is committed first: until the commit of the
-  one it was copied from, nobody misses it.
+  back was no change. `VirtualUpdate`, `VirtualCreate`, `VirtualDestroy`, and `VirtualRename` name the database of their
+  table, which counts as changed before the module hears of them, whatever that writes. A database of `attach_copy` does
+  not count here, and is committed first: until the commit of the one it was copied from, nobody misses it.
 - A commit writes the durable database that changed first, then the durable ones of which it holds the lock alone, then
   the temporary one. The first durable one decides: where it fails, everything is still open. One behind it can have a
   page to write that is no change, such as the first one of an empty file. Where that fails, by a reader in the way or by
