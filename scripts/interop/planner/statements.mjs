@@ -215,11 +215,11 @@ const writeQueryWith = (writers) => (random, { scope, from }, resultNames, resul
 const writeWholeQuery = writeQueryWith([...clauses, writeOrderBy, writeLimit]);
 const writeQueryOfCompound = writeQueryWith(clauses);
 
-const operators = repeatByWeight([[5, 'UNION ALL'], [4, 'UNION'], [2, 'EXCEPT'], [2, 'INTERSECT']]);
+export const operators = repeatByWeight([[5, 'UNION ALL'], [4, 'UNION'], [2, 'EXCEPT'], [2, 'INTERSECT']]);
 
 // A term orders by a column of the results, by its number or by the name that it has in the first query. A COLLATE is
 // left out within an ON, where sqlite3 loses rows by it.
-const writeCompoundOrder = (random, scope, names) =>
+export const writeCompoundOrder = (random, scope, names) =>
 {
   const writeTerm = () =>
   {

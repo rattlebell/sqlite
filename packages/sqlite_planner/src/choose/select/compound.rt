@@ -62,22 +62,30 @@ impl<'q> QueryRun<'q> {
 /// The ORDER BY of a compound for the query around it. A term by a column that one of the queries gives a collation has
 /// a COLLATE there. `sqlite3ConvertedOrderByColl`.
 fn order_outside(query: &BoundSelect) -> Vec<ResultOrder> {
-    let has_collation = |column: ColumnIndex| {
-        query.cores().any(|core| match core {
-            BoundCore::Query(one) => {
-                let result = one.results.get(column.position());
-                result.is_some_and(|result| result.collation_for_compound().is_some())
-            }
-            BoundCore::Values { .. } => false,
-        })
-    };
     let mut order = query.order_by.clone();
     for term in &mut order {
         if let OrderedValue::Result { column, is_collated } = &mut term.value {
-            *is_collated |= has_collation(*column);
+            *is_collated |= query.cores().any(|core| gives_collation(core, *column));
         }
     }
     order
+}
+
+/// Whether one query of a compound says how a column of that compares. `multiSelectCollSeq` in `select.c`.
+pub(crate) fn gives_collation(core: &BoundCore, column: ColumnIndex) -> bool {
+    match core {
+        BoundCore::Query(query) => {
+            let result = query.results.get(column.position());
+            result.is_some_and(|result| result.collation_for_compound().is_some())
+        }
+        BoundCore::Values { .. } => false,
+    }
+}
+
+/// Whether the authorizer leaves out a query of a compound. Behind such a one SQLite writes none that stands in a row
+/// with it.
+pub(crate) fn is_left_out(core: &BoundCore) -> bool {
+    matches!(core, BoundCore::Values { rows, .. } if rows.is_empty())
 }
 
 /// The number that a compound has in EXPLAIN QUERY PLAN, that of its last query. VALUES have none.
@@ -88,8 +96,8 @@ fn shown_number(query: &BoundSelect) -> Option<QueryId> {
     }
 }
 
-/// The last query of a compound without its DISTINCT. In an EXISTS SQLite leaves that out of this query alone, since it
-/// has the whole compound by its last query. `IgnorableDistinct` in `sqliteInt.h`.
+/// The last query of a compound without its DISTINCT. Where nobody counts equal rows SQLite leaves that out of this
+/// query alone, since it has the whole compound by its last query. `IgnorableDistinct` in `sqliteInt.h`.
 fn without_distinct(last: &BoundCore) -> Option<BoundCore> {
     let BoundCore::Query(query) = last else { return None };
     query.is_distinct.then(|| BoundCore::Query(Arc::new(BoundQuery { is_distinct: false, ..BoundQuery::clone(query) })))
@@ -110,7 +118,7 @@ impl Chooser<'_> {
             check_depth(TreePart::Query(query))?;
         }
         let mut queries: Vec<&BoundCore> = query.cores().collect();
-        let is_uncounted = wanted == WantedRows::Any && limit.is_none_or(|limit| limit.offset.is_none());
+        let is_uncounted = wanted.ignores_equal_rows(limit.is_some_and(|limit| limit.offset.is_some()));
         let undistinct = queries.last().filter(|_| is_uncounted).and_then(|last| without_distinct(last));
         if let Some((last, undistinct)) = queries.last_mut().zip(undistinct.as_ref()) {
             *last = undistinct;
@@ -149,22 +157,34 @@ impl Chooser<'_> {
         // SQLite has a copy of the LIMIT for each query but the last one before it writes any.
         self.shared_reads.count_in(limit.iter().flat_map(|limit| std::iter::once(&limit.count).chain(&limit.offset)));
         let most_rows = limit.and_then(|limit| rows_within(limit, &self.parameters));
-        let mut queries = Vec::with_capacity(run.queries.len());
-        let mut row_count = LogEstimate::ONE;
-        for (place, core) in run.queries.iter().enumerate() {
-            // Behind a query that the authorizer leaves out SQLite writes none.
-            if matches!(core, BoundCore::Values { rows, .. } if rows.is_empty()) {
-                break;
-            }
+        let limit_of = |place| {
             let reach = if place == 0 { LimitReach::CompoundFromFirst } else { LimitReach::CompoundFromLater };
-            let is_last = place + 1 == run.queries.len();
+            CoreLimit::of(limit, reach)
+        };
+        let (queries, row_count) = self.queries_in_turn(run.queries, limit_of, most_rows, wanted)?;
+        Ok((CompoundPlan { column_count: run.column_count, rows: CompoundRows::Sequence(queries) }, row_count))
+    }
+
+    /// The plans of queries that run one behind the other, with about how many rows they give together. `limit_of` is
+    /// what ends the one at a place.
+    pub(crate) fn queries_in_turn<'l>(
+        &mut self,
+        cores: &[&BoundCore],
+        limit_of: impl Fn(usize) -> CoreLimit<'l>,
+        most_rows: Option<LogEstimate>,
+        wanted: WantedRows,
+    ) -> Result<(Vec<SelectPlan>, LogEstimate), PlanError> {
+        let mut queries = Vec::with_capacity(cores.len());
+        let mut row_count = LogEstimate::ONE;
+        for (place, core) in cores.iter().enumerate().take_while(|(_, core)| !is_left_out(core)) {
+            let is_last = place + 1 == cores.len();
             let wanted = if is_last { wanted } else { wanted.without_subtype() };
-            let (query, own) = self.select_one(core, &[], CoreLimit::of(limit, reach), wanted)?;
+            let (query, own) = self.select_one(core, &[], limit_of(place), wanted)?;
             row_count = if place == 0 { own } else { row_count.plus(own) };
             row_count = most_rows.map_or(row_count, |most| row_count.min(most));
             queries.push(query);
         }
-        Ok((CompoundPlan { column_count: run.column_count, rows: CompoundRows::Sequence(queries) }, row_count))
+        Ok((queries, row_count))
     }
 
     /// The merge of the halves of `run`, both in `order`.
@@ -227,8 +247,10 @@ impl Chooser<'_> {
         }
     }
 
-    /// `SELECT * FROM (…)` around a compound that is ordered by a COLLATE. `convertCompoundSelectToSubquery`.
-    pub(crate) fn ordered_outside(&mut self, query: &BoundSelect) -> Result<BoundSelect, PlanError> {
+    /// `SELECT * FROM (…)` around a compound that is ordered by a COLLATE. `convertCompoundSelectToSubquery`. It is
+    /// boxed, since queries within each other stand on the stack of whoever asks.
+    #[inline(never)]
+    pub(crate) fn ordered_outside(&mut self, query: &BoundSelect) -> Result<Box<BoundSelect>, PlanError> {
         let compound =
             BoundSelect { order_by: Vec::new(), is_ordered_outside: false, limit: None, ..query.clone() };
         let mut around = self.read_through(compound, SourceName::default())?;
@@ -241,7 +263,7 @@ impl Chooser<'_> {
                 shown
             };
         }
-        Ok(BoundSelect { order_by: order_outside(query), limit: query.limit.clone(), ..around })
+        Ok(Box::new(BoundSelect { order_by: order_outside(query), limit: query.limit.clone(), ..around }))
     }
 
     /// How the constant rows of `core` go out in an order. SQLite reads them from a routine through a query of their
