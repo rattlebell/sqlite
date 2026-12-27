@@ -912,8 +912,8 @@ against SQLite 3.54.1 in Node 24.24.0.
 - **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
 - **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
   of a build at `-O3`, which `cargo-rattle build --release` of the compiler makes and bell has no option for.
-- A compound such as UNION, a window, and a recursive query are common too, but are not there yet, so nothing of them is
-  measured.
+- A window and a recursive query are common too, but are not there yet, so nothing of them is measured. Neither is a
+  compound such as UNION, nor a query behind FROM.
 
 `scripts/benchmark.sh` measures all this again on x86-64 Linux, in about three minutes with the build, and
 `scripts/benchmark.sh join` one case by its name in `scripts/benchmark/cases.mjs`.

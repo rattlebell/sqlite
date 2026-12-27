@@ -95,10 +95,7 @@ const pickRowid = (random) => `${random.pickFrom([1 + random.pickBelow(12), rand
 const writeInsert = (random, table) =>
 {
   const clause = random.pickFrom(conflictClauses);
-
-  // Rows of VALUES of which one calls fts5_locale are a compound query, which the package does not take.
-  const rowCount = random.pickFrom(table.hasLocale ? [1] : [1, 1, 1, 2, 8]);
-  const rows = Array.from({ length: rowCount }, () =>
+  const rows = Array.from({ length: random.pickFrom([1, 1, 1, 2, 8]) }, () =>
   {
     const rowid = isPicked(random, 12) ? random.pickFrom(["'4'", '6.0', "'x'"]) : pickRowid(random);
 
