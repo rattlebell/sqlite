@@ -75,6 +75,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     database would get. It ran in any.
   - A program over an attached database of another encoding fails with `VmError::EncodingDiffers` also where the schema
     cookie is another one too, which was `VmError::SchemaChanged`, though no new program helps there.
+- read every number of a database by one instruction
+  - `Instruction::ReadDatabase` with a `DatabaseFact` takes the place of `ReadHeader` and `PageCount`:
+    `DatabaseFact::Header(field)` is what `ReadHeader` read, and `DatabaseFact::PageCount` the number of the pages.
 
 ### Features
 
@@ -115,7 +118,6 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `TextSettings` says whether the text may name a virtual table, and whether it is held to the trust of a view.
   - `HostStatement::run_to_end` runs a statement to its end and answers its rows, and `HostStatement::column_count` and
     `Program::column_count` tell how many columns they have. `Row::to_values` copies one.
-  - `Instruction::PageSize` gives the size of the pages of a database, of an empty one the size it gets.
   - `VmError::LockedVirtualTable` is `SQLITE_LOCKED_VTAB`, for a virtual table that takes no change under a scan.
 - store a real as an integer and fail by damage (#51)
   - `Instruction::StoreAsInteger` lets a record without affinities hold a real as the integer it stands for, as SQLite
@@ -199,7 +201,6 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     database is made of, at any time, `Machine::known_geometry` tells the size of the pages without a look at the file,
     `Machine::release_memory` gives the memory of all caches back, and `Machine::has_temporary` tells whether the
     temporary database is open.
-  - `Instruction::LargestRoot` reads the page of the largest root, which is 0 for a database without auto-vacuum.
   - `Machine::checkpoint` copies the log of a database into it, also within a transaction that has not used it.
   - `DatabaseReader::header`, `form`, `data_version`, and `has_changes` tell of a database and the transaction over it.
 - detach a database beside others that are in use (#74)
@@ -226,6 +227,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - end the scan of a virtual table before its last row (#89)
   - `Instruction::VirtualClose` ends it, for a program that changes the table behind the one row it looked for: a module
     can refuse a change while a scan stands on a row, as an R*Tree does.
+- read every number of a database by one instruction
+  - `Instruction::ReadDatabase` also tells the size of a page, how many pages are free, the most that there may be, the
+    version of the data, the mode of auto-vacuum, and whether there is a write-ahead log.
+- let a module look at the constraints on one of its columns
+  - `IndexQuestion::constraints_on` gives those on one column, each with its place, its operator, and whether it is
+    usable, for a module whose hidden columns are the arguments of its table.
+- say that a compiler does not take the SQL within a statement
+  - `VmError::Unsupported` is for a `SqlCompiler` that lacks what SQLite has. Its code is 1, since SQLite has none for it.
 
 ### Fixes
 
