@@ -139,9 +139,10 @@ What a planner does with a bound statement:
 - `OrderedValue::Result` names the result that a term of ORDER BY stands for, and says in `is_collated` whether a
   COLLATE stands around the term. `BoundExpression::is_collated` answers that for any expression, and `collated` puts
   one there.
-- `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it.
-  `BoundSelect::of_source` builds a query over one source with nothing but results and a filter, as a planner adds one,
-  and `of_core` one of rows of VALUES or of any other query that stands alone.
+- `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it,
+  and `names_inside` what the columns are called there. `BoundSelect::of_source` builds a query over one source with
+  nothing but results and a filter, as a planner adds one, and `of_core` one of rows of VALUES or of any other query
+  that stands alone. `BoundCore::nothing` is a query without a row in place of another one.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
@@ -151,12 +152,13 @@ What a planner does with a bound statement:
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `BoundQuery::original` is the number that EXPLAIN QUERY PLAN shows for a query. It is that of another one where SQLite
   makes a copy: of what stands behind an alias, of the lists of a window with a name, and of a common table for each
-  time that it is read, but not within a view. `Numbering::renew` keeps it.
+  time that it is read, but not within a view. `Numbering::renew` keeps it. Rows of VALUES have one too, and
+  `BoundCore::original` gives that of either.
 - `BoundSource::original` is the number of the source that `Numbering::renew` made a copy of, or its own. A copy of a
   bound query shares with the first one what SQLite knows of the rows of a source.
-- `BoundSelect::result_type` is what the query brings to a comparison in the expression that it stands in, and
-  `BoundExpression::collation_for_compound` the collation by which a compound compares its rows, which lacks a COLLATE
-  that stands behind the first value of a row.
+- `BoundSelect::result_type` is what the query brings to a comparison in the expression that it stands in, `last_result`
+  the result that this type is of, if it is that of one, and `BoundExpression::collation_for_compound` the collation by
+  which a compound compares its rows, which lacks a COLLATE that stands behind the first value of a row.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
   decides an AND or an OR, `conjuncts` what the ANDs of a condition join, each of which SQLite writes a program for,
   `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin,
