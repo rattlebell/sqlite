@@ -1,12 +1,14 @@
 //! What a full database costs, and a value that is too long: the statement alone, or the transaction around it, as
 //! `sqlite3VdbeHalt` in `vdbeaux.c` has it by `usesStmtJournal`.
 
-use rattlebell__sqlite::{Connection, ErrorKind};
+use rattlebell__sqlite::{Authorization, Connection, ErrorKind};
 
+use crate::definitions::authorizer::hear;
 use crate::support::{connect_to, failure, rows, shown_row};
 
 pub fn run() {
     a_full_database_ends_the_transaction_as_in_sqlite();
+    a_key_with_a_hidden_column_counts_as_in_sqlite();
     a_long_value_ends_the_transaction_as_in_sqlite();
     a_statement_goes_on_beside_another_that_is_full();
     a_program_goes_on_behind_a_lost_transaction();
@@ -28,6 +30,8 @@ const CHILD: &str = "PRAGMA foreign_keys = ON; CREATE TABLE parent(id INTEGER PR
     CREATE TABLE t(a REFERENCES parent, b); INSERT INTO t VALUES(1, 'a')";
 const PARENT: &str = "PRAGMA foreign_keys = ON; CREATE TABLE t(id INTEGER PRIMARY KEY, b); \
     INSERT INTO t VALUES(1, 'a'), (2, 'b'); CREATE TABLE child(a REFERENCES t)";
+const LOGGED: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, b); CREATE TABLE log(a); \
+    CREATE TRIGGER r BEFORE INSERT ON t BEGIN INSERT INTO log VALUES(new.b); END";
 
 /// A row that fits in no page of `PLAIN` that is there already.
 const TOO_MUCH: &str = "INSERT INTO t VALUES(3, hex(zeroblob(5000)))";
@@ -38,10 +42,23 @@ const BEGINNINGS: [&str; 4] = ["BEGIN IMMEDIATE", "SAVEPOINT s", "BEGIN; SAVEPOI
 /// Fails `statement` behind an earlier change, in each place where it can stand, and holds what is left against `cost`.
 /// `LONG` in a text stands for the constant of 9000 letters.
 fn check(setup: &str, limits: &str, statement: &str, cost: Cost, expected: &(ErrorKind, i32, String)) {
+    check_prepared(|_| {}, setup, limits, statement, cost, expected);
+}
+
+/// The same with what `prepare` does to the connection in front of the earlier change.
+fn check_prepared(
+    prepare: impl Fn(&Connection),
+    setup: &str,
+    limits: &str,
+    statement: &str,
+    cost: Cost,
+    expected: &(ErrorKind, i32, String),
+) {
     let long = format!("'{}'", "x".repeat(9000));
     let [setup, statement] = [setup, statement].map(|text| text.replace("LONG", &long));
     for beginning in BEGINNINGS {
         let connection = connect_to(&format!("{setup}; CREATE TABLE earlier(a); {limits}; {beginning}"));
+        prepare(&connection);
         connection.execute("INSERT INTO earlier VALUES(1)", ()).unwrap();
         let held = held_rows(&connection);
         let place = format!("{} behind {beginning:?}", &statement[..statement.len().min(80)]);
@@ -190,6 +207,10 @@ fn a_full_database_ends_the_transaction_as_in_sqlite() {
             "INSERT INTO t VALUES(3, LONG)",
             Transaction,
         ),
+        // A rowid that is given can be no integer, for which a literal NULL counts as given.
+        (LOGGED, "INSERT OR IGNORE INTO t VALUES(NULL, LONG)", Statement),
+        (LOGGED, "INSERT OR REPLACE INTO t VALUES(NULL, LONG)", Statement),
+        (LOGGED, "INSERT OR IGNORE INTO t(b) VALUES(LONG)", Transaction),
         // One can that another sets off, and so can one that sets itself off, by the limit of nested ones.
         (
             "CREATE TABLE t(a, b); CREATE TABLE log(a); CREATE TABLE last(a); \
@@ -241,6 +262,52 @@ fn a_full_database_ends_the_transaction_as_in_sqlite() {
     let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, b); INSERT INTO t VALUES(9223372036854775807, 1)";
     check(setup, "", "INSERT INTO t(b) VALUES(1)", Transaction, &full);
     check(setup, "", "INSERT INTO t(b) VALUES(abs(1)), (2)", Statement, &full);
+}
+
+/// SQLite asks no authorizer whether a key is there, and writes what the key does, though both find no row then.
+fn a_key_with_a_hidden_column_counts_as_in_sqlite() {
+    let full = (ErrorKind::Full, 13, String::from("database or disk is full"));
+    let hide = |connection: &Connection| {
+        hear(connection, &[("READ 'child' 'a' 'main' NULL", Authorization::Ignore)]);
+    };
+    let (update, delete) = ("UPDATE t SET id = 5, b = LONG WHERE id = 2", "DELETE FROM t WHERE id = 1");
+    let replace = "REPLACE INTO t VALUES(1, LONG)";
+    let upsert = "INSERT INTO t VALUES(1, 1) ON CONFLICT DO UPDATE SET id = 9, b = LONG";
+    let cases = [
+        ("a REFERENCES t", update, Statement),
+        ("a REFERENCES t ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED", update, Statement),
+        ("a REFERENCES t", replace, Statement),
+        ("a REFERENCES t", upsert, Statement),
+        ("a REFERENCES t", "INSERT INTO t VALUES(3, LONG)", Transaction),
+        ("a REFERENCES t", delete, Statement),
+        ("a REFERENCES t DEFERRABLE INITIALLY DEFERRED", delete, Transaction),
+        ("a REFERENCES t ON DELETE CASCADE", delete, Transaction),
+        ("a REFERENCES t ON DELETE SET NULL", delete, Transaction),
+        ("a REFERENCES t ON DELETE SET DEFAULT", delete, Statement),
+        // The statement of the action can fail by itself.
+        ("a REFERENCES t ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED", delete, Statement),
+        ("a NOT NULL REFERENCES t ON DELETE SET NULL", delete, Statement),
+        ("a REFERENCES t ON DELETE CASCADE, k UNIQUE REFERENCES child(k)", delete, Statement),
+    ];
+    for (columns, statement, cost) in cases {
+        let setup = format!(
+            "PRAGMA foreign_keys = ON; CREATE TABLE t(id INTEGER PRIMARY KEY, b); \
+                INSERT INTO t VALUES(1, 'a'), (2, 'b'); CREATE TABLE child({columns}); \
+                INSERT INTO child(a) VALUES(1); CREATE TABLE log(a); \
+                CREATE TRIGGER r AFTER DELETE ON t BEGIN INSERT INTO log VALUES(LONG); END"
+        );
+        check_prepared(hide, &setup, "PRAGMA max_page_count = 1", statement, cost, &full);
+    }
+
+    // An upsert that may not change the column that a key points to sets nothing off.
+    let setup = "PRAGMA foreign_keys = ON; CREATE TABLE t(id INTEGER PRIMARY KEY, k UNIQUE, b); \
+        INSERT INTO t VALUES(1, 1, 'a'); CREATE TABLE child(a REFERENCES t(k)); INSERT INTO child VALUES(1)";
+    let keep = |connection: &Connection| {
+        hear(connection, &[("UPDATE 't' 'k' 'main' NULL", Authorization::Ignore)]);
+    };
+    let upsert = "INSERT INTO t VALUES(1, 1, 1) ON CONFLICT DO UPDATE SET k = 9, b = LONG";
+    check_prepared(keep, setup, "PRAGMA max_page_count = 1", upsert, Transaction, &full);
+    check(setup, "PRAGMA max_page_count = 1", upsert, Statement, &full);
 }
 
 fn a_long_value_ends_the_transaction_as_in_sqlite() {

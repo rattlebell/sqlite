@@ -101,6 +101,23 @@ const triggerTopics = [
     'two triggers in a ring': [LOG_INSERT, 'AFTER INSERT ON log BEGIN INSERT INTO t VALUES (new.a, 1); END'],
     'a trigger over its own table': ['AFTER INSERT ON t BEGIN INSERT INTO t VALUES (new.a, 1); END'],
   }),
+  // A rowid that the statement gives can be no integer, and a literal NULL counts as given.
+  ...buildTriggerTopics(
+    ['t', 'v'].flatMap((target) => [
+      `INSERT OR IGNORE INTO ${target}(rowid, b) VALUES (NULL, ${CONSTANT})`,
+      `INSERT OR IGNORE INTO ${target}(b) VALUES (${CONSTANT})`,
+    ]),
+    {
+      'triggers that see a rowid of NULL': [
+        'BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (new.b); END',
+        'INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.b); END',
+      ],
+      'triggers that see no rowid in time': [
+        LOG_INSERT,
+        'INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.b); END',
+      ],
+    },
+  ),
   ...buildTriggerTopics([`UPDATE t SET b = ${CONSTANT} WHERE rowid = 1`], {
     'a BEFORE UPDATE trigger': ['BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES (hex(new.a)); END'],
     'an AFTER UPDATE trigger': ['AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (hex(new.a)); END'],
