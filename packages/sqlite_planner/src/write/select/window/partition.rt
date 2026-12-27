@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+//! What a program has for the rows of a partition. `sqlite3WindowCodeInit` in `window.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{BoundFrameBound, SortOrder};
+use rattlebell__sqlite_syntax::FrameUnit;
+use rattlebell__sqlite_vm::{Instruction, KeyOrderId, Label, Register, RegisterRange, TableCursor};
+
+use crate::error::PlanError;
+use crate::expression::key_order::key_column;
+use crate::expression::window::{KeyColumns, WindowStep};
+use crate::plan::select::SelectPlan;
+use crate::plan::window::{distance_of, WindowPlan};
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::{ComputedPlace, DerivedPlace};
+use crate::write::select::window::calls::OpenCall;
+use crate::write::subroutine::WrittenSubroutine;
+
+/// The partition whose rows are taken in, and the frame of the row that goes out next. `WindowCodeArg`.
+pub(crate) struct OpenWindow<'p> {
+    pub(crate) plan: &'p WindowPlan,
+    /// What tells one partition from the next. There is none where all rows are of one.
+    pub(crate) partitions: Option<OpenPartitions>,
+    /// Puts the rows into the table.
+    pub(crate) added: TableCursor,
+    /// Stands on the row that goes out next.
+    pub(crate) current: FrameCursor,
+    /// Stands on the first row that has not left the frame.
+    pub(crate) start: FrameCursor,
+    /// Stands on the first row that has not come into the frame.
+    pub(crate) end: FrameCursor,
+    /// How the terms of ORDER BY compare, if there are any.
+    pub(crate) peer_order: Option<KeyOrderId>,
+    /// The terms of the row that was there before the newest one. Nobody asks for them where rows count one by one.
+    pub(crate) last_peers: Option<RegisterRange>,
+    /// The distances of the frame, which count down where they count rows or groups.
+    pub(crate) start_distance: Option<Register>,
+    pub(crate) end_distance: Option<Register>,
+    /// The first rows of a partition that are in no frame, since each frame begins so far behind its row.
+    pub(crate) waiting: Option<WaitingRows>,
+    /// The rows of the frame where EXCLUDE has them gathered anew.
+    pub(crate) scan: Option<ScannedRows>,
+    pub(crate) calls: Vec<OpenCall<'p>>,
+    /// What each call gives for the row that goes out.
+    pub(crate) values: RegisterRange,
+    /// The rowid of the newest row, while further rows of the partition can come.
+    pub(crate) newest: Option<Register>,
+    /// The number 1, which is the rowid of the first row of a partition.
+    pub(crate) one: Register,
+    /// Has the query around take the row that `current` stands on.
+    pub(crate) output: WrittenSubroutine,
+}
+
+/// What tells the partitions apart.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenPartitions {
+    /// The terms of PARTITION BY in the partition at hand. `regPart`.
+    pub(crate) key: RegisterRange,
+    pub(crate) order: KeyOrderId,
+    /// Gives out what is left of a partition and empties the table.
+    pub(crate) finish: WrittenSubroutine,
+}
+
+/// A cursor over the rows of the partition. `WindowCsrAndReg`.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameCursor {
+    pub(crate) cursor: TableCursor,
+    /// The terms of ORDER BY in its row. There are none where rows count one by one.
+    pub(crate) peers: RegisterRange,
+}
+
+/// How many rows the calls still pass over, each time that one of them gets a row. `regSkipStep` and `regSkipInv`.
+#[derive(Clone, Copy)]
+pub(crate) struct WaitingRows {
+    pub(crate) taken_in: Register,
+    pub(crate) taken_out: Register,
+}
+
+/// The rowids that a frame lies between, which is gathered anew for each row. `regStartRowid` and `regEndRowid`.
+#[derive(Clone, Copy)]
+pub(crate) struct ScannedRows {
+    pub(crate) cursor: TableCursor,
+    pub(crate) first: Register,
+    pub(crate) last: Register,
+}
+
+impl<'p> RoutineWriter<'_> {
+    /// Makes room for the rows of a window. The query can run more than once, so nothing is left of the run before.
+    pub(crate) fn open_window(&mut self, plan: &'p WindowPlan) -> Result<OpenWindow<'p>, PlanError> {
+        let (step, frame) = (&plan.step, &plan.step.frame);
+        let column_count = match self.scope.derived(step.input)? {
+            DerivedPlace::Coroutine(rows) => rows.values.len(),
+            DerivedPlace::Table(table) => table.column_count,
+        };
+        let tree = self.code.ephemeral_table();
+        let has_peers = frame.unit != FrameUnit::Rows;
+        let peer_count = if has_peers { step.order.orders.len() } else { 0 };
+        let [added, current, start, end] = [(); 4].map(|()| self.cursor_on_ephemeral(tree, column_count));
+        let [current, start, end] =
+            [current, start, end].map(|cursor| FrameCursor { cursor, peers: self.code.registers(peer_count) });
+        let scan = plan.step.gathers_anew().then(|| ScannedRows {
+            cursor: self.cursor_on_ephemeral(tree, column_count),
+            first: self.code.register(),
+            last: self.code.register(),
+        });
+        let partitions = if step.partition.orders.is_empty() { None } else { Some(self.open_partitions(step)?) };
+        let peer_order = if step.order.orders.is_empty() { None } else { Some(self.key_of(&step.order)?) };
+        // The rows in front of the first frame would else come and go.
+        let is_late = matches!(frame.start, BoundFrameBound::Following(_)) && !has_peers && scan.is_none();
+        let waiting =
+            is_late.then(|| WaitingRows { taken_in: self.code.register(), taken_out: self.code.register() });
+        let calls = self.open_calls(step, tree, column_count)?;
+        let values = self.code.registers(calls.len());
+        let window = OpenWindow {
+            plan,
+            partitions,
+            added,
+            current,
+            start,
+            end,
+            peer_order,
+            last_peers: has_peers.then(|| self.code.registers(peer_count)),
+            start_distance: distance_of(&frame.start).map(|_| self.code.register()),
+            end_distance: distance_of(&frame.end).map(|_| self.code.register()),
+            waiting,
+            scan,
+            calls,
+            values,
+            newest: Some(self.code.register()),
+            one: self.code.register(),
+            output: self.new_subroutine(),
+        };
+        self.scope.put_computed(step.rows, ComputedPlace::Kept(window.current.cursor));
+        self.scope.put_computed(step.values, ComputedPlace::Registers(window.values));
+        self.code.push(Instruction::Load { value: Value::Integer(1), into: window.one.into() });
+        if let Some(partitions) = window.partitions {
+            self.code.push(Instruction::Load { value: Value::Null, into: partitions.key });
+        }
+        self.clear_partition(&window);
+        Ok(window)
+    }
+
+    fn open_partitions(&mut self, step: &WindowStep<SelectPlan>) -> Result<OpenPartitions, PlanError> {
+        let key = self.code.registers(step.partition.orders.len());
+        Ok(OpenPartitions { key, order: self.key_of(&step.partition)?, finish: self.new_subroutine() })
+    }
+
+    /// How the terms of a key compare.
+    fn key_of(&mut self, key: &KeyColumns) -> Result<KeyOrderId, PlanError> {
+        let columns = key.orders.iter().map(|SortOrder { collation, direction, .. }| key_column(collation, *direction));
+        let columns = columns.collect::<Result<Vec<_>, _>>()?;
+        Ok(self.code.key_order(columns))
+    }
+
+    /// Takes all rows out of the table.
+    pub(crate) fn clear_partition(&mut self, window: &OpenWindow<'_>) {
+        self.code.push(Instruction::Clear { cursor: window.current.cursor.into() });
+        if let Some(scan) = window.scan {
+            self.code.push(Instruction::Load { value: Value::Integer(1), into: scan.first.into() });
+            self.code.push(Instruction::Load { value: Value::Integer(0), into: scan.last.into() });
+        }
+    }
+
+    /// Jumps where a row has the same terms of ORDER BY as the one before, the second of these, and else puts them in
+    /// place of those. Without ORDER BY all rows have the same. `windowIfNewPeer`.
+    pub(crate) fn go_on_with_new_peers(
+        &mut self,
+        window: &OpenWindow<'_>,
+        (peers, last_peers): (RegisterRange, RegisterRange),
+        if_same: Label,
+    ) {
+        match window.peer_order {
+            Some(order) => {
+                self.jump_if_equal(peers, last_peers, order, if_same);
+                self.code.push(Instruction::Copy { from: peers, into: last_peers });
+            }
+            None => self.code.push(Instruction::Jump { to: if_same }),
+        }
+    }
+}

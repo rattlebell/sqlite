@@ -180,6 +180,13 @@ export const takeFault = (random, scope, share) =>
   return isTaken;
 };
 
+// The scope for what stands in several places of a query. It has no fault, since the package can name another place for
+// that.
+export const withoutFault = (scope) =>
+{
+  return { ...scope, statement: { ...scope.statement, hasFault: true } };
+};
+
 // The kinds of expressions with how often each is taken.
 const kinds = [
   [4, (random, scope) => writeLiteral(random, scope)],

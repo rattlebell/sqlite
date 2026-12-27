@@ -19,8 +19,8 @@ fn stock_books(path: &str) -> Result<Vec<(String, i64)>, Error> {
 }
 ```
 
-- **SQL is not whole yet.** What this version cannot do is an error of the kind `ErrorKind::Unsupported`, never a wrong
-  answer. "What is not there yet" below says more.
+- **Not all is there yet.** What this version cannot do is an error, never a wrong answer. "What is not there yet" below
+  says more.
 - **No call here yields.** An async program gives the connection a thread; "Threads and async" below shows how.
 
 This is an independent port of SQLite to Rattle, not affiliated with or endorsed by the SQLite project, and SQLite is a
@@ -1071,16 +1071,18 @@ against SQLite 3.54.1 in Node 24.24.0.
 - **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
 - **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
   of a build at `-O3`, which `cargo-rattle build --release` of the compiler makes and bell has no option for.
-- A window is common too, but is not there yet. A query behind FROM, a compound such as UNION, and a recursive query
-  are, but nothing of them is measured.
+- A window is common too, and so are a query behind FROM, a compound such as UNION, and a recursive query, but nothing
+  of them is measured.
 
 `scripts/benchmark.sh` measures all this again on x86-64 Linux, in about three minutes with the build, and
 `scripts/benchmark.sh join` one case by its name in `scripts/benchmark/cases.mjs`.
 
 ## What is not there yet
 
-What the planner refuses is `ErrorKind::Unsupported`, whose message names it. A window is the only one, as the README of
-[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) says.
+Every statement of SQL runs. Where the answer is another one than that of SQLite, the README of
+[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) says so. A few things around the statements are
+`ErrorKind::Unsupported`, whose message names them, such as a parameter of a URI, or a `pragma_optimize` that would
+write.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 

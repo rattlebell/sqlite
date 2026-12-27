@@ -6,8 +6,11 @@ mod planned_loops;
 mod stored_set;
 mod view_numbers;
 
+use std::collections::BTreeSet;
+
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundExpressionKind, BoundIn, BoundSelect, BoundSubquery, ComparisonRule, TreePart,
+    BoundCore, BoundExpression, BoundExpressionKind, BoundIn, BoundSelect, BoundSubquery, ComparisonRule, QueryId,
+    SourceId, TreePart,
 };
 
 use crate::choose::select::WantedRows;
@@ -16,13 +19,19 @@ use crate::choose::subquery::view_numbers::ViewNumbers;
 use crate::choose::Chooser;
 use crate::depth::check_depth;
 use crate::error::{PlanError, PlanErrorKind};
-use crate::expression::allowance::Allowance;
+use crate::expression::allowance::{Allowance, PASSED_PARTS};
 use crate::expression::definition::is_binary;
 use crate::plan::loops::FEWEST_FILTER_BYTES;
 use crate::plan::select::{QueryName, SelectBody, SelectPlan};
 
-/// How many parts below a query its plan goes past in the time that it takes to choose for one.
-const PASSED_PARTS: usize = 100;
+/// When SQLite copies a query. It compares the windows of the copy then.
+#[derive(Clone, Copy)]
+pub(crate) enum CopiedQuery {
+    /// Before the query around it has gathered its rows. `BoundQuery::is_copy`.
+    BeforeGathering,
+    /// Once it writes the program for the copy. A query within it numbers its rows from this one on.
+    WhileWriting(SourceId),
+}
 
 /// What is known of the queries within expressions while a statement is planned.
 pub(crate) struct InnerQueries {
@@ -31,11 +40,15 @@ pub(crate) struct InnerQueries {
     pub(crate) is_in_one: bool,
     /// Whether it stands in the query of a view.
     pub(crate) is_in_view: bool,
+    /// The last copy that SQLite has made of a query that it stands in, or of one around that, if there is one.
+    pub(crate) copy: Option<CopiedQuery>,
+    /// Those that a step over a window has its rows from, by `BoundQuery::original`.
+    pub(crate) below_windows: BTreeSet<QueryId>,
     view_numbers: ViewNumbers,
     /// Of the expressions that are chosen for in them and right around them, with those that ORDER BY computes anew. A
     /// loop and the condition behind it each hold a query of WHERE, and so does each side of an OR, so that queries in
     /// each other multiply.
-    expressions: Allowance,
+    pub(crate) expressions: Allowance,
 }
 
 impl Default for InnerQueries {
@@ -43,6 +56,8 @@ impl Default for InnerQueries {
         InnerQueries {
             is_in_one: false,
             is_in_view: false,
+            copy: None,
+            below_windows: BTreeSet::new(),
             view_numbers: ViewNumbers::default(),
             expressions: Allowance::of_expressions(),
         }
@@ -78,7 +93,7 @@ impl Chooser<'_> {
         purpose: SetPurpose,
     ) -> Result<BoundSubquery<SelectPlan>, PlanError> {
         let Some(stored) = stored_set(set, rules, purpose) else {
-            let mut planned = self.inner_query(set, WantedRows::All)?;
+            let mut planned = self.within_copy(|chooser| chooser.inner_query(set, WantedRows::All))?;
             planned.query.filter_byte_count = can_ask_filter(&planned, rules).then_some(FEWEST_FILTER_BYTES);
             return Ok(planned);
         };
@@ -101,8 +116,26 @@ impl Chooser<'_> {
         } else {
             self.shared_reads.count(&query.read_common_tables());
         }
-        let query = self.within_query(query, |chooser| chooser.select(query, wanted))?;
-        Ok(BoundSubquery { query, is_correlated: *is_correlated })
+        let is_copy = query.cores().any(|core| matches!(core, BoundCore::Query(core) if core.is_copy));
+        let around = self.inner_queries.copy;
+        if is_copy && around.is_none() {
+            self.inner_queries.copy = Some(CopiedQuery::BeforeGathering);
+        }
+        let planned = self.within_query(query, |chooser| chooser.select(query, wanted));
+        self.inner_queries.copy = around;
+        Ok(BoundSubquery { query: planned?, is_correlated: *is_correlated })
+    }
+
+    /// Plans with `choose` what SQLite copies right now to write from the copy.
+    pub(crate) fn within_copy<T>(
+        &mut self,
+        choose: impl FnOnce(&mut Self) -> Result<T, PlanError>,
+    ) -> Result<T, PlanError> {
+        let copy = CopiedQuery::WhileWriting(self.numbering.next_source()?);
+        let around = self.inner_queries.copy.replace(copy);
+        let chosen = choose(self);
+        self.inner_queries.copy = around;
+        chosen
     }
 
     /// Plans with `choose` what stands in a query. How deep that goes is looked at once, with the outermost one. It has
