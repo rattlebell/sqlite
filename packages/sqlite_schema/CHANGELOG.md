@@ -241,7 +241,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `WITH c(x) AS (WITH d(y) AS (SELECT 1) SELECT y FROM d UNION ALL SELECT x + y FROM c, d) SELECT x FROM c`. So
     `PreparedStatement::common_tables` has `d` once, with a `use_count` of 2. It had two of them with one use each.
   - Where the authorizer answers `Ignore` to `Action::Recurse`, the query of the table has a LIMIT of 0, so that it
-    gives no row. It was bound as if the answer had been `Allow`.
+    gives no row. It was bound as if the answer had been `Allow`. What SQLite finds wrong only as it writes a query, such
+    as an aggregate in such a table or a hexadecimal number that is too big, is no fault in one that is ignored, whether
+    it reads itself or not.
+  - A window or an aggregate in the queries that read their own table is named before any other fault that SQLite finds
+    only as it writes them.
   - The queries that read their own table do not count it as a query around them, as those before them do. So views that
     each read the one before in such a query nest until `TreeTooDeep`, the smallest ones 777 deep. The 500th was refused
     with `VIEWs and/or subqueries nested too deep`.
@@ -276,7 +280,13 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     compound there or those in its expressions. It heard the view or the common table around, but for the first one.
   - The LIMIT and the OFFSET of a compound that a query around it orders, because of a COLLATE, do not read the common
     tables of its WITH, but those of a WITH around it, as in `WITH c AS (SELECT 1) SELECT a FROM t UNION SELECT 9 ORDER
-    BY 1 COLLATE nocase LIMIT (SELECT count(*) FROM c)`, which is `no such table: c`. They read the ones of its own.
+    BY 1 COLLATE nocase LIMIT (SELECT count(*) FROM c)`, which is `no such table: c`. They read the ones of its own, and
+    still do in a trigger and within ON, as in SQLite.
+  - A view of such a compound is refused only where its rows are read, or where the statement around it has a compound
+    that compares rows. A pragma that lists its columns and an INSERT of a single row take it, as in SQLite.
+  - Behind a view in FROM that the settings prohibit, or that has a fault in its LIMIT of this kind, the next sources of
+    the clause are looked up too, and the last fault is the one named: `SELECT * FROM v, missing` is
+    `no such table: missing`. It named the fault of the view.
 - complete what a planner asks of constants and triggers (#61)
   - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
     where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
