@@ -227,7 +227,8 @@ const pickSourceBelow = (levels) => (random, { tables, ...source }) =>
     : random.pickFrom(derivedKinds)(random, { ...source, tables: tables }, pickSourceBelow(levels - 1));
 };
 
-const pickSource = pickSourceBelow(MOST_LEVELS);
+// A source as pickTable of scopes.mjs gives it: one of the tables, or a query over them.
+export const pickSource = pickSourceBelow(MOST_LEVELS);
 
 const buildQueryOverQuery = (random, database, encoding, statement) =>
 {
@@ -286,17 +287,25 @@ const buildViewsWith = (traits) => (random, encoding) =>
   return { ...database, tables: [...database.tables, ...views, ...views], setup: [...database.setup, ...setup] };
 };
 
-const buildNamedQueryWith = (traits) => (random, database, encoding) =>
+// As many common tables as wanted in front of a statement over the tables, as writeCommonTables gives them.
+export const writeNamedTables = (random, known, encoding, { statement, count }) =>
 {
-  const statement = { ...traits, hasFault: !isPicked(random, 4) };
-  const fewest = traits.takesRecursions ? 1 : 0;
-  const { written, tables } = writeCommonTables(random, {
-    tables: database.tables,
+  return writeCommonTables(random, {
+    tables: known,
     alias: '',
     encoding: encoding,
     statement: statement,
-    writeInnerQuery: isPicked(random, 4) ? innerQueriesOver(database.tables, pickSource) : null,
-  }, fewest + random.pickBelow(4 - fewest), pickSourceBelow(1));
+    writeInnerQuery: isPicked(random, 4) ? innerQueriesOver(known, pickSource) : null,
+  }, count, pickSourceBelow(1));
+};
+
+const buildNamedQueryWith = (traits) => (random, database, encoding) =>
+{
+  const statement = { hasFault: !isPicked(random, 4), ...traits };
+  const fewest = traits.takesRecursions ? 1 : 0;
+  const count = fewest + random.pickBelow(4 - fewest);
+  const { written, tables } =
+    writeNamedTables(random, database.tables, encoding, { statement: statement, count: count });
 
   const recursion = tables.findLast((table) => table.isRecursion);
 
@@ -315,6 +324,9 @@ export const buildViewedTables = buildViewsWith({});
 
 // A statement of buildDerivedQuery that also reads the views, and common tables in front of it.
 export const buildNamedQuery = buildNamedQueryWith({});
+
+// The same, where no statement gets a fault on purpose.
+export const buildNamedQueryWithoutFault = buildNamedQueryWith({ hasFault: true });
 
 // The same, where many of the queries at every place are compounds.
 const compounds = { takesCompounds: true };
