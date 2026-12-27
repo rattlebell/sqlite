@@ -60,3 +60,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - The way out of WAL mode is `ErrorKind::Busy` while another connection is open that has used the database.
   - The code 15, `locking protocol`, is `ErrorKind::Busy`, which was `ErrorKind::Internal`: the others left the call no
     moment for its locks, so try it again later.
+- read the rows of a PRAGMA as a table
+  - `SELECT name FROM pragma_table_info('book')` and its kin were `no such table`. There is one for each PRAGMA that
+    SQLite has as a table, with the hidden columns `arg` and `schema`, also with a column of another table as its
+    argument.
+  - `pragma_optimize` is `ErrorKind::Unsupported` where its mask asks for an ANALYZE, which SQLite runs within the
+    SELECT.
