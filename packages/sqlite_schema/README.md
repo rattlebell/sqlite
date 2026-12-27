@@ -399,8 +399,9 @@ limit. Beside them:
   counts for one to three levels, a query in an expression for 5, one over a window for 5 more, and a query behind FROM,
   a view, or a common table for 9, each as the room it takes on the stack. A caller of `try_map_parts` that goes down
   with calls of its own has to keep to that room; the walks and `try_rewrite` need no stack. All that SQLite takes stays
-  below, but for views that nest where it measures only in part, as said in "What differs from SQLite". Views and
-  queries past its own limits can get this error in place of the one of SQLite.
+  below, but for views that nest where it measures only in part, and for those in a common table that reads itself, both
+  as said in "What differs from SQLite". Views and queries past its own limits can get this error in place of the one of
+  SQLite.
 - **The size of a schema.** `SchemaRows` refuses the rows of a schema table that are together longer than its file. The
   copies of keys and names that its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.
@@ -422,7 +423,9 @@ limit. Beside them:
   wrong. A constant operand SQLite writes last there as well: `INSERT INTO absent VALUES (1), (1 + (1, 2))` is
   `row value misused` here and `no such table: absent` there. In a statement of tens of thousands of sources with another
   fault, either side can say `too many CTEs` where the other one names that fault, since SQLite counts the sources, with
-  those of the views, before it looks at any name.
+  those of the views, before it looks at any name. Behind a fault in the recursive part of a common table SQLite looks
+  up no further common table, so for the next one in the same FROM clause it says `no such table`, though that one is
+  there. Here the message names the fault itself.
 - **The order of ANALYZE and REINDEX.** Both go through a database table by table in the order that the hash table of
   SQLite has once it has read the schema. The rowids in `sqlite_stat1`, the questions to the authorizer, and the first
   of several unique indexes that fail follow it. A connection of SQLite that dropped a table since can have another order
@@ -493,6 +496,11 @@ limit. Beside them:
   for while it parses. So it can take such expressions where the limit on their depth refuses them here. The other way
   round, the copies that SQLite makes behind the names count to no limit here: a COLLATE around each result of a
   compound that it merges, and the longer condition of a chain of USING with a RIGHT JOIN, each one level at most.
+- **Recursions inside of each other.** Where the queries that read their own common table give a column another affinity
+  than the first ones do, they are bound a second time, with all that stands in them. So each such recursion within the
+  last one doubles the work, and of views that each read the one before in such a query, as in
+  `SELECT 1 UNION ALL SELECT x.a FROM c, v1 AS x`, the 14th is refused with `too many CTEs`. With the same affinity 777
+  of them nest, and the next one is `TreeTooDeep`. SQLite takes 998 either way.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.

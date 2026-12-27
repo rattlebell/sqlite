@@ -162,7 +162,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     is a program all the same, for which the authorizer is asked, so a refusal of what that writes refuses the
     statement. The key was not there at all.
   - `BoundInsert::is_alone` is also said of a row that can replace others.
-- type the columns of queries behind FROM as SQLite does (#90)
+- type the columns of queries behind FROM as SQLite does (#94)
   - `BoundSource` has the field `original`, the number of the source that it is a copy of, or its own.
     `Numbering::renew` keeps it.
   - `QueryOrigin::View` has the field `database`, the one whose schema has the view.
@@ -216,7 +216,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which columns an index rests on (#77)
   - `Table::is_indexed` answers whether the key or the WHERE of an index would be wrong behind a write over a value of a
     column in place, as SQLite decides it for a blob that is opened to be written.
-- type the columns of queries behind FROM as SQLite does (#90)
+- type the columns of queries behind FROM as SQLite does (#91)
   - `BoundSelect::result_type` gives the type that a query brings to a comparison, and
     `BoundExpression::collation_for_compound` the collation by which a compound compares its rows.
   - `BoundSelect::of_core` is public and builds a query with nothing behind it. `BoundSource::new` builds a source that
@@ -239,6 +239,15 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - count a table without a CREATE as one of the main database (#94)
   - `PreparedStatement::databases` names the main database for a statement that reads a virtual table by the name of its
     module, so that it is prepared anew once a table of the schema takes that name. It named no database for it.
+- bind common tables that read themselves as SQLite does (#91)
+  - All queries of such a table read the same tables of a WITH that stands in it, as in
+    `WITH c(x) AS (WITH d(y) AS (SELECT 1) SELECT y FROM d UNION ALL SELECT x + y FROM c, d) SELECT x FROM c`. So
+    `PreparedStatement::common_tables` has `d` once, with a `use_count` of 2. It had two of them with one use each.
+  - Where the authorizer answers `Ignore` to `Action::Recurse`, the query of the table has a LIMIT of 0, so that it
+    gives no row. It was bound as if the answer had been `Allow`.
+  - The queries that read their own table do not count it as a query around them, as those before them do. So views that
+    each read the one before in such a query nest until `TreeTooDeep`, the smallest ones 777 deep. The 500th was refused
+    with `VIEWs and/or subqueries nested too deep`.
 - keep a temporary trigger behind the DETACH of the database of its table (#81)
   - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
     `no such trigger`, and a database attached again under the old name set the trigger off.
@@ -249,7 +258,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - take a RETURNING in a trigger that IF NOT EXISTS finds there (#81)
   - `CREATE TRIGGER IF NOT EXISTS` over a trigger that exists does nothing, whatever RETURNING its statements have, as in
     SQLite. For a new trigger it is refused as before, with `cannot use RETURNING in a trigger`.
-- type the columns of queries behind FROM as SQLite does (#90)
+- type the columns of queries behind FROM as SQLite does (#91)
   - A query behind FROM within an expression, over a column of another query behind the FROM around it, has no type yet
     for that column, as in `SELECT (SELECT y FROM (SELECT o.b AS y)) FROM (SELECT b FROM t) AS o`. It had the affinity
     and the collation of `b`. The columns of a view keep theirs.
