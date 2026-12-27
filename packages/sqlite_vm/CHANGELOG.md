@@ -106,6 +106,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - tell within a statement whether the temporary database is open, and the size of the pages of a database (#94)
   - `HostStatement` has the new methods `has_temporary` and `known_geometry`, which one that stands around another one
     hands on. They answer as those of `Machine` do.
+- leave it to the compiler of a connection how much stack is left
+  - `SchemaRead` has the fields `database` and `rows` alone. `is_nested` is gone, since it could not say how much the
+    statement around has used.
 
 ### Features
 

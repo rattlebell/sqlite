@@ -1,0 +1,314 @@
+//! What a call needs of the stack that it runs on: next to nothing on any thread, and no other thread on one that
+//! `spawn_with_deep_stack` started.
+
+use std::hint::black_box;
+use std::thread::{self, Builder};
+
+use rattlebell__sqlite::{spawn_with_deep_stack, Connection, Flag, MemoryVfs};
+
+use crate::support::{connect, connect_to, failure, rows, shown, threads_started_by};
+
+pub fn run() {
+    a_script_starts_one_thread();
+    a_deep_stack_needs_no_thread();
+    the_deepest_statements_fit_below_every_frame();
+    a_thread_is_as_its_builder_says();
+    a_small_stack_is_enough();
+    deep_json_needs_no_deep_stack();
+    a_deep_schema_needs_no_deep_stack();
+}
+
+/// The bytes that the README leaves to the frames of a program above a call.
+const PROGRAM_BYTES: usize = 6 * 1024 * 1024;
+
+/// Nearly the whole stack of a thread, of 16 MB. A call needs a little of the rest wherever it compiles.
+const NEARLY_ALL_BYTES: usize = 16 * 1024 * 1024 - 256 * 1024;
+
+/// What `job` answers below frames that take so many bytes of the stack.
+fn below_frames<Answer>(bytes: usize, job: impl FnOnce() -> Answer) -> Answer {
+    let (mut job, mut answer) = (Some(job), None);
+    descend(None, bytes, &mut || answer = job.take().map(|job| job()));
+    answer.unwrap()
+}
+
+/// Calls itself until `bytes` lie between the first of these frames and the last one, which runs `job`.
+#[inline(never)]
+fn descend(first: Option<usize>, bytes: usize, job: &mut dyn FnMut()) {
+    let padding = [0u8; 1024];
+    let here = black_box(&padding) as *const [u8; 1024] as usize;
+    let first = first.unwrap_or(here);
+    if first.saturating_sub(here) < bytes {
+        descend(Some(first), bytes, job);
+    } else {
+        job();
+    }
+    // It keeps the call from being the last thing that a frame does, which could then take the place of its caller.
+    black_box(&padding);
+}
+
+/// Each of these compiles something or reads a schema, those of the full text search from within a statement too.
+const STATEMENTS: [&str; 12] = [
+    "CREATE TABLE t(a)",
+    "CREATE TRIGGER r AFTER INSERT ON t BEGIN UPDATE t SET a = a + 1; END",
+    "INSERT INTO t VALUES(1)",
+    "PRAGMA table_list",
+    "ALTER TABLE t ADD COLUMN b",
+    "SELECT b FROM t",
+    "CREATE VIRTUAL TABLE f USING fts5(x)",
+    "INSERT INTO f VALUES('a word')",
+    "SELECT x FROM f WHERE f MATCH 'word'",
+    "DROP TABLE f",
+    "ATTACH ':memory:' AS other",
+    "DETACH other",
+];
+
+fn run_each_statement(connection: &Connection) {
+    for statement in STATEMENTS {
+        connection.execute(statement, ()).unwrap();
+    }
+}
+
+/// Each statement alone starts one for its compile and more for the schemas that it changes. A script is one job on the
+/// deep stack, whatever it compiles and reads.
+fn a_script_starts_one_thread() {
+    let connection = Connection::open_in_memory().unwrap();
+    assert_eq!(threads_started_by(|| connection.run_script(&STATEMENTS.join("; ")).unwrap()), 1);
+    connection.execute("DROP TABLE t", ()).unwrap();
+    let started = threads_started_by(|| run_each_statement(&connection));
+    assert!(started > STATEMENTS.len(), "{started}");
+}
+
+fn a_deep_stack_needs_no_thread() {
+    let deep = spawn_with_deep_stack(Builder::new(), || {
+        let started_below = |bytes| {
+            let work = || {
+                let connection = Connection::open_in_memory().unwrap();
+                run_each_statement(&connection);
+                connection.run_script("CREATE TABLE u(a); INSERT INTO u VALUES(1)").unwrap();
+            };
+            below_frames(bytes, || threads_started_by(work))
+        };
+        assert_eq!((started_below(0), started_below(PROGRAM_BYTES)), (0, 0));
+        // More frames than that cost time, and nothing else.
+        assert!(started_below(NEARLY_ALL_BYTES) > STATEMENTS.len());
+    });
+    deep.unwrap().join().unwrap();
+}
+
+/// Bodies of views over the view before, `{}`, with how many of them SQLite takes on top of each other.
+const NESTS_OF_VIEWS: [(&str, usize); 5] = [
+    ("SELECT * FROM {}", 999),
+    ("SELECT (SELECT a FROM {}) AS a", 500),
+    ("SELECT 1 AS a WHERE 1 NOT IN (SELECT a FROM {})", 333),
+    ("SELECT CASE WHEN (SELECT a FROM {}) THEN 1 END AS a", 333),
+    // SQLite takes more of these, and the bound of `sqlite_schema` is right behind them.
+    ("SELECT CASE (1, 2) WHEN (1, (SELECT a FROM {})) THEN 1 END AS a", 400),
+];
+
+/// A file with a view over so many others, and with one more over that. Somebody wrote its schema table by hand, since
+/// each CREATE would read all views before it again.
+fn file_with_views(body: &str, count: usize) -> MemoryVfs {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script("CREATE TABLE v0(a); INSERT INTO v0 VALUES(1)").unwrap();
+    connection.set_flag(Flag::WritableSchema, true).unwrap();
+    connection.execute("BEGIN", ()).unwrap();
+    for view in 1..=count + 1 {
+        let sql = format!("CREATE VIEW v{view} AS {}", body.replace("{}", &format!("v{}", view - 1)));
+        let row = (format!("v{view}"), sql);
+        connection.execute("INSERT INTO sqlite_schema VALUES('view', ?1, ?1, 0, ?2)", row).unwrap();
+    }
+    connection.execute("COMMIT", ()).unwrap();
+    files
+}
+
+/// What stands before and behind the operand of an expression, how often it stands around a column, and how many
+/// columns over each other are just below the 5000 levels that a statement can have.
+const NESTS_OF_COLUMNS: [(&str, &str, usize, usize); 4] = [
+    ("", " BETWEEN 1 AND 2", 830, 3),
+    ("CASE WHEN ", " THEN 1 ELSE 2 END", 415, 4),
+    ("coalesce(", ", 1)", 490, 5),
+    ("CAST(", " AS TEXT)", 490, 10),
+];
+
+/// A file whose table `t` has so many generated columns over each other, `b1`, `b2`, …, and one more over these. So a
+/// short query over one of them is as deep as all before it together.
+fn file_with_columns(before: &str, behind: &str, times: usize, count: usize) -> MemoryVfs {
+    let files = MemoryVfs::new(1, 0);
+    let columns = (1..=count + 1).map(|column| {
+        format!(", b{column} AS ({}b{}{})", before.repeat(times), column - 1, behind.repeat(times))
+    });
+    let script = format!("CREATE TABLE t(b0{}); INSERT INTO t VALUES(1)", columns.collect::<String>());
+    connect(&files).run_script(&script).unwrap();
+    files
+}
+
+/// Files with statements that are as deep as the limits allow, or a little deeper.
+fn hostile_statements() -> Vec<(MemoryVfs, String)> {
+    let mut statements = Vec::new();
+    for (body, count) in NESTS_OF_VIEWS {
+        let files = file_with_views(body, count);
+        statements.extend([count, count + 1].map(|view| (files.clone(), format!("SELECT a FROM v{view}"))));
+    }
+    for (before, behind, times, count) in NESTS_OF_COLUMNS {
+        let files = file_with_columns(before, behind, times, count);
+        let too_deep = "statement nests too deep: the tree holds at most 5000 levels of expressions";
+        assert!(answer(&files, &format!("SELECT b{count} FROM t")).is_ok(), "{before}?{behind}");
+        assert_eq!(answer(&files, &format!("SELECT b{} FROM t", count + 1)), Err(String::from(too_deep)));
+        statements.extend([count, count + 1].map(|column| (files.clone(), format!("SELECT b{column} FROM t"))));
+    }
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1)").unwrap();
+    statements.extend(deepest_queries().map(|(query, _)| (files.clone(), query)));
+    statements
+}
+
+/// What a fresh connection answers to `sql`: its rows, or its message.
+fn answer(files: &MemoryVfs, sql: &str) -> Result<Vec<String>, String> {
+    connect(files).query(sql, ()).map(shown).map_err(|error| String::from(error.message()))
+}
+
+/// A hostile statement meets the least room where the frames above a compile leave just enough for it to stay in place.
+/// Each answers there, above, and below as on any other thread.
+fn the_deepest_statements_fit_below_every_frame() {
+    let hostile = hostile_statements();
+    let expected: Vec<_> = hostile.iter().map(|(files, sql)| answer(files, sql)).collect();
+
+    let deep = spawn_with_deep_stack(Builder::new(), move || {
+        let connection = Connection::open_in_memory().unwrap();
+        rows(&connection, "SELECT 0");
+        let mut number = 0;
+        let mut is_in_place = |bytes: usize| {
+            number += 1;
+            let text = format!("SELECT {number}");
+            below_frames(bytes, || threads_started_by(|| drop(connection.prepare(&text).unwrap()))) == 0
+        };
+        let (mut in_place, mut on_a_thread) = (PROGRAM_BYTES, NEARLY_ALL_BYTES);
+        assert!(is_in_place(in_place) && !is_in_place(on_a_thread));
+        while on_a_thread - in_place > 8 * 1024 {
+            let between = in_place + (on_a_thread - in_place) / 2;
+            if is_in_place(between) {
+                in_place = between;
+            } else {
+                on_a_thread = between;
+            }
+        }
+        // The frames of `answer` need a little too, so its compile is the last one in place a little further up.
+        for bytes in [0, PROGRAM_BYTES, in_place - SMALL_STACK, on_a_thread, NEARLY_ALL_BYTES] {
+            for ((files, sql), expected) in hostile.iter().zip(&expected) {
+                assert_eq!(below_frames(bytes, || answer(files, sql)), *expected, "{sql} below {bytes}");
+            }
+        }
+    });
+    deep.unwrap().join().unwrap();
+}
+
+fn a_thread_is_as_its_builder_says() {
+    // The size is that of the package.
+    let builder = Builder::new().name(String::from("shop")).stack_size(64 * 1024);
+    let named = spawn_with_deep_stack(builder, || {
+        assert_eq!(threads_started_by(|| drop(connect_to("CREATE TABLE t(a)"))), 0);
+        thread::current().name().map(String::from)
+    });
+    assert_eq!(named.unwrap().join().unwrap().as_deref(), Some("shop"));
+}
+
+/// The bytes of a stack that takes no deep tree.
+const SMALL_STACK: usize = 64 * 1024;
+
+/// Queries of a table `t` with a column `a` that are as deep as the limits allow, and whether this version runs them.
+/// The others can stand in a view all the same.
+fn deepest_queries() -> [(String, bool); 6] {
+    [
+        (format!("SELECT {}a{} FROM t", "(".repeat(900), ")".repeat(900)), true),
+        (format!("SELECT a{} FROM t", " + 1".repeat(900)), true),
+        (format!("SELECT {}a FROM t", "- ".repeat(990)), true),
+        (format!("SELECT a{} FROM t", " COLLATE nocase".repeat(990)), true),
+        (format!("SELECT a FROM t{}", " UNION ALL SELECT a FROM t".repeat(400)), false),
+        (format!("SELECT {}a{} FROM t", "(SELECT ".repeat(40), ")".repeat(40)), false),
+    ]
+}
+
+/// A statement and a schema as deep as the limits allow are read, walked down, and dropped on a stack of their own.
+fn a_small_stack_is_enough() {
+    let small = thread::Builder::new().stack_size(SMALL_STACK).spawn(|| {
+        for (select, runs) in &deepest_queries() {
+            let connection = connect_to("CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+            if *runs {
+                assert_eq!(rows(&connection, select).len(), 1);
+                connection.run_script(select).unwrap();
+            }
+            connection.execute(&format!("CREATE VIEW v AS {select}"), ()).unwrap();
+            assert_eq!(rows(&connection, "PRAGMA table_info(v)").len(), 1);
+            // The schema with the view is dropped for one without it, and the last one with the connection.
+            connection.execute("DROP VIEW v", ()).unwrap();
+            connection.run_script(&format!("CREATE VIEW v AS {select}; CREATE TABLE u(a)")).unwrap();
+            connection.set_flag(Flag::ReverseUnorderedSelects, true).unwrap();
+            assert_eq!(rows(&connection, "PRAGMA table_info(v)").len(), 1);
+        }
+    });
+    small.unwrap().join().unwrap();
+}
+
+/// The functions of JSON take values of 1000 levels from a row, as a text and as JSONB, and refuse what nests deeper.
+fn deep_json_needs_no_deep_stack() {
+    let small = thread::Builder::new().stack_size(SMALL_STACK).spawn(|| {
+        // The path leads to the element that holds all but one of the levels.
+        for (open, close, path) in [("[", "]", "$[0]"), ("{\"a\":", "}", "$.a")] {
+            let nested = |depth: usize| format!("{}1{}", open.repeat(depth), close.repeat(depth));
+            let connection = connect_to("CREATE TABLE t(json, inner, path, jsonb)");
+            let values = (nested(1000), nested(999), path);
+            connection.execute("INSERT INTO t VALUES(?1, ?2, ?3, jsonb(?1))", values).unwrap();
+            for given in ["json", "jsonb"] {
+                for holds in [
+                    format!("json({given}) = json"),
+                    format!("jsonb({given}) = jsonb"),
+                    // The check of JSONB counts what the innermost container holds as a level too.
+                    format!("json_valid(jsonb_extract({given}, path), 8)"),
+                    format!("json_error_position(jsonb_extract({given}, path)) = 0"),
+                    format!("json_extract({given}, path) = inner"),
+                    format!("json({given} -> path) = inner"),
+                    format!("json(json_pretty({given} -> path)) = inner"),
+                    format!("json_insert({given}, path, 2) = json"),
+                    format!("json_replace({given}, path, json(inner)) = json"),
+                    format!("json_patch({given}, {given}) = json"),
+                    format!("json_patch('{{}}', {given}) = json"),
+                    format!("json_array(json({given})) = '[' || json || ']'"),
+                ] {
+                    assert_eq!(rows(&connection, &format!("SELECT {holds} FROM t")), ["1"], "{holds}");
+                }
+                let pretty = failure(connection.query(&format!("SELECT json_pretty({given}) FROM t"), ()));
+                assert_eq!(pretty.2, "JSON nested too deep");
+            }
+            // A text with a level more, and one that opens containers where a label has to stand.
+            for text in [nested(1001), nested(100_000), "{".repeat(100_000), "[".repeat(100_000)] {
+                assert_eq!(connection.execute("UPDATE t SET json = ?", (text,)), Ok(1));
+                assert_eq!(rows(&connection, "SELECT json_valid(json, 2) FROM t"), ["0"]);
+                assert_eq!(failure(connection.query("SELECT json(json) FROM t", ())).2, "malformed JSON");
+            }
+        }
+    });
+    small.unwrap().join().unwrap();
+}
+
+/// The depth is near the limit of 1000, and a stack of 1 MB does not take it. It stands in the schema, so the read of
+/// that needs the stack too, and a short statement over it.
+fn a_deep_schema_needs_no_deep_stack() {
+    let mut expression = String::from("a");
+    for level in 1..990 {
+        if level % 490 == 0 {
+            expression = format!("(({expression},1) = (1, 2))");
+        } else {
+            expression.push_str(" BETWEEN 1 AND 2");
+        }
+    }
+    let small = thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        let files = MemoryVfs::new(1, 0);
+        let script = format!("CREATE TABLE t(a, b AS ({expression})); INSERT INTO t VALUES(3)");
+        connect(&files).run_script(&script).unwrap();
+        assert_eq!(rows(&connect(&files), "SELECT b FROM t"), ["0"]);
+        // Outside of a script each statement needs the stack by itself.
+        connect(&files).execute(&format!("CREATE TABLE u(a, b AS ({expression}))"), ()).unwrap();
+    });
+    small.unwrap().join().unwrap();
+}

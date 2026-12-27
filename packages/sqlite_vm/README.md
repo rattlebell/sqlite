@@ -548,9 +548,9 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   when the statement around has changed rows of the schema and not set the cookie yet.
 - **It reads a schema at once in `read_schema`**, by statements within the one that changed it, and answers what is
   wrong with it. `SchemaRead` says whether the statement added rows alone or changed some that were there, which matters
-  where SQLite turns a setting off as it reads the whole, and whether the statement is nested in another one, whose
-  calls have used a part of the stack. A module whose `create` makes tables of its own is called behind the read of the
-  row of its own table.
+  where SQLite turns a setting off as it reads the whole. The statement can be nested in others, whose calls have used a
+  part of the stack. A module whose `create` makes tables of its own is called behind the read of the row of its own
+  table.
 - **It keeps no shadow table from the text**, though the connection is in defensive mode. SQLite does so only while no
   statement runs, `sqlite3ReadOnlyShadowTables` in `build.c`, and a module writes its own within one. Whatever else
   defensive mode refuses stays refused, such as a change of the schema table. A compiler over `sqlite_schema` sets
