@@ -1,17 +1,26 @@
 //! What a call needs of the stack that it runs on: next to nothing on any thread, and no other thread on one that
 //! `spawn_with_deep_stack` started.
 
+use std::cell::Cell;
 use std::hint::black_box;
+use std::iter::repeat;
 use std::thread::{self, Builder};
 
-use rattlebell__sqlite::{spawn_with_deep_stack, Connection, Flag, MemoryVfs};
+use rattlebell__sqlite::{
+    spawn_with_deep_stack, ArgumentCount, Connection, Flag, FunctionDefinition, MemoryVfs, Value,
+};
+use sqlite_schema_tests::nests::{chained_columns, chained_views, NESTS_OF_EXPRESSIONS, NESTS_OF_SOURCES};
 
 use crate::support::{connect, connect_to, failure, rows, shown, threads_started_by};
 
 pub fn run() {
     a_script_starts_one_thread();
+    a_script_starts_no_thread_for_each_statement();
+    a_script_sees_the_caller_only_in_place();
     a_deep_stack_needs_no_thread();
-    the_deepest_statements_fit_below_every_frame();
+    let hostile = hostile_statements();
+    the_deepest_statements_fit_below_every_frame(&hostile);
+    a_large_value_of_the_program_counts(&hostile);
     a_thread_is_as_its_builder_says();
     a_small_stack_is_enough();
     deep_json_needs_no_deep_stack();
@@ -23,6 +32,13 @@ const PROGRAM_BYTES: usize = 6 * 1024 * 1024;
 
 /// Nearly the whole stack of a thread, of 16 MB. A call needs a little of the rest wherever it compiles.
 const NEARLY_ALL_BYTES: usize = 16 * 1024 * 1024 - 256 * 1024;
+
+/// The bytes of a captured value that is larger than what the package leaves to the start of a thread.
+const LARGE_CAPTURE: usize = 4 * 1024 * 1024;
+
+/// The same for an answer. The standard library holds one several times in a build for development, so one of 2 MB is
+/// too much for the thread, whatever else runs there.
+const LARGE_ANSWER: usize = 1792 * 1024;
 
 /// What `job` answers below frames that take so many bytes of the stack.
 fn below_frames<Answer>(bytes: usize, job: impl FnOnce() -> Answer) -> Answer {
@@ -78,6 +94,46 @@ fn a_script_starts_one_thread() {
     assert!(started > STATEMENTS.len(), "{started}");
 }
 
+/// The frames of the script stand above each of its compiles, so one that a compile alone would leave in place can need
+/// a thread, and never more than that.
+fn a_script_starts_no_thread_for_each_statement() {
+    let deep = spawn_with_deep_stack(Builder::new(), || {
+        let script = STATEMENTS.join("; ");
+        let started_below = |bytes| {
+            let connection = Connection::open_in_memory().unwrap();
+            below_frames(bytes, || threads_started_by(|| connection.run_script(&script).unwrap()))
+        };
+        assert_eq!(started_below(PROGRAM_BYTES), 0);
+        let (in_place, on_a_thread) = find_last_place();
+        for bytes in (PROGRAM_BYTES..in_place).step_by(64 * 1024).chain([in_place, on_a_thread]) {
+            let started = started_below(bytes);
+            assert!(started <= 1, "{started} below {bytes}");
+        }
+    });
+    deep.unwrap().join().unwrap();
+}
+
+thread_local! {
+    /// What a function of the test answers. It is 0 on a thread that nobody set it on.
+    static NOTED: Cell<i64> = const { Cell::new(0) };
+}
+
+fn a_script_sees_the_caller_only_in_place() {
+    let noted_as_a_script_sees_it = || {
+        let connection = connect_to("CREATE TABLE t(a)");
+        let noted = FunctionDefinition::scalar("noted", ArgumentCount::Exactly(0), |_| {
+            Ok(Value::Integer(NOTED.get()).into())
+        });
+        connection.add_function(noted.unwrap()).unwrap();
+        NOTED.set(1);
+        connection.run_script("INSERT INTO t VALUES(noted())").unwrap();
+        rows(&connection, "SELECT a FROM t")
+    };
+    assert_eq!(noted_as_a_script_sees_it(), ["0"]);
+    let deep = spawn_with_deep_stack(Builder::new(), noted_as_a_script_sees_it);
+    assert_eq!(deep.unwrap().join().unwrap(), ["1"]);
+}
+
 fn a_deep_stack_needs_no_thread() {
     let deep = spawn_with_deep_stack(Builder::new(), || {
         let started_below = |bytes| {
@@ -95,26 +151,18 @@ fn a_deep_stack_needs_no_thread() {
     deep.unwrap().join().unwrap();
 }
 
-/// Bodies of views over the view before, `{}`, with how many of them SQLite takes on top of each other.
-const NESTS_OF_VIEWS: [(&str, usize); 5] = [
-    ("SELECT * FROM {}", 999),
-    ("SELECT (SELECT a FROM {}) AS a", 500),
-    ("SELECT 1 AS a WHERE 1 NOT IN (SELECT a FROM {})", 333),
-    ("SELECT CASE WHEN (SELECT a FROM {}) THEN 1 END AS a", 333),
-    // SQLite takes more of these, and the bound of `sqlite_schema` is right behind them.
-    ("SELECT CASE (1, 2) WHEN (1, (SELECT a FROM {})) THEN 1 END AS a", 400),
-];
+/// A nest of which SQLite takes more views than that, with the first one behind the bound of `sqlite_schema`.
+const NEST_BELOW_THE_BOUND: (&str, usize) = ("SELECT CASE (1, 2) WHEN (1, (SELECT a FROM {})) THEN 1 END AS a", 401);
 
-/// A file with a view over so many others, and with one more over that. Somebody wrote its schema table by hand, since
-/// each CREATE would read all views before it again.
+/// A file with so many views of one body on top of each other. Somebody wrote its schema table by hand, since each
+/// CREATE would read all views before it again.
 fn file_with_views(body: &str, count: usize) -> MemoryVfs {
     let files = MemoryVfs::new(1, 0);
     let connection = connect(&files);
     connection.run_script("CREATE TABLE v0(a); INSERT INTO v0 VALUES(1)").unwrap();
     connection.set_flag(Flag::WritableSchema, true).unwrap();
     connection.execute("BEGIN", ()).unwrap();
-    for view in 1..=count + 1 {
-        let sql = format!("CREATE VIEW v{view} AS {}", body.replace("{}", &format!("v{}", view - 1)));
+    for (sql, view) in chained_views(repeat(body).take(count)).into_iter().zip(1..) {
         let row = (format!("v{view}"), sql);
         connection.execute("INSERT INTO sqlite_schema VALUES('view', ?1, ?1, 0, ?2)", row).unwrap();
     }
@@ -131,35 +179,51 @@ const NESTS_OF_COLUMNS: [(&str, &str, usize, usize); 4] = [
     ("CAST(", " AS TEXT)", 490, 10),
 ];
 
-/// A file whose table `t` has so many generated columns over each other, `b1`, `b2`, …, and one more over these. So a
-/// short query over one of them is as deep as all before it together.
+/// A file whose table `t` has so many of these columns over each other. So a short query over one of them is as deep as
+/// all before it together.
 fn file_with_columns(before: &str, behind: &str, times: usize, count: usize) -> MemoryVfs {
     let files = MemoryVfs::new(1, 0);
-    let columns = (1..=count + 1).map(|column| {
-        format!(", b{column} AS ({}b{}{})", before.repeat(times), column - 1, behind.repeat(times))
-    });
-    let script = format!("CREATE TABLE t(b0{}); INSERT INTO t VALUES(1)", columns.collect::<String>());
+    let value = |column: &str| format!("{}{column}{}", before.repeat(times), behind.repeat(times));
+    let script = format!("{}; INSERT INTO t VALUES(1)", chained_columns(count, value));
     connect(&files).run_script(&script).unwrap();
     files
 }
 
-/// Files with statements that are as deep as the limits allow, or a little deeper.
-fn hostile_statements() -> Vec<(MemoryVfs, String)> {
+/// A statement that is as deep as the limits allow, or a little deeper.
+#[derive(Clone)]
+struct HostileStatement {
+    files: MemoryVfs,
+    sql: String,
+    /// What a thread answers whose stack is nothing special.
+    expected: Result<Vec<String>, String>,
+}
+
+impl HostileStatement {
+    fn new(files: &MemoryVfs, sql: String) -> HostileStatement {
+        HostileStatement { files: files.clone(), expected: answer(files, &sql), sql }
+    }
+}
+
+fn hostile_statements() -> Vec<HostileStatement> {
     let mut statements = Vec::new();
-    for (body, count) in NESTS_OF_VIEWS {
-        let files = file_with_views(body, count);
-        statements.extend([count, count + 1].map(|view| (files.clone(), format!("SELECT a FROM v{view}"))));
+    for (body, refused) in NESTS_OF_SOURCES.into_iter().chain(NESTS_OF_EXPRESSIONS).chain([NEST_BELOW_THE_BOUND]) {
+        let files = file_with_views(body, refused);
+        for view in [refused - 1, refused] {
+            statements.push(HostileStatement::new(&files, format!("SELECT a FROM v{view}")));
+        }
     }
     for (before, behind, times, count) in NESTS_OF_COLUMNS {
-        let files = file_with_columns(before, behind, times, count);
+        let files = file_with_columns(before, behind, times, count + 1);
+        let [taken, refused] =
+            [count, count + 1].map(|column| HostileStatement::new(&files, format!("SELECT c{column} FROM t")));
         let too_deep = "statement nests too deep: the tree holds at most 5000 levels of expressions";
-        assert!(answer(&files, &format!("SELECT b{count} FROM t")).is_ok(), "{before}?{behind}");
-        assert_eq!(answer(&files, &format!("SELECT b{} FROM t", count + 1)), Err(String::from(too_deep)));
-        statements.extend([count, count + 1].map(|column| (files.clone(), format!("SELECT b{column} FROM t"))));
+        assert!(taken.expected.is_ok(), "{before}?{behind}");
+        assert_eq!(refused.expected, Err(String::from(too_deep)));
+        statements.extend([taken, refused]);
     }
     let files = MemoryVfs::new(1, 0);
     connect(&files).run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1)").unwrap();
-    statements.extend(deepest_queries().map(|(query, _)| (files.clone(), query)));
+    statements.extend(deepest_queries().map(|(query, _)| HostileStatement::new(&files, query)));
     statements
 }
 
@@ -168,39 +232,60 @@ fn answer(files: &MemoryVfs, sql: &str) -> Result<Vec<String>, String> {
     connect(files).query(sql, ()).map(shown).map_err(|error| String::from(error.message()))
 }
 
-/// A hostile statement meets the least room where the frames above a compile leave just enough for it to stay in place.
-/// Each answers there, above, and below as on any other thread.
-fn the_deepest_statements_fit_below_every_frame() {
-    let hostile = hostile_statements();
-    let expected: Vec<_> = hostile.iter().map(|(files, sql)| answer(files, sql)).collect();
+/// Each statement answers below frames that take so many bytes as it does elsewhere. One that takes more of the stack
+/// than there is ends the process.
+fn check_answers_below(bytes: usize, statements: &[HostileStatement]) {
+    for HostileStatement { files, sql, expected } in statements {
+        assert_eq!(below_frames(bytes, || answer(files, sql)), *expected, "{sql} below {bytes}");
+    }
+}
 
+/// The bytes of the frames below which a compile on this thread is the last one that stays in place, and those a little
+/// further down below which it starts a thread.
+fn find_last_place() -> (usize, usize) {
+    let connection = Connection::open_in_memory().unwrap();
+    rows(&connection, "SELECT 0");
+    // Each depth is tried once, so its number makes a text that nobody compiled yet.
+    let is_in_place = |bytes: &usize| {
+        let text = format!("SELECT {bytes}");
+        below_frames(*bytes, || threads_started_by(|| drop(connection.prepare(&text).unwrap()))) == 0
+    };
+    let depths: Vec<usize> = (PROGRAM_BYTES..=NEARLY_ALL_BYTES).step_by(8 * 1024).collect();
+    let first_elsewhere = depths.partition_point(is_in_place);
+    (depths[first_elsewhere - 1], depths[first_elsewhere])
+}
+
+/// A hostile statement meets the least room where the frames above a compile leave just enough for it to stay in place.
+fn the_deepest_statements_fit_below_every_frame(hostile: &[HostileStatement]) {
+    let hostile = hostile.to_vec();
     let deep = spawn_with_deep_stack(Builder::new(), move || {
-        let connection = Connection::open_in_memory().unwrap();
-        rows(&connection, "SELECT 0");
-        let mut number = 0;
-        let mut is_in_place = |bytes: usize| {
-            number += 1;
-            let text = format!("SELECT {number}");
-            below_frames(bytes, || threads_started_by(|| drop(connection.prepare(&text).unwrap()))) == 0
-        };
-        let (mut in_place, mut on_a_thread) = (PROGRAM_BYTES, NEARLY_ALL_BYTES);
-        assert!(is_in_place(in_place) && !is_in_place(on_a_thread));
-        while on_a_thread - in_place > 8 * 1024 {
-            let between = in_place + (on_a_thread - in_place) / 2;
-            if is_in_place(between) {
-                in_place = between;
-            } else {
-                on_a_thread = between;
-            }
-        }
+        let (in_place, on_a_thread) = find_last_place();
         // The frames of `answer` need a little too, so its compile is the last one in place a little further up.
         for bytes in [0, PROGRAM_BYTES, in_place - SMALL_STACK, on_a_thread, NEARLY_ALL_BYTES] {
-            for ((files, sql), expected) in hostile.iter().zip(&expected) {
-                assert_eq!(below_frames(bytes, || answer(files, sql)), *expected, "{sql} below {bytes}");
-            }
+            check_answers_below(bytes, &hostile);
         }
     });
     deep.unwrap().join().unwrap();
+}
+
+/// What a closure captures and what it answers are values of the program, which take their bytes of its stack too.
+fn a_large_value_of_the_program_counts(hostile: &[HostileStatement]) {
+    let hostile = hostile.to_vec();
+    // The value also goes through the frames of whoever starts the thread or waits for it.
+    let roomy = Builder::new().stack_size(64 * 1024 * 1024).spawn(move || {
+        let (captured, statements) = ([1u8; LARGE_CAPTURE], hostile.clone());
+        let capturing = spawn_with_deep_stack(Builder::new(), move || {
+            check_answers_below(PROGRAM_BYTES, &statements);
+            black_box(&captured)[0]
+        });
+        assert_eq!(capturing.unwrap().join().unwrap(), 1);
+        let answering = spawn_with_deep_stack(Builder::new(), move || {
+            check_answers_below(PROGRAM_BYTES, &hostile);
+            [1u8; LARGE_ANSWER]
+        });
+        assert_eq!(answering.unwrap().join().unwrap()[0], 1);
+    });
+    roomy.unwrap().join().unwrap();
 }
 
 fn a_thread_is_as_its_builder_says() {

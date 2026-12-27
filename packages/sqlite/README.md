@@ -846,8 +846,10 @@ task runs a statement in between, and one whose task is dropped still runs to it
 - **A thread that `spawn_with_deep_stack` starts needs no other one.** It takes a `std::thread::Builder`, sets the size of
   the stack to 16 MB, of which only what is used takes memory, and gives what `Builder::spawn` gives. Each call measures
   what is left there and works in place where the deepest text fits. The program may have 6 MB of its own frames above a
-  call. With more, a compile starts a thread as elsewhere, so a wrong guess costs time and never safety. The main thread
-  and those of `std::thread::spawn` say nothing of their size, so nothing changes there.
+  call, with what the closure of the thread holds by value. With more, a compile starts a thread as elsewhere, so a wrong
+  guess costs time and never safety. So it does on the whole thread where the answer of the closure takes more than
+  16 kB: answer a large value in a `Box`. The main thread and those of `std::thread::spawn` say nothing of their size, so
+  nothing changes there.
 - **Memory.** A connection keeps its pages up to `Settings::cache_bytes`, and what it compiled up to 16 MB or
   `Settings::cached_statements`. With that it keeps the values of parameters that decided the way to the rows.
 

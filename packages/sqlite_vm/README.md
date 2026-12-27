@@ -547,7 +547,7 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
 - **It reads the schemas again that `forget_schemas` names**, whatever their cookies say. `rename` and `destroy` run
   when the statement around has changed rows of the schema and not set the cookie yet.
 - **It reads a schema at once in `read_schema`**, by statements within the one that changed it, and answers what is
-  wrong with it. `SchemaRead` says whether the statement added rows alone or changed some that were there, which matters
+  wrong with it. `SchemaRowUse` says whether the statement added rows alone or changed some that were there, which matters
   where SQLite turns a setting off as it reads the whole. The statement can be nested in others, whose calls have used a
   part of the stack. A module whose `create` makes tables of its own is called behind the read of the row of its own
   table.
