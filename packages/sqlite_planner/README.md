@@ -260,8 +260,8 @@ the plan for each table that is joined, and of its own in an ON CONFLICT clause,
 together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name
 the whole key that they work with.
 
-An ANALYZE without a name writes every database but the temporary one, and a transaction of the machine writes one such
-database at most. So it fails with `a transaction cannot write several databases` while another one is attached. To name
+An ANALYZE without a name changes every database but the temporary one, and a transaction of the machine changes one
+such database at most. So it fails with `a transaction cannot write several databases` while another one is attached. To name
 one, as in `ANALYZE main`, works.
 
 An automatic index has an entry for each row that the conditions over its table leave, with each column that the

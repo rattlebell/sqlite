@@ -12,6 +12,7 @@ import { formatRow } from './values.mjs';
 // - read and write are transactions of their own.
 // - checkpoint gives the row of PRAGMA wal_checkpoint, and changeMode the journal mode that the database has then.
 // - finish ends the program.
+// - run takes any statements, of a party that works by SQL.
 // - staleOutcome is what a change answers in a transaction that is behind a commit.
 
 export const BUSY = 'busy';
@@ -45,6 +46,7 @@ const createSqlParty = ({ name, staleOutcome, ask, finish }) =>
     write: change,
     checkpoint: (mode) => ask(`PRAGMA wal_checkpoint(${mode});`),
     changeMode: (mode) => ask(`PRAGMA journal_mode = ${mode};`),
+    run: ask,
     finish: finish,
   };
 };
