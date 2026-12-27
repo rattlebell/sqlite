@@ -5,6 +5,14 @@ import {
 // Queries within the expressions of an INSERT, an UPDATE, and a DELETE, on both sides, with the rows of each table
 // behind each change.
 
+const orderByAggregate = (aggregate) => `(SELECT max(o.x) FROM u AS o ORDER BY ${aggregate})`;
+
+// Aggregates over u with one more of them, and with one more in that, in a query that they compute for each row.
+const aggregatesOverAggregates = [
+  `sum(z) FILTER (WHERE ${orderByAggregate('count(DISTINCT u.y)')})`,
+  `sum(z) FILTER (WHERE ${orderByAggregate(`count(DISTINCT ${orderByAggregate('total(DISTINCT u.z)')})`)})`,
+];
+
 // Statements over a table t(a, b, c) with the key a and rows up to 5, which every shape of t takes.
 const listChanges = () =>
 {
@@ -194,6 +202,23 @@ const topics = [
       'UPDATE t SET d = max(z), (b, c) = (SELECT max(z), 1), e = max(z) FROM u',
       'UPDATE t SET (b, c) = (SELECT max(7), 1), d = max(7) FROM u',
     ]),
+  },
+  {
+    // Nobody computes such an ORDER BY. Yet each further value of the row leads SQLite one level deeper into it, where
+    // it finds one more aggregate of the UPDATE to compute.
+    name: 'aggregates within an aggregate in the row of an UPDATE with FROM',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, d, e)', 'INSERT INTO t(a) VALUES (1), (2), (3), (4)',
+      ...queriedTables,
+    ],
+    statements: takeBack(aggregatesOverAggregates.flatMap((aggregate) => [
+      `UPDATE t SET (b) = (SELECT ${aggregate}) FROM u WHERE x = a`,
+      `UPDATE t SET (b, c) = (SELECT ${aggregate}, 1) FROM u WHERE x = a`,
+      `UPDATE t SET (b, c, d) = (SELECT 1, ${aggregate}, 1) FROM u WHERE x = a`,
+      `UPDATE t SET (b, c, d, e) = (SELECT ${aggregate}, 1, ${aggregate}, 1) FROM u WHERE x = a`,
+      `UPDATE t SET (b, c) = (SELECT ${aggregate}, 1), d = ${aggregate} FROM u WHERE x = a`,
+      `UPDATE t SET (b, c) = (SELECT ${aggregate}, 1), (d, e) = (SELECT 1, ${aggregate}) FROM u WHERE x = a`,
+    ])),
   },
   {
     // The clauses of an upsert see the row that is in the way, the new one, and the table with the rows before it.
