@@ -34,6 +34,9 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 - leave the encoding open until the first table (#81)
   - `Pager::create_database` writes no encoding any more. `Pager::update_header` has the header name one, or none, by
     the new `CallerFields::encoding`. The copy of an empty database by `PageCopy` names none either.
+- tell a log that needs write access from a missing file
+  - `PagerError::WalNeedsWrite` holds a `WalObstacle`. It is also the error where the user may not open or create the
+    log or its index, which was `PagerError::Vfs`, and has the failure of the open inside.
 
 ### Features
 

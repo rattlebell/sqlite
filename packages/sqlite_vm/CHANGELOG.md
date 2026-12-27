@@ -117,6 +117,10 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     where it was `SQLITE_CANTOPEN`.
 - use one database in WAL mode from several connections (#84)
   - `ResultCode::BUSY_SNAPSHOT` is the code 517, `SQLITE_BUSY_SNAPSHOT`.
+- tell a log that needs write access from a missing file
+  - A log that is missing in a folder where the user may not create one is 1544, `SQLITE_READONLY_DIRECTORY`, where it
+    was `SQLITE_CANTOPEN`.
+  - `VmError::needs_log_rights` tells whether a log needs write access, whatever the code is.
 - add Bloom filters (#20)
 - find misplaced index entries, pin cursors, and fail by a constraint of no kind (#29)
   - `Instruction::DeleteKey` finds the entry of a row also where a computed column of the index has another value in it

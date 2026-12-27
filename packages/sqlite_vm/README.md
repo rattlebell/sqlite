@@ -144,10 +144,11 @@ The machine:
   whether it is open, as `HostStatement::has_temporary` does within a statement. With `is_query_only` each statement
   that would write fails.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
-  of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: `failure`
-  gives the `CallError` with which the last call failed, whose `message` is the text of SQLite for the person who wrote
-  the statement, and whose `broken_constraint` names the table, the columns, and the index or the CHECK as values. It
-  stays until the next step or reset.
+  of its whole family, 19 there. `VmError::needs_log_rights` tells a write-ahead log that the program may not have from
+  a missing file, which can have the same code. The error itself says what the machine met and names nothing of the
+  database: `failure` gives the `CallError` with which the last call failed, whose `message` is the text of SQLite for
+  the person who wrote the statement, and whose `broken_constraint` names the table, the columns, and the index or the
+  CHECK as values. It stays until the next step or reset.
 
 A database as a whole, for what no program can say:
 

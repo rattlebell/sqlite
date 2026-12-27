@@ -120,9 +120,12 @@ hold a closure and have neither a comparison nor a `Debug`.
   nobody can take the database out of WAL mode meanwhile, and `convert_to` answers `PagerError::Busy` at once where
   another one has it.
 - A pager that only reads can use WAL mode. Where it may write the files of the log, it creates them and recovers the
-  log as any other. Where it may not, it needs that both are there, and is `PagerError::WalNeedsWrite` where somebody
-  has begun the index of the log, but not finished it. It copies nothing and deletes nothing, so the log stays behind
-  it.
+  log as any other. Where it may not, it needs that both are there, and is `PagerError::WalNeedsWrite` otherwise. The
+  `WalObstacle` inside says why: `MissingLog` where there is no log to open, `RefusedFile` where the log or its index
+  cannot be opened, each with the failure of that, and `UnfinishedIndex` where somebody has begun the index, but not
+  finished it. It copies nothing and deletes nothing, so the log stays behind it.
+- A pager that writes is `PagerError::WalNeedsWrite` too where it may write the database, but not have the files of its
+  log. A fault of the device there is `PagerError::Vfs` for both.
 - A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
   is deleted before the first page is written.
 - When the log opens, the end of a journal whose file is still there is made durable, or, where `Synchronous` is `Off`

@@ -13,7 +13,7 @@ use crate::core::hot_journal::{judge_journal, JournalFacts, JournalVerdict, Supe
 use crate::core::journal_format::JournalLayout;
 use crate::core::page_cache::PageImage;
 use crate::core::sync_plan::SyncPlan;
-use crate::error::PagerError;
+use crate::error::{PagerError, WalObstacle};
 use crate::file_lock::{FileLock, LockLevel};
 use crate::journal::{erase_journal, read_super_journal_name, sync_erased_journal, Journal, JournalPlace};
 use crate::pager::WriteIntent;
@@ -242,7 +242,7 @@ impl DatabaseFile {
     pub(crate) fn should_open_log(&mut self) -> Result<bool, VfsError> {
         let file_size = self.file.size()?;
         let has_log = match &self.paths {
-            Some(paths) => has_content(&self.vfs, &paths.wal)?,
+            Some(paths) => has_content_for_anybody(&self.vfs, &paths.wal)?,
             None => false,
         };
         Ok(should_open_log(file_size, &self.read_start()?, has_log))
@@ -250,7 +250,7 @@ impl DatabaseFile {
 
     /// Opens the log, or creates one, under the shared lock, beside others who have it. Where the caller `keeps_lock` it
     /// takes the exclusive lock and has the log for itself, but for a file that can only be read, which cannot take that
-    /// lock.
+    /// lock. It is `PagerError::WalNeedsWrite` where the user may not have the files that this takes.
     pub(crate) fn open_log(&mut self, sync: WalSync, keeps_lock: bool) -> Result<(), PagerError> {
         // A header that names WAL mode asks for a log here too, where none has a place.
         let Some(paths) = self.paths.clone() else { return Err(PagerError::WalNeedsPath) };
@@ -261,14 +261,33 @@ impl DatabaseFile {
         self.require_unmoved()?;
         self.sync_ended_journal(sync)?;
         let memory = if needed_lock == LockLevel::Exclusive {
-            SharedMemory::open_private()
+            Ok(SharedMemory::open_private())
         } else {
-            SharedMemory::open(&self.vfs, &paths.shm, &paths.database)?
+            SharedMemory::open(&self.vfs, &paths.shm, &paths.database)
         };
-        let wal = Wal::open(self.vfs.clone(), &paths.wal, &paths.database, memory)?;
+        let wal = memory
+            .map_err(PagerError::from)
+            .and_then(|memory| Ok(Wal::open(self.vfs.clone(), &paths.wal, &paths.database, memory)?))
+            .map_err(|error| self.explain_refused_log(&paths.wal, error))?;
         let is_journal_end_durable = sync.keeps_order();
         self.log = Some(OpenLog { wal, needed_lock, is_journal_end_durable, due_checkpoint: None });
         Ok(())
+    }
+
+    /// What an `error` says that kept the log at `path` or its index from being opened. A file that the user may not
+    /// have tells of the rights to the database, and any other fault stays as it is.
+    fn explain_refused_log(&self, path: &str, error: PagerError) -> PagerError {
+        let PagerError::Vfs(refused) = error else { return error };
+        if !matches!(refused.kind, VfsErrorKind::PermissionDenied | VfsErrorKind::ReadOnly) {
+            return error;
+        }
+        // SQLite opens the log before the index, so without a log that is what it fails at, whichever failed here.
+        let is_log_missing = self.vfs.exists(path) == Ok(false);
+        PagerError::WalNeedsWrite(if is_log_missing {
+            WalObstacle::MissingLog(refused)
+        } else {
+            WalObstacle::RefusedFile(refused)
+        })
     }
 
     /// Begins a transaction on the open log.
@@ -537,15 +556,8 @@ impl DatabaseFile {
     fn find_super_journal(&self, journal: &mut OpenFile) -> Result<SuperJournal, VfsError> {
         let Some(name) = read_super_journal_name(journal)? else { return Ok(SuperJournal::Unnamed) };
         let Ok(name) = String::from_utf8(name) else { return Ok(SuperJournal::Unreadable) };
-        match has_content(&self.vfs, &name) {
-            Ok(true) => Ok(SuperJournal::Present),
-            Ok(false) => Ok(SuperJournal::Gone),
-            // One that only others may read is there all the same: `unixAccess` of `os_unix.c` does not open it.
-            Err(error) if error.operation == VfsOperation::Open && error.kind == VfsErrorKind::PermissionDenied => {
-                Ok(SuperJournal::Present)
-            }
-            Err(error) => Err(error),
-        }
+        let is_there = has_content_for_anybody(&self.vfs, &name)?;
+        Ok(if is_there { SuperJournal::Present } else { SuperJournal::Gone })
     }
 
     /// Deletes a journal that must never be played back. Where that fails it stays: the next begin judges it alike, and
@@ -603,6 +615,14 @@ fn has_content(vfs: &SharedVfs, path: &str) -> Result<bool, VfsError> {
     match open_existing(vfs, path)? {
         Some(mut file) => Ok(file.size()? > 0),
         None => Ok(false),
+    }
+}
+
+/// The same, but one that only others may read counts as there: `unixAccess` of `os_unix.c` does not open it.
+fn has_content_for_anybody(vfs: &SharedVfs, path: &str) -> Result<bool, VfsError> {
+    match has_content(vfs, path) {
+        Err(error) if error.operation == VfsOperation::Open && error.kind == VfsErrorKind::PermissionDenied => Ok(true),
+        answer => answer,
     }
 }
 
