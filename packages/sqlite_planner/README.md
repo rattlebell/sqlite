@@ -20,18 +20,20 @@ that spares it searches for keys that a table lacks. A query can gather its rows
 DISTINCT. Its expressions can hold further queries: for a value or a row of values, in EXISTS, and behind IN, inside of
 each other and with columns and aggregates of the queries around them. Behind FROM it takes queries, views, and common
 tables, whose rows come one at a time where SQLite does so, and else stand in a table for every read of them. UNION ALL,
-UNION, EXCEPT, and INTERSECT run one query behind the other or merge them in one order. It plans INSERT, UPDATE, and
-DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and RETURNING, with its
-triggers, and with foreign keys and their actions where the connection enforces them. It plans the same three over a
-virtual table, also within the triggers of a stored one, an UPDATE with one table behind FROM, stored or virtual, and an
-INSERT into a view with INSTEAD OF triggers. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and
-EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check. Where a database has
-samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE writes
-`sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which names
-what is missing: a window, a common table that reads itself, and in a change and its triggers, in CREATE TABLE AS
-SELECT, ATTACH, DETACH, and VACUUM INTO every query within an expression and every query, view, common table, or join
-in parentheses behind FROM, then UPDATE and DELETE of a view, several tables or a query behind the FROM of an UPDATE,
-and any FROM of an UPDATE within a trigger.
+UNION, EXCEPT, and INTERSECT run one query behind the other or merge them in one order. A common table can
+[read itself](https://sqlite.org/lang_with.html#recursive_common_table_expressions), at each place where another one can
+stand. Its rows wait in a queue, in the order they came or in that of its ORDER BY, with UNION each row once. It plans
+INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and
+RETURNING, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans the
+same three over a virtual table, also within the triggers of a stored one, an UPDATE with one table behind FROM, stored
+or virtual, and an INSERT into a view with INSTEAD OF triggers. It plans every CREATE, DROP, and ALTER TABLE, REINDEX,
+ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check.
+Where a database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does.
+ANALYZE writes `sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`,
+which names what is missing: a window, and in a change and its triggers, in CREATE TABLE AS SELECT, ATTACH, DETACH, and
+VACUUM INTO every query within an expression and every query, view, common table, or join in parentheses behind FROM,
+then UPDATE and DELETE of a view, several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE
+within a trigger.
 
 ## Example
 
@@ -250,11 +252,14 @@ each term of ORDER BY that names a result with a query, and for each read of a v
 too for each such term behind the first one, but not with DISTINCT. The expressions of all these plans and terms are
 1,000,000 at most, else `TooLarge`. A compound of many queries with EXCEPT, INTERSECT, or different operators merges as
 many times inside of each other, and one that is ordered by a COLLATE counts for 4 levels more, as a query around it. So
-views that each hold such a compound can nest less deep here than in SQLite. The rows that a statement keeps of a query
-behind FROM, in an ephemeral tree of `sqlite_vm`, have no bound, as in SQLite. Generated columns that name each other
-are written anew wherever they are named, and a DEFAULT for each INSERT that leaves its column out and each foreign key
-that sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound. Under REPLACE
-every unique index writes how a row leaves the table: its entries in all the other indexes, the search for each parent
+views that each hold such a compound can nest less deep here than in SQLite. A common table that reads itself counts for
+one level more than its first queries do. So 499 views that each hold one are planned inside of each other, as in
+SQLite. But where each reads the one before in a query that reads the common table too, SQLite takes 998 of them, and
+here 555 of the smallest ones reach the 5,010 levels. The rows that a statement keeps of a query behind FROM, in an
+ephemeral tree of `sqlite_vm`, have no bound, as in SQLite. Generated columns that name each other are written anew
+wherever they are named, and a DEFAULT for each INSERT that leaves its column out and each foreign key that sets it,
+with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound. Under REPLACE every unique
+index writes how a row leaves the table: its entries in all the other indexes, the search for each parent
 and for the children of each key, and the call of each trigger. So the program grows with the square of the number of
 indexes, and with the product of it and the number of keys and triggers. An ON CONFLICT clause with DO UPDATE is written
 once for each unique key that it answers for: the whole update of the other row, with all that this sets off and with
@@ -272,6 +277,12 @@ the whole key that they work with.
 An ANALYZE without a name writes every database but the temporary one, and a transaction of the machine writes one such
 database at most. So it fails with `a transaction cannot write several databases` while another one is attached. To name
 one, as in `ANALYZE main`, works.
+
+A common table that reads itself can go on without an end, as in SQLite, and nothing here tells one that does. What ends
+such a statement is the machine: an interrupt, the progress hook, or `instruction_limit` of `MachineSettings`. The rows
+that wait, and with UNION each row that ever came, stand in ephemeral trees of `sqlite_vm`, so they count into its
+`temporary_limit_bytes`, and past that the statement ends with `database or disk is full`. A recursion whose queue stays
+short never comes to that bound.
 
 An automatic index has an entry for each row that the conditions over its table leave, with each column that the
 statement reads, and it is filled the first time that its loop begins, in a trigger with each run anew. Neither SQLite
@@ -369,6 +380,9 @@ page many times, which is damage, a walk can take very long, as in SQLite.
 - **COLLATE in the ORDER BY of a compound within ON.** As in `ON b IN (SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE
   NOCASE)`, SQLite 3.55.0 merges the two queries by NOCASE there and takes `a` and `A` for the same row, so it loses
   rows. Here UNION, EXCEPT, and INTERSECT compare as they do anywhere else, and the order comes behind them.
+- **A common table on the right side of an outer join.** Where a query of a common table reads that same table there, as
+  in `t LEFT JOIN c ON t.a = c.x` or `t FULL JOIN c ON t.a = c.x` within `c`, SQLite 3.55.0 finds no match any more
+  behind the first row of `t` that has none, and joins each later one with NULL. Here every row of `t` finds its match.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in

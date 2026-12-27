@@ -1,0 +1,207 @@
+#![dialect(Rust)]
+
+//! The rows of a common table that reads itself. `generateWithRecursiveQuery` in `select.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{SortDirection, Value};
+use rattlebell__sqlite_schema::{BoundCollation, OrderedValue};
+use rattlebell__sqlite_vm::{
+    Cursor, Direction, IndexCursor, Instruction, Label, Register, RegisterRange, TableCursor, TreeCursor,
+};
+
+use crate::depth::COMPOUND_LEVELS;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::key_order::key_column;
+use crate::plan::compound::CompoundRows;
+use crate::plan::recursion::RecursionPlan;
+use crate::plan::select::{SelectBody, SelectPlan};
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::DerivedTable;
+use crate::write::select::limit::RowLimit;
+use crate::write::select::sort_key::{SortKey, TermRegisters};
+use crate::write::select::RowDestination;
+
+/// The rows of a common table that did not go out yet.
+#[derive(Debug)]
+pub(crate) struct RowQueue {
+    column_count: usize,
+    rows: QueuedRows,
+    /// All rows that were in it so far, where none may come twice.
+    seen: Option<IndexCursor>,
+}
+
+#[derive(Debug)]
+enum QueuedRows {
+    /// In a table, as they came. `SRT_Fifo` and `SRT_DistFifo`.
+    InTurn(TableCursor),
+    /// In an index, by the terms of ORDER BY. `SRT_Queue` and `SRT_DistQueue`.
+    Sorted(SortedQueue),
+}
+
+/// An entry has the terms, then a number that keeps equal rows in their order, and the row behind them.
+#[derive(Debug)]
+struct SortedQueue {
+    cursor: IndexCursor,
+    /// The registers of an entry on its way into the index.
+    entry: RegisterRange,
+    /// Those of the terms, each with the register of the column that it copies.
+    terms: Vec<(Register, TermRegisters)>,
+    /// Counts the entries, and is one of `entry`.
+    count: Register,
+    /// Those of the row.
+    row: RegisterRange,
+}
+
+impl SortedQueue {
+    /// Where the row begins in an entry.
+    fn row_start(&self) -> usize {
+        self.entry.len().saturating_sub(self.row.len())
+    }
+}
+
+/// The table with the row that went out last, which is the only one that the queries of the common table see of it.
+#[derive(Clone, Copy)]
+struct LastRow {
+    cursor: TableCursor,
+    rowid: Register,
+}
+
+impl RoutineWriter<'_> {
+    /// Gives out the rows of a common table that reads itself, for as long as there is one in the queue.
+    pub(crate) fn emit_recursion(
+        &mut self,
+        recursion: &RecursionPlan,
+        limit: Option<RowLimit>,
+        end: Label,
+        destination: RowDestination<'_>,
+    ) -> Result<(), PlanError> {
+        let (queue, last_row) = self.begin_recursion(recursion)?;
+        self.fill_queue(&recursion.setup, b"SETUP", &queue)?;
+        let Some(step) = &recursion.step else { return Ok(()) };
+        let each_row = self.code.label();
+        self.code.place(each_row);
+        self.emit_queued_row(&queue, last_row, limit, end, destination)?;
+        self.fill_queue(step, b"RECURSIVE STEP", &queue)?;
+        self.code.push(Instruction::Jump { to: each_row });
+        Ok(())
+    }
+
+    /// Puts the rows of some queries into the queue. SQLite takes those of a merge for different ones and asks for none
+    /// of them whether it was there before, though they are not all different behind a last UNION ALL, or where a query
+    /// that reads the table has another collation for them.
+    fn fill_queue(&mut self, query: &SelectPlan, title: &[u8], queue: &RowQueue) -> Result<(), PlanError> {
+        let is_merge = matches!(
+            &query.body,
+            SelectBody::Compound(compound) if matches!(compound.rows, CompoundRows::Merge(_))
+        );
+        let destination = RowDestination::Queue { queue, takes_all: is_merge };
+        self.statement.lines.begin_group(&[title])?;
+        self.within_levels(COMPOUND_LEVELS, |writer| writer.emit_rows(query, destination))?;
+        self.statement.lines.end_group();
+        Ok(())
+    }
+
+    /// Makes an empty queue and the table of the last row. Apart from `emit_recursion`, and so is `emit_queued_row`, so
+    /// that the queries of a recursion have nothing of them below them on the stack.
+    #[inline(never)]
+    fn begin_recursion(&mut self, recursion: &RecursionPlan) -> Result<(RowQueue, LastRow), PlanError> {
+        let column_count = recursion.column_count;
+        let rows = if recursion.order.is_empty() {
+            let cursor = self.open_ephemeral_table(column_count);
+            self.code.push(Instruction::Clear { cursor: cursor.into() });
+            QueuedRows::InTurn(cursor)
+        } else {
+            QueuedRows::Sorted(self.sorted_queue(recursion)?)
+        };
+        let seen = recursion.distinct_by.as_ref().map(|collations| self.open_seen(collations)).transpose()?;
+        let tree = self.code.ephemeral_table();
+        let last_row = LastRow { cursor: self.cursor_on_ephemeral(tree, column_count), rowid: self.code.register() };
+        self.code.push(Instruction::Load { value: Value::Integer(1), into: last_row.rowid.into() });
+        self.queries.last_rows.insert(recursion.table, DerivedTable { tree, column_count, filled_by: None });
+        Ok((RowQueue { column_count, rows, seen }, last_row))
+    }
+
+    fn open_seen(&mut self, collations: &[Arc<BoundCollation>]) -> Result<IndexCursor, PlanError> {
+        let key = collations.iter().map(|collation| key_column(collation, SortDirection::Ascending));
+        let cursor = self.open_ephemeral_index(key.collect::<Result<_, _>>()?, collations.len());
+        self.code.push(Instruction::Clear { cursor: cursor.into() });
+        Ok(cursor)
+    }
+
+    fn sorted_queue(&mut self, recursion: &RecursionPlan) -> Result<SortedQueue, PlanError> {
+        let mut key = SortKey::of(recursion.order.iter().map(|term| &term.order))?;
+        let count_column = key.columns.len();
+        key.add_count();
+        let row_start = key.columns.len();
+        let entry = self.code.registers(row_start.saturating_add(recursion.column_count));
+        let row = entry.part(row_start, recursion.column_count).ok_or(PlanErrorKind::Inconsistent)?;
+        let mut terms = Vec::with_capacity(recursion.order.len());
+        for (term, place) in recursion.order.iter().zip(&key.terms) {
+            let OrderedValue::Result { column, .. } = &term.value else {
+                return Err(PlanErrorKind::Inconsistent.into());
+            };
+            terms.push((register_of(row, column.position())?, place.registers(entry)?));
+        }
+        let count = register_of(entry, count_column)?;
+        let column_count = entry.len();
+        let cursor = self.open_ephemeral_index(key.columns, column_count);
+        self.code.push(Instruction::Clear { cursor: cursor.into() });
+        self.code.push(Instruction::Load { value: Value::Integer(0), into: count.into() });
+        Ok(SortedQueue { cursor, entry, terms, count, row })
+    }
+
+    /// Puts a row into the queue, unless it was there before. With `takes_all` nobody asks for that.
+    pub(crate) fn enqueue(&mut self, queue: &RowQueue, takes_all: bool, values: RegisterRange) {
+        let was_there = self.code.label();
+        if let Some(seen) = queue.seen {
+            if !takes_all {
+                self.jump_if_held(seen, values, was_there);
+            }
+            self.put_entry(seen, values, None);
+        }
+        match &queue.rows {
+            QueuedRows::InTurn(cursor) => self.append_record(*cursor, values, None),
+            QueuedRows::Sorted(sorted) => {
+                self.code.push(Instruction::Copy { from: values, into: sorted.row });
+                for (from, term) in &sorted.terms {
+                    self.code.push(Instruction::Copy { from: (*from).into(), into: term.value.into() });
+                    self.push_null_column(*term);
+                }
+                self.put_entry(sorted.cursor, sorted.entry, None);
+                self.code.push(Instruction::AddTo { register: sorted.count, amount: 1 });
+            }
+        }
+        self.code.place(was_there);
+    }
+
+    /// Takes the next row out of the queue, puts it where the queries of the common table read it, and gives it out,
+    /// unless OFFSET leaves it out.
+    #[inline(never)]
+    fn emit_queued_row(
+        &mut self,
+        queue: &RowQueue,
+        last_row: LastRow,
+        limit: Option<RowLimit>,
+        end: Label,
+        destination: RowDestination<'_>,
+    ) -> Result<(), PlanError> {
+        let (tree, entry, columns): (TreeCursor, Cursor, _) = match &queue.rows {
+            QueuedRows::InTurn(cursor) => ((*cursor).into(), (*cursor).into(), 0..queue.column_count),
+            QueuedRows::Sorted(sorted) => {
+                (sorted.cursor.into(), sorted.cursor.into(), sorted.row_start()..sorted.entry.len())
+            }
+        };
+        self.code.push(Instruction::Rewind { cursor: tree, direction: Direction::Forwards, if_empty: end });
+        let values = self.read_columns(entry, columns)?;
+        self.code.push(Instruction::Delete { cursor: tree, is_counted: false, reported: None });
+        self.put_record(last_row.cursor, last_row.rowid, values, None);
+        let left_out = self.code.label();
+        self.skip_offset(limit, left_out);
+        self.emit_values(values, destination);
+        self.count_row(limit, end);
+        self.code.place(left_out);
+        Ok(())
+    }
+}
