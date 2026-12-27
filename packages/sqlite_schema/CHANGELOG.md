@@ -156,7 +156,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     was `BoundRaise::Error` with a text.
   - `Check::label` is gone. `name` and `condition` say the same, and `BrokenConstraint` of `sqlite_vm` makes the text of
     SQLite of them.
-- let what an authorizer is asked about grow without breaking it
+- let what an authorizer is asked about grow without breaking it (#100)
   - `Action` and `Access` are `#[non_exhaustive]`: a `match` over an `Action` needs an arm for the rest, and an `Access`
     is made by the new `Access::new`.
 
