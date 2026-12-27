@@ -60,3 +60,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - The way out of WAL mode is `ErrorKind::Busy` while another connection is open that has used the database.
   - The code 15, `locking protocol`, is `ErrorKind::Busy`, which was `ErrorKind::Internal`: the others left the call no
     moment for its locks, so try it again later.
+- lock every attached database in one transaction
+  - `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` take the lock of each database, so a lock on a second file can keep other
+    processes out. Both failed while a database was attached.
+  - A transaction still changes one database beside the temporary one. The statement that would change a second one is
+    the new `ErrorKind::SeveralDatabases`, which was `ErrorKind::Failed`, and what a savepoint takes back does not
+    count.
