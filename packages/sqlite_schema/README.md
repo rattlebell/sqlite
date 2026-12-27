@@ -486,10 +486,11 @@ limit. Beside them:
   function of SQLite itself. Without `allows_virtual_tables`, ADD COLUMN with a CHECK is
   `no such table: pragma_quick_check`.
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
-  columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it. Where the collation
-  is in a later query of a UNION ALL behind FROM, nothing compares by it, and it is taken here. SQLite refuses it where
-  its planner makes one query of that and the one around it. It remembers the columns of any other view too. So where the
-  view `v` has a compound that a COLLATE orders, with a LIMIT that reads a common table of its own,
+  columns, but for `table_list`, which counts none. SQLite remembers the columns, so it refuses only the first one and
+  takes those behind it, and `table_list` counts them. Where the collation is in a later query of a UNION ALL behind
+  FROM, nothing compares by it, and it is taken here. SQLite refuses it where its planner makes one query of that and the
+  one around it. It remembers the columns of any other view too. So where the view `v` has a compound that a COLLATE
+  orders, with a LIMIT that reads a common table of its own,
   `INSERT INTO v SELECT 1 UNION SELECT 2` is refused there as here, but no more once another statement found the columns.
 - **Two queries that SQLite refuses once it rewrites their windows** are taken. In
   `SELECT 2, row_number() OVER () FROM t GROUP BY 1` it reads the constant 2 as the number of a result, which is not

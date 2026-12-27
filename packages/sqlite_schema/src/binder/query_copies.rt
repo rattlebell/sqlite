@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 
 use rattlebell__sqlite_syntax::ObjectKind;
 
-use crate::binder::Binder;
+use crate::binder::{Binder, WindowListKey};
 use crate::bound::QueryId;
 
 /// The queries in the parts of a text that SQLite copies for each use, and that are bound anew here: the query of a
-/// common table, the lists of a window that others build on, and the WHERE of an UPDATE or a DELETE of a view.
+/// common table, the lists of a window that others build on, and the WHERE of an UPDATE or a DELETE of a view. SQLite
+/// makes these copies before it knows the views in there, so the queries of a view are others in each. `CopiedList` has
+/// the copies that it makes behind that.
 #[derive(Default)]
 pub(crate) struct QueryCopies {
     /// The queries of each part in their order, as they were for the first use of it, by the place where it begins.
@@ -28,16 +30,26 @@ struct OpenPart {
     query_count: usize,
 }
 
-/// How far `QueryCopies` was at some time.
+/// A list of a window behind WINDOW while it is bound. SQLite copies it for each call that names the window once it
+/// knows the views in there, so that a copy keeps the numbers of all queries.
+pub(crate) struct CopiedList {
+    /// The originals of the queries in it in their order, as they were where it was bound first.
+    originals: Vec<QueryId>,
+    /// How many queries of it came by, without those that a list inside of it knows.
+    query_count: usize,
+}
+
+/// How far the copies of a statement were at some time.
 pub(crate) struct CopiesSoFar {
     part_count: usize,
     /// `OpenPart::query_count` of the innermost part.
     query_count: usize,
+    /// Of each list in `QueryStack::copied_lists` how many originals it had, and its `query_count`.
+    lists: Vec<(usize, usize)>,
 }
 
 impl QueryCopies {
-    /// The query that this one is a copy of, which is itself where the part that it stands in was not used before.
-    pub(crate) fn original_of(&mut self, query: QueryId) -> QueryId {
+    fn original_of(&mut self, query: QueryId) -> QueryId {
         let Some(part) = &mut self.open else {
             return query;
         };
@@ -52,13 +64,7 @@ impl QueryCopies {
         query
     }
 
-    pub(crate) fn so_far(&self) -> CopiesSoFar {
-        let query_count = self.open.as_ref().map_or(0, |part| part.query_count);
-        CopiesSoFar { part_count: self.parts.len(), query_count }
-    }
-
-    /// Forgets the queries since then, none of which is left in the statement. The innermost part is the same again.
-    pub(crate) fn forget_since(&mut self, then: &CopiesSoFar) {
+    fn forget_since(&mut self, then: &CopiesSoFar) {
         for start in self.parts.drain(then.part_count.min(self.parts.len())..) {
             if let Some(first_use) = self.first_uses.get_mut(&start) {
                 first_use.pop();
@@ -70,12 +76,78 @@ impl QueryCopies {
     }
 }
 
+impl CopiedList {
+    /// The original of the next query in it, if it was bound before.
+    fn next_original(&mut self) -> Option<QueryId> {
+        let original = self.originals.get(self.query_count).copied();
+        self.query_count += 1;
+        original
+    }
+}
+
 impl<'a> Binder<'a> {
+    /// The query that this one is a copy of, which is itself where the part that it stands in was not used before.
+    pub(crate) fn original_of(&mut self, query: QueryId) -> QueryId {
+        let mut original = self.queries.copies.original_of(query);
+        // The columns of a view are looked for only once, so the queries on the way there say nothing of the list.
+        if self.queries.is_describing {
+            return original;
+        }
+        let lists = &mut self.queries.copied_lists;
+        let mut unknown_from = lists.len();
+        for (place, list) in lists.iter_mut().enumerate().rev() {
+            if let Some(known) = list.next_original() {
+                original = known;
+                break;
+            }
+            unknown_from = place;
+        }
+        for list in lists.iter_mut().skip(unknown_from) {
+            list.originals.push(original);
+        }
+        original
+    }
+
+    pub(crate) fn copies_so_far(&self) -> CopiesSoFar {
+        let copies = &self.queries.copies;
+        let lists = self.queries.copied_lists.iter();
+        CopiesSoFar {
+            part_count: copies.parts.len(),
+            query_count: copies.open.as_ref().map_or(0, |part| part.query_count),
+            lists: lists.map(|list| (list.originals.len(), list.query_count)).collect(),
+        }
+    }
+
+    /// Forgets the queries since then, none of which is left in the statement. The innermost part and the lists around
+    /// are the same again.
+    pub(crate) fn forget_copies_since(&mut self, then: &CopiesSoFar) {
+        self.queries.copies.forget_since(then);
+        for (list, (original_count, query_count)) in self.queries.copied_lists.iter_mut().zip(&then.lists) {
+            list.originals.truncate(*original_count);
+            list.query_count = *query_count;
+        }
+    }
+
     /// Binds a part of the text that SQLite copies for each use of it, and that begins at `start`.
     pub(crate) fn within_copied_part<T>(&mut self, start: usize, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
         let outer = self.queries.copies.open.replace(OpenPart { start, query_count: 0 });
         let bound = bind(self);
         self.queries.copies.open = outer;
+        bound
+    }
+
+    /// Binds a list of a window behind WINDOW of the innermost query, for one call that names the window.
+    pub(crate) fn within_copied_list<T>(
+        &mut self,
+        list: WindowListKey,
+        bind: impl FnOnce(&mut Binder<'a>) -> T,
+    ) -> T {
+        let originals = self.queries.windows.take_originals(list);
+        self.queries.copied_lists.push(CopiedList { originals, query_count: 0 });
+        let bound = bind(self);
+        if let Some(CopiedList { originals, .. }) = self.queries.copied_lists.pop() {
+            self.queries.windows.keep_originals(list, originals);
+        }
         bound
     }
 
