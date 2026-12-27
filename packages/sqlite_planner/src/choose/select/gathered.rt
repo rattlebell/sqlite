@@ -16,6 +16,7 @@ use crate::expression::computed_row::{places_of_operands, read_from, ExpressionP
 use crate::expression::definition::{columns_within, has_query, is_call_of, is_deterministic, read_source};
 use crate::expression::inner_query::{map_with_queries, QueryMap};
 use crate::expression::mapping::Mapped;
+use crate::expression::shared_row::{element_of_query, rows_of_several_values, SharedRows};
 
 /// Columns of the rows that stand in a row of their own, each of them once.
 pub(crate) struct GatheredColumns {
@@ -44,8 +45,22 @@ pub(crate) struct GatheredRow {
     pub(crate) calls: Vec<GatheredCall>,
     /// The calls that another term of ORDER BY adds when it names a result of this query or of one within it.
     repeated_calls: BTreeMap<(QueryId, ColumnIndex), Vec<GatheredCall>>,
+    /// The copy of a row that is read right now, if it is one.
+    copy: Option<RowCopy>,
+    /// Where in `calls` those stand that were met since a value of a row began, in the copy that several values share.
+    met_calls: Vec<usize>,
     /// How many columns there may be, and how many calls, but for one more. `Limit::Columns`.
     maximum: usize,
+}
+
+/// The copies that SQLite has of a query which gives a row to the SET of a joined UPDATE.
+#[derive(Clone, Copy, std::cmp::PartialEq)]
+pub(crate) enum RowCopy {
+    /// The one that the values read, `pLeft` of a `TK_SELECT_COLUMN`, where there are several.
+    Shared,
+    /// Another one behind the first value, `pRight`, which nobody computes. The functions in it are gathered all the
+    /// same, and its views have new numbers.
+    Unread,
 }
 
 /// The call of a function over the rows.
@@ -58,6 +73,10 @@ pub(crate) struct GatheredCall {
     /// `r` in `HAVING r > 1` could have another value than the result of that name, since nobody knows here that a name
     /// stood there.
     pub(crate) needs_subtype: bool,
+    /// The copy of a row that it stands in, if it does.
+    pub(crate) copy: Option<RowCopy>,
+    /// Whether SQLite holds a call that is written alike for another one. See `GatheredRow::read_within_calls`.
+    is_apart: bool,
 }
 
 impl GatheredColumns {
@@ -130,8 +149,17 @@ impl GatheredRow {
     ) -> GatheredRow {
         let rows = query.sources.iter().map(|source| source.id);
         let columns = GatheredColumns::behind(columns, rows, Vec::new());
-        let (calls, repeated_calls) = (Vec::new(), BTreeMap::new());
-        GatheredRow { query: query.id, columns, functions, first_calls, calls, repeated_calls, maximum }
+        GatheredRow {
+            query: query.id,
+            columns,
+            functions,
+            first_calls,
+            calls: Vec::new(),
+            repeated_calls: BTreeMap::new(),
+            copy: None,
+            met_calls: Vec::new(),
+            maximum,
+        }
     }
 
     /// The expression as it is computed from the row, with what its queries read of that.
@@ -145,6 +173,67 @@ impl GatheredRow {
         self.check_count(self.columns.values.len())?;
         self.check_count(self.calls.len())?;
         Ok(read)
+    }
+
+    /// The results of the query as they are computed from the row. Those that are the values of one row share a copy of
+    /// it, and the first value of the row brings the other one.
+    pub(crate) fn read_results(
+        &mut self,
+        results: &[BoundExpression],
+        place: ExpressionPlace,
+    ) -> Result<Vec<BoundExpression>, PlanError> {
+        let of_several = rows_of_several_values(results);
+        let mut rows = SharedRows::new();
+        // The calls that the last value of each row led to.
+        let mut calls_of_rows = BTreeMap::new();
+        let mut read = Vec::with_capacity(results.len());
+        for result in results {
+            let element = element_of_query(result);
+            let is_shared = element.is_some_and(|(query, _)| of_several.contains(&query));
+            let copy = is_shared.then_some(RowCopy::Shared);
+            read.push(rows.map(result, |result| self.read_copy(result, place, copy))?);
+            let Some((query, place_in_row)) = element else { continue };
+            if let Some(calls) = calls_of_rows.remove(&query) {
+                self.read_within_calls(calls)?;
+            }
+            calls_of_rows.insert(query, std::mem::take(&mut self.met_calls));
+            if place_in_row == 0 {
+                self.read_copy(result, place, Some(RowCopy::Unread))?;
+            }
+        }
+        Ok(read)
+    }
+
+    /// Takes in what stands within calls of a row that several values share. With each further value of the row
+    /// `analyzeAggregate` comes to the row again, and goes on into the calls that it knows by then, one level deeper each
+    /// time. It turns the columns there into those of the gathered row, so that `sqlite3ExprCompare` finds no call behind
+    /// the row alike, and gathers the calls that a query there makes. Nobody reads any of them, but an index has to hold
+    /// the columns to cover the source, and the calls are computed.
+    fn read_within_calls(&mut self, calls: Vec<usize>) -> Result<(), PlanError> {
+        for met_call in calls {
+            let call = self.calls.get_mut(met_call).ok_or(PlanErrorKind::Inconsistent)?;
+            let reads_rows = columns_within(&call.expression).any(|column| self.columns.is_of_rows(column));
+            call.is_apart |= call.copy == Some(RowCopy::Shared) && reads_rows;
+            let expression = call.expression.clone();
+            let places = places_of_operands(&expression, ExpressionPlace::VALUE);
+            for (operand, place) in expression.operands().into_iter().zip(places) {
+                self.read_copy(operand, place, Some(RowCopy::Shared))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `read` for what stands in this copy of a row, if it does in one.
+    fn read_copy(
+        &mut self,
+        result: &BoundExpression,
+        place: ExpressionPlace,
+        copy: Option<RowCopy>,
+    ) -> Result<BoundExpression, PlanError> {
+        self.copy = copy;
+        let read = self.read(result, place);
+        self.copy = None;
+        read
     }
 
     /// ORDER BY as it is computed from the row.
@@ -210,7 +299,7 @@ impl GatheredRow {
         let is_deterministic = is_deterministic(expression);
         let is_same = |call: &GatheredCall| {
             let is_asked_alike = call.needs_subtype == needs_subtype || !is_deterministic;
-            is_asked_alike && call.expression.likeness(expression) == Likeness::Same
+            !call.is_apart && is_asked_alike && call.expression.likeness(expression) == Likeness::Same
         };
         let found = self.calls.iter().position(is_same);
         let place = found.unwrap_or(self.calls.len());
@@ -219,11 +308,18 @@ impl GatheredRow {
         }
         // Each one is compared with all others, so none comes behind the first one too many.
         if found.is_none() && self.check_count(self.calls.len()).is_ok() {
-            self.calls.push(GatheredCall { expression: expression.clone(), needs_subtype });
+            let expression = expression.clone();
+            self.calls.push(GatheredCall { expression, needs_subtype, copy: self.copy, is_apart: false });
+        }
+        if self.copy == Some(RowCopy::Shared) {
+            self.met_calls.push(place);
         }
         // `analyzeAggFuncArgs` turns the columns of the call that it finds here into those of the gathered row, and
-        // leaves all calls alike as they are, so that `sqlite3ExprCompare` tells them apart from then on.
-        let is_first = found.is_none() && columns_within(expression).any(|column| self.columns.is_of_rows(column));
+        // leaves all calls alike as they are, so that `sqlite3ExprCompare` tells them apart from then on. In a copy
+        // that several values share, `analyzeAggregate` turns those of every call as it comes to the second value.
+        let is_first = found.is_none()
+            && self.copy != Some(RowCopy::Shared)
+            && columns_within(expression).any(|column| self.columns.is_of_rows(column));
         let source = if is_first { self.first_calls } else { self.functions };
         read_from(expression, source, ColumnIndex::new(place))
     }
@@ -265,7 +361,8 @@ struct CallsOverQueries {
 impl QueryMap for CallsOverQueries {
     fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
         if self.finds(part) {
-            self.calls.push(GatheredCall { expression: part.clone(), needs_subtype: place.needs_subtype });
+            let (expression, needs_subtype) = (part.clone(), place.needs_subtype);
+            self.calls.push(GatheredCall { expression, needs_subtype, copy: None, is_apart: false });
             return Mapped::Replaced(part.clone());
         }
         Mapped::Kept(places_of_operands(part, place))

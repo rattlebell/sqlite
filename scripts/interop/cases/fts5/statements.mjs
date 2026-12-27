@@ -247,6 +247,14 @@ const topics = [
         (assignments) => `UPDATE ft SET ${assignments} FROM src WHERE target = ft.rowid`,
       ),
       'SELECT rowid, * FROM ft',
+      ...[
+        'a = (SELECT max(n) FROM c), a = (SELECT min(n) FROM c)', '(a, b) = (SELECT max(n), min(n) FROM c)',
+        "(a, b) = (SELECT max(n), min(n) FROM c), a = 'first'", "(a, b) = (SELECT max(n), min(n) FROM c), b = 'second'",
+        "(b, a) = (SELECT 1), a = 'third', b = word",
+      ].flatMap((assignments) => [
+        `WITH c AS (SELECT word AS n FROM src LIMIT 9) UPDATE ft SET ${assignments} FROM src WHERE target = ft.rowid`,
+        'SELECT rowid, * FROM ft',
+      ]),
       "UPDATE src SET word = ft.b, target = ft.rowid FROM ft WHERE id = ft.rowid RETURNING id, word",
       'UPDATE OR REPLACE ft SET rowid = id FROM src WHERE ft.rowid = target AND id = 3',
       ...['SELECT rowid, * FROM ft', 'SELECT * FROM src', command('integrity-check')],

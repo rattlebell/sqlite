@@ -1,21 +1,26 @@
 import { isOfUnneededValue } from '../schema/statement-differences.mjs';
 import {
-  buildCompoundQuery, buildCompoundViews, buildDerivedQuery, buildNamedQuery, buildRecursiveQuery, buildRecursiveViews,
-  buildViewedTables,
+  buildCompoundQuery, buildCompoundViews, buildDerivedQuery, buildNamedQuery, buildNamedQueryWithoutFault,
+  buildRecursiveQuery, buildRecursiveViews, buildViewedTables,
 } from './derived-sources.mjs';
 import { buildJoin } from './joins.mjs';
 import { withReusedSets } from './plan-lines.mjs';
 import {
+  buildChange, buildChangeWithQueries, canGiveRandomRowid, listStoredTables, readTable,
+} from './random-changes.mjs';
+import {
   compareReadBehind, compareStatement, findDifferences, openSamplingSession, withoutPlans,
 } from './sessions.mjs';
 import { statisticsOf } from './sql-parts.mjs';
-import { buildChange, buildStatement, canGiveRandomRowid, readTable } from './statements.mjs';
+import { buildStatement } from './statements.mjs';
 import {
   buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildSampledJoinedTables, buildSampledTable, buildTable,
 } from './tables.mjs';
 import { buildVirtualQuery } from './virtual-sources.mjs';
 
 // Sessions of random queries and changes over tables that stay as they were made.
+
+const isMisusedAggregate = (message) => message.startsWith('misuse of aggregate');
 
 // sqlite3 finds an aggregate of a query around where that has none, and a query of several columns in the place of one
 // value, only once it writes the program for it: never where nobody needs the value, such as behind EXISTS, and else
@@ -25,9 +30,11 @@ const isFoundLate = (failure, statement) =>
 {
   const message = failure?.message ?? '';
 
-  return message.startsWith('misuse of aggregate') ||
+  return isMisusedAggregate(message) ||
     (message.startsWith('sub-select returns') && statement.includes('EXISTS'));
 };
+
+const isFaultOfChange = (message) => isMisusedAggregate(message) || /^\d+ columns assigned 1 values$/u.test(message);
 
 // The common tables of the random statements alone have such names. Within a view the database stands in front.
 const isMissedCommonTable = (message) => /^no such table: (?:main\.)?\w*c\d+$/u.test(message);
@@ -38,7 +45,9 @@ const isMissedCommonTable = (message) => /^no such table: (?:main\.)?\w*c\d+$/u.
 // writes the program, which it does in the order of its plan. And where a statement has another fault beside too many
 // sources, either side can report the one or the other, as the README of sqlite_schema says under "Of two faults in one
 // statement". So it says there of a common table that sqlite3 misses behind a fault in a recursion.
-const adaptFailure = (sqliteFailure, packageFailure) =>
+// A change with several queries can have a misused aggregate beside one of these faults too. And behind any fault in a
+// query that gives several values to SET, sqlite3 says that it gives only one.
+const adaptFailureOf = (statement) => (sqliteFailure, packageFailure) =>
 {
   if (sqliteFailure.stage !== 'preparing' || packageFailure?.stage !== 'preparing')
   {
@@ -47,7 +56,8 @@ const adaptFailure = (sqliteFailure, packageFailure) =>
 
   const messages = [sqliteFailure.message, packageFailure.message];
   const isOtherFault = sqliteFailure.message === 'no query solution' || messages.every(isOfUnneededValue) ||
-    messages.includes('too many CTEs') || isMissedCommonTable(sqliteFailure.message);
+    messages.includes('too many CTEs') || isMissedCommonTable(sqliteFailure.message) ||
+    (isChange(statement) && isFaultOfChange(sqliteFailure.message));
 
   return isOtherFault ? packageFailure : sqliteFailure;
 };
@@ -67,15 +77,20 @@ const canConfuseSets = (statement) =>
 // README tells of it under "Limits".
 const isTooLarge = (failure) => (failure?.message ?? '').startsWith('statement is too large');
 
+const isChange = (statement) => /\b(?:INSERT|UPDATE|DELETE)\b/u.test(statement);
+
 const compareQueryWith = (canHaveOtherSets) => async (session, statement) =>
 {
   const answer = await compareStatement(session, statement, {
-    adaptFailure: adaptFailure,
+    adaptFailure: adaptFailureOf(statement),
     toComparedPlan: canHaveOtherSets(statement) ? withReusedSets : undefined,
   });
   const { failure } = answer.packageAnswer;
 
-  return isFoundLate(failure, statement) || isTooLarge(failure) ? { isTaken: false, differences: [] } : answer;
+  // A change that sqlite3 takes, or that fails there once it runs, leaves other rows and counters behind.
+  return isFoundLate(failure, statement) || isTooLarge(failure)
+    ? { isTaken: false, differences: [], isLast: answer.differences.length > 0 && isChange(statement) }
+    : answer;
 };
 
 const compareQuery = compareQueryWith(canConfuseSets);
@@ -84,9 +99,8 @@ const compareQuery = compareQueryWith(canConfuseSets);
 const compareQueryOfViews = compareQueryWith(() => true);
 
 // The rows of the table are compared behind the change.
-const compareChange = async (session, statement, table) =>
+const compareRowsBehind = async (session, statement, { compared, table }) =>
 {
-  const compared = await compareStatement(session, statement, { adaptFailure: adaptFailure });
   const { isTaken, rows, differences, isLast } = await compareReadBehind(session, {
     statement: statement,
     compared: compared,
@@ -95,12 +109,61 @@ const compareChange = async (session, statement, table) =>
   const canBeRandom = canGiveRandomRowid(table, rows);
 
   // One INSERT can write the highest rowid and go on behind it.
-  if (canBeRandom && statement.startsWith('INSERT'))
+  if (canBeRandom && statement.includes('INSERT'))
   {
     return { isTaken: isTaken, differences: [], isLast: true };
   }
 
   return { isTaken: isTaken, differences: differences, isLast: isLast || canBeRandom };
+};
+
+const compareChange = async (session, statement, table) =>
+{
+  const compared = await compareStatement(session, statement, { adaptFailure: adaptFailureOf(statement) });
+
+  return compareRowsBehind(session, statement, { compared: compared, table: table });
+};
+
+// The same for a change of one of several tables, up to the first that is not the same.
+const compareChangeOfOne = async (session, statement, { tables }) =>
+{
+  let compared = await compareQueryOfViews(session, statement);
+
+  for (const table of listStoredTables(tables))
+  {
+    if (compared.isLast)
+    {
+      break;
+    }
+
+    compared = await compareRowsBehind(session, statement, { compared: compared, table: table });
+  }
+
+  return compared;
+};
+
+const buildTableOfQuery = (random, database, encoding) =>
+{
+  return `CREATE TABLE made AS ${buildNamedQueryWithoutFault(random, database, encoding)}`;
+};
+
+// The new table is compared with its rowids and with the text of its statement, and is gone before the next one.
+const compareTableOfQuery = async (session, statement) =>
+{
+  await compareStatement(session, 'DROP TABLE IF EXISTS made');
+  const compared = await compareQueryOfViews(session, statement);
+
+  if (!compared.isTaken)
+  {
+    return compared;
+  }
+
+  const read = "SELECT sql FROM sqlite_schema WHERE name = 'made'";
+  const named = await compareReadBehind(session, { statement: statement, compared: compared, read: read });
+
+  return named.isLast
+    ? named
+    : compareReadBehind(session, { statement: statement, compared: named, read: 'SELECT rowid, * FROM made' });
 };
 
 // The openDatabase of a kind whose statements come from build, each held to sqlite3 by compare. The statistics that
@@ -147,6 +210,13 @@ export const statementSessionKinds = [
   },
   {
     ...overDatabases,
+    name: 'changes with queries',
+    fewestTaken: 0.3,
+    buildDatabase: buildViewedTables,
+    openDatabase: compareEach(buildChangeWithQueries, compareChangeOfOne),
+  },
+  {
+    ...overDatabases,
     name: 'joins',
     buildDatabase: buildJoinedTables,
     openDatabase: compareEach(buildJoin, compareQuery),
@@ -168,6 +238,13 @@ export const statementSessionKinds = [
     name: 'queries over views and common tables',
     buildDatabase: buildViewedTables,
     openDatabase: compareEach(buildNamedQuery, compareQueryOfViews),
+  },
+  {
+    ...overDatabases,
+    name: 'tables of queries',
+    databaseCount: 40,
+    buildDatabase: buildViewedTables,
+    openDatabase: compareEach(buildTableOfQuery, compareTableOfQuery),
   },
   {
     ...overDatabases,

@@ -4,19 +4,23 @@ import { test } from 'node:test';
 import { encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { buildJoin } from './joins.mjs';
-import { buildStatement, canGiveRandomRowid } from './statements.mjs';
+import { buildViewedTables } from './derived-sources.mjs';
+import { buildChangeWithQueries, canGiveRandomRowid } from './random-changes.mjs';
+import { buildStatement } from './statements.mjs';
 import { buildJoinedTables, buildTable } from './tables.mjs';
 
+// A change with queries is long, so fewer of them do.
 const generators = [
-  { name: 'statements over one table', buildTables: buildTable, build: buildStatement },
-  { name: 'joins', buildTables: buildJoinedTables, build: buildJoin },
+  { name: 'changes with queries', databaseCount: 8, buildTables: buildViewedTables, build: buildChangeWithQueries },
+  { name: 'statements over one table', databaseCount: 50, buildTables: buildTable, build: buildStatement },
+  { name: 'joins', databaseCount: 50, buildTables: buildJoinedTables, build: buildJoin },
 ];
 
-const buildTexts = ({ buildTables, build }, seed, encoding) =>
+const buildTexts = ({ databaseCount, buildTables, build }, seed, encoding) =>
 {
   const random = createRandom(seed);
 
-  return Array.from({ length: 50 }, () =>
+  return Array.from({ length: databaseCount }, () =>
   {
     const tables = buildTables(random, encoding);
 

@@ -5,12 +5,13 @@ import { writeUpserts } from './upserts.mjs';
 // Schemas made from a seed, whose tables have triggers and foreign keys between them, and statements that change their
 // rows. A schema is { tables, views, setup, showsChanges }. A table is { name, isKeyless, hasAlias, keys, reads }:
 // hasAlias tells whether a is the rowid, keys holds each list of columns that a foreign key can point to, and reads the
-// query of all of its rows. A view has the same but reads: only an INSERT goes into it.
+// query of all of its rows. A view has the same but reads.
 //
-// Queries within an expression, and what reads a view, are left to the statements of statements.mjs.
+// What a part of a statement can name beside its own columns is known, { given, read }: given holds the values of the
+// rows around it, such as those of OLD and NEW, and read the tables and views that its queries are over.
 
 // How many rows a connection changes before its triggers rest.
-const MOST_CHANGES = 2000;
+const MOST_CHANGES = 500;
 
 const columnNames = ['a', 'b', 'c', 'd'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'REAL', 'NUMERIC'];
@@ -120,16 +121,55 @@ const writeForeignKey = (random, parent) =>
   ].join('');
 };
 
-// What a statement can name: the values of OLD and NEW within a trigger, and those of the counters.
-const writeGiven = (random, given) =>
+const qualifyNames = (alias) => columnNames.map((column) => `${alias}.${column}`);
+
+// The rows of one table or view, under an alias that no statement has, with a condition over what is known.
+const writeRowsBehind = (random, { given, read }) =>
 {
+  // Few queries hold further ones, so that each comes to an end.
+  const inner = { given: given, read: isPicked(random, 4) ? read : [] };
+
+  return `FROM ${random.pickFrom(read).name} AS q${writeWhere(random, inner, qualifyNames('q'))}`;
+};
+
+const writeSubquery = (random, known) =>
+{
+  const column = `q.${random.pickFrom(columnNames)}`;
+  const result = random.pickFrom([column, 'count(*)', `max(${column})`, `min(${column})`, `total(${column})`]);
+
+  return `(SELECT ${result} ${writeRowsBehind(random, known)})`;
+};
+
+const writeGiven = (random, known) =>
+{
+  const { given, read } = known;
+
+  if (read.length > 0 && isPicked(random, 10))
+  {
+    return writeSubquery(random, known);
+  }
+
   return given.length > 0 && !isPicked(random, 3) ? random.pickFrom(given) : random.pickFrom(values);
 };
 
-const writeCondition = (random, given, names = columnNames) =>
+const writeCondition = (random, known, names = columnNames) =>
 {
   const column = random.pickFrom(names);
-  const value = writeGiven(random, given);
+
+  if (known.read.length > 0 && isPicked(random, 8))
+  {
+    const other = random.pickFrom(names);
+
+    return random.pickFrom([
+      () => `${column} IN (SELECT q.${random.pickFrom(columnNames)} ${writeRowsBehind(random, known)})`,
+      () => `${column} NOT IN (SELECT q.${random.pickFrom(columnNames)} ${writeRowsBehind(random, known)})`,
+      () => `(${column}, ${other}) IN (SELECT q.a, q.b ${writeRowsBehind(random, known)})`,
+      () => `EXISTS (SELECT 1 ${writeRowsBehind(random, known)})`,
+      () => `NOT EXISTS (SELECT 1 ${writeRowsBehind(random, known)})`,
+    ])();
+  }
+
+  const value = writeGiven(random, known);
 
   return random.pickFrom([
     `${column} = ${value}`,
@@ -140,58 +180,86 @@ const writeCondition = (random, given, names = columnNames) =>
   ]);
 };
 
-const writeWhere = (random, given, names = columnNames) =>
+const writeWhere = (random, known, names = columnNames) =>
 {
-  return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, given, names)}`;
+  return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, known, names)}`;
 };
 
-// What a query reads: { from, names }, one table, or where canJoin two that are joined.
-const buildSource = (random, { tables, given, canJoin }) =>
+// known, with the row of a table that the statement changes, for the queries within it.
+const besideRow = (known, table) => ({ ...known, given: [...known.given, ...qualifyNames(table.name)] });
+
+const joinWords = [' JOIN ', ' CROSS JOIN ', ' LEFT JOIN ', ' LEFT JOIN '];
+
+// Two tables or views that are joined, as buildSource gives them.
+const buildJoin = (random, known) =>
 {
-  const [first, second] = [random.pickFrom(tables), random.pickFrom(tables)];
-
-  if (!canJoin || isPicked(random, 2))
-  {
-    return { from: first.name, names: columnNames };
-  }
-
-  const names = ['s', 'o'].flatMap((alias) => columnNames.map((column) => `${alias}.${column}`));
+  const [first, second] = [random.pickFrom(known.read), random.pickFrom(known.read)];
+  const names = ['s', 'o'].flatMap(qualifyNames);
   const equality = `o.${random.pickFrom(columnNames)} = s.${random.pickFrom(columnNames)}`;
-  const condition = maybe(random, 3, () => ` AND ${writeCondition(random, given, names)}`);
-  const join = random.pickFrom([' JOIN ', ' CROSS JOIN ', ' LEFT JOIN ', ' LEFT JOIN ']);
+  const condition = maybe(random, 3, () => ` AND ${writeCondition(random, known, names)}`);
 
-  return { from: `${first.name} AS s${join}${second.name} AS o ON ${equality}${condition}`, names: names };
+  return {
+    from: `${first.name} AS s${random.pickFrom(joinWords)}${second.name} AS o ON ${equality}${condition}`,
+    names: names,
+  };
 };
 
-const writeKeyValue = (random, table, column, given) =>
+// What a query reads: { from, names }, one table or view, or where canJoin two that are joined.
+const buildSource = (random, known, { canJoin }) =>
+{
+  return canJoin && isPicked(random, 2)
+    ? buildJoin(random, known)
+    : { from: random.pickFrom(known.read).name, names: columnNames };
+};
+
+// What stands behind the FROM of an UPDATE, whose names have an alias in front in any case.
+const buildJoinedSource = (random, known) =>
+{
+  const { name } = random.pickFrom(known.read);
+  const nameSource = (from) => ({ from: `${from} AS o`, names: qualifyNames('o') });
+  const where = () => writeWhere(random, known);
+
+  return random.pickFrom([
+    () => nameSource(name),
+    () => nameSource(name),
+    () => buildJoin(random, known),
+    () => nameSource(`(SELECT * FROM ${name}${where()})`),
+    () => nameSource(`(SELECT * FROM ${name}${where()} ORDER BY ${random.pickFrom(columnNames)}, a LIMIT 3)`),
+    () => nameSource(`(SELECT a, max(b) AS b, count(*) AS c, min(d) AS d FROM ${name}${where()} GROUP BY a)`),
+    () => nameSource(`(SELECT a, b, c, d FROM ${name}${where()} UNION SELECT 1, 2, 3, ${writeGiven(random, known)})`),
+    () => nameSource(`(WITH w AS (SELECT * FROM ${name}${where()}) SELECT * FROM w)`),
+  ])();
+};
+
+const writeKeyValue = (random, table, column, known) =>
 {
   // The rowid takes nothing but an integer, which is what most of the values are not.
   return table.hasAlias && column === 'a' && !isPicked(random, 6)
     ? random.pickFrom(['NULL', '1', '2', '3', '4', '5'])
-    : writeGiven(random, given);
+    : writeGiven(random, known);
 };
 
-const writeInsert = (random, { tables, views, given }) =>
+const writeInsert = (random, { tables, views, known }) =>
 {
   const table = random.pickFrom([...tables, ...views]);
   const into = `INSERT${writeAlternative(random, 2)} INTO ${table.name}`;
   const columns = isPicked(random, 4) ? pickSome(random, columnNames) : columnNames;
   const names = `(${columns.join(', ')})`;
-  const upserts = views.includes(table) ? '' : maybe(random, 3, () => writeUpsertsOf(random, table, given));
+  const upserts = views.includes(table) ? '' : maybe(random, 3, () => writeUpsertsOf(random, table, known));
 
   if (isPicked(random, 5))
   {
     const operator = maybe(random, 3, () => random.pickFrom(['UNION ALL', 'UNION', 'EXCEPT', 'INTERSECT']));
     // The others read all rows before the LIMIT, which takes sqlite3 too long for a join on each run of a trigger.
-    const canJoin = given.length === 0 || ['', 'UNION ALL'].includes(operator);
+    const canJoin = known.given.length === 0 || ['', 'UNION ALL'].includes(operator);
     const writeRead = () =>
     {
-      const source = buildSource(random, { tables: tables, given: given, canJoin: canJoin });
+      const source = buildSource(random, known, { canJoin: canJoin });
       const results = columns.map((column) => (isPicked(random, 3)
-        ? writeGiven(random, given)
+        ? writeGiven(random, known)
         : random.pickFrom(source.names.filter((name) => name.endsWith(column)))));
 
-      return `SELECT ${results.join(', ')} FROM ${source.from}${writeWhere(random, given, source.names)}`;
+      return `SELECT ${results.join(', ')} FROM ${source.from}${writeWhere(random, known, source.names)}`;
     };
     const more = operator === '' ? '' : ` ${operator} ${writeRead()}`;
 
@@ -199,89 +267,99 @@ const writeInsert = (random, { tables, views, given }) =>
   }
 
   const rows = Array.from({ length: 1 + random.pickBelow(3) }, () =>
-    `(${columns.map((column) => writeKeyValue(random, table, column, given)).join(', ')})`);
+    `(${columns.map((column) => writeKeyValue(random, table, column, known)).join(', ')})`);
 
   return `${into}${names} VALUES ${rows.join(', ')}${upserts}`;
 };
 
-const writeUpsertsOf = (random, table, given) =>
+const writeUpsertsOf = (random, table, known) =>
 {
-  const known = [...given, ...columnNames.map((column) => `excluded.${column}`)];
+  const updated = { ...known, given: [...known.given, ...qualifyNames('excluded')] };
 
   return writeUpserts(random, {
     targets: table.keys.map((columns) => `(${columns.join(', ')})`),
-    writeAssignments: () => writeAssignments(random, table, known),
-    writeFilter: () => maybe(random, 3, () => ` WHERE ${writeCondition(random, known)}`),
+    writeAssignments: () => writeAssignments(random, table, updated),
+    writeFilter: () => maybe(random, 3, () => ` WHERE ${writeCondition(random, updated)}`),
   });
 };
 
 // names holds what the statement calls the columns of the table by.
-const writeAssignment = (random, table, given, names) =>
+const writeAssignment = (random, table, known, names) =>
 {
   const place = random.pickBelow(columnNames.length);
   const column = columnNames[place];
 
   return `${column} = ${random.pickFrom([
-    () => writeKeyValue(random, table, column, given),
-    () => writeKeyValue(random, table, column, given),
+    () => writeKeyValue(random, table, column, known),
+    () => writeKeyValue(random, table, column, known),
     () => `${names[place]} + 1`,
     () => random.pickFrom(names),
   ])()}`;
 };
 
-const writeAssignments = (random, table, given, names = columnNames) =>
+const writeAssignments = (random, table, known, names = columnNames) =>
 {
-  return Array.from({ length: 1 + random.pickBelow(2) }, () => writeAssignment(random, table, given, names)).join(', ');
+  return Array.from({ length: 1 + random.pickBelow(2) }, () => writeAssignment(random, table, known, names)).join(', ');
 };
 
-const writeUpdate = (random, { tables, given }) =>
+const writeUpdate = (random, { tables, views, known }) =>
 {
-  const table = random.pickFrom(tables);
-  const assignments = writeAssignments(random, table, given);
+  const table = random.pickFrom([...tables, ...views]);
+  const beside = besideRow(known, table);
+  const assignments = writeAssignments(random, table, beside);
 
-  return `UPDATE${writeAlternative(random, 2)} ${table.name} SET ${assignments}${writeWhere(random, given)}`;
+  return `UPDATE${writeAlternative(random, 2)} ${table.name} SET ${assignments}${writeWhere(random, beside)}`;
 };
 
-// Two of the tables, or one that is joined to itself.
-const writeUpdateFrom = (random, { tables }) =>
+// A table or a view joined to others or to itself.
+const writeUpdateFrom = (random, { tables, views, known }) =>
 {
-  const table = random.pickFrom(tables);
-  const [updated, joined] = [table.name, 'o'].map((source) => columnNames.map((column) => `${source}.${column}`));
+  const table = random.pickFrom([...tables, ...views]);
+  const updated = qualifyNames(table.name);
+  const joined = buildJoinedSource(random, known);
+  const beside = { ...known, given: [...known.given, ...joined.names] };
   const update = `UPDATE${writeAlternative(random, 2)} ${table.name}`;
-  const assignments = writeAssignments(random, table, joined, updated);
-  const link = `${random.pickFrom(joined)} = ${random.pickFrom(updated)}`;
-  const condition = maybe(random, 3, () => ` AND ${writeCondition(random, [], [...updated, ...joined])}`);
+  const assignments = writeAssignments(random, table, beside, updated);
+  const link = `${random.pickFrom(joined.names)} = ${random.pickFrom(updated)}`;
+  const condition = maybe(random, 3, () => ` AND ${writeCondition(random, known, [...updated, ...joined.names])}`);
 
-  return `${update} SET ${assignments} FROM ${random.pickFrom(tables).name} AS o WHERE ${link}${condition}`;
+  return `${update} SET ${assignments} FROM ${joined.from} WHERE ${link}${condition}`;
 };
 
-const writeDelete = (random, { tables, given }) =>
+const writeDelete = (random, { tables, views, known }) =>
 {
-  return `DELETE FROM ${random.pickFrom(tables).name} WHERE ${writeCondition(random, given)}`;
+  const table = random.pickFrom([...tables, ...views]);
+
+  return `DELETE FROM ${table.name} WHERE ${writeCondition(random, besideRow(known, table))}`;
 };
 
-const writeRaise = (random, { given }) =>
+const writeRaise = (random, { known }) =>
 {
+  const { given } = known;
   const message = random.pickFrom(["'raised'", `'raised by ' || ${given[0]}`, `${given[0]}`, 'NULL']);
   const raise = random.pickFrom([
     'RAISE(IGNORE)', 'RAISE(IGNORE)', 'RAISE(IGNORE)',
     ...['ABORT', 'FAIL', 'ROLLBACK'].map((action) => `RAISE(${action}, ${message})`),
   ]);
 
-  return `SELECT ${raise} WHERE ${random.pickFrom(given)} IS ${random.pickFrom(values)}`;
+  return `SELECT ${raise} WHERE ${writeCondition(random, known, given)}`;
 };
 
-const steps = repeatByWeight([[4, writeInsert], [3, writeUpdate], [2, writeDelete], [2, writeRaise]]);
+const steps = repeatByWeight([
+  [4, writeInsert], [3, writeUpdate], [1, writeUpdateFrom], [2, writeDelete], [2, writeRaise],
+]);
 
-// A trigger of table, which is a view for INSTEAD OF. tables and views are what its steps change.
-const writeTrigger = (random, { table, time, event, tables, views, name, showsChanges }) =>
+// A trigger of table, which is a view for INSTEAD OF. tables and views are what its steps change, and read is what its
+// queries are over.
+const writeTrigger = (random, { table, time, event, tables, views, read, name, showsChanges }) =>
 {
   const rows = [...(event === 'INSERT' ? [] : ['old']), ...(event === 'DELETE' ? [] : ['new'])];
   const names = table.isKeyless ? columnNames : [...columnNames, 'rowid'];
   const given = rows.flatMap((row) => names.map((column) => `${row}.${column}`));
   const counters = ['total_changes()', 'last_insert_rowid()', ...(showsChanges ? ['changes()'] : [])];
   const of = event === 'UPDATE' ? maybe(random, 3, () => ` OF ${pickSome(random, columnNames).join(', ')}`) : '';
-  const target = { tables: tables, views: views, given: given };
+  const known = { given: given, read: read };
+  const target = { tables: tables, views: views, known: known };
   const notes = isPicked(random, 2)
     ? [`INSERT INTO log(what, a, b) VALUES ('${name}', ${random.pickFrom(given)}, ${random.pickFrom(counters)})`]
     : [];
@@ -290,6 +368,7 @@ const writeTrigger = (random, { table, time, event, tables, views, name, showsCh
     ...(isPicked(random, 2)
       ? [`${random.pickFrom(given)} ${random.pickFrom(['IS NOT', '>', '='])} ${random.pickFrom([...values, ...given])}`]
       : []),
+    ...(isPicked(random, 4) ? [writeCondition(random, known, given)] : []),
     // Triggers that set each other off come to an end by this.
     ...(body.every((step) => step.startsWith('SELECT')) ? [] : [`total_changes() < ${MOST_CHANGES}`]),
   ];
@@ -327,6 +406,7 @@ export const buildProgramSchema = (random) =>
   });
 
   const views = isPicked(random, 2) ? [buildView(random, { name: 'v', tables: tables })] : [];
+  const read = [...tables, ...views];
 
   return {
     tables: tables,
@@ -345,19 +425,22 @@ export const buildProgramSchema = (random) =>
         event: random.pickFrom(events),
         tables: tables,
         views: views,
+        read: read,
         name: `r${i}`,
         showsChanges: showsChanges,
       })),
       // Their steps change no view. A view that sets itself off changes no row, so that no count of them would end it.
-      ...views.flatMap((view) => Array.from({ length: 1 + random.pickBelow(3) }, (_, i) => writeTrigger(random, {
-        table: view,
-        time: 'INSTEAD OF',
-        event: 'INSERT',
-        tables: tables,
-        views: [],
-        name: `i${i}`,
-        showsChanges: showsChanges,
-      }))),
+      ...views.flatMap((view) => [...events, ...events.filter(() => isPicked(random, 2))].map((event, i) =>
+        writeTrigger(random, {
+          table: view,
+          time: 'INSTEAD OF',
+          event: event,
+          tables: tables,
+          views: [],
+          read: read,
+          name: `i${i}`,
+          showsChanges: showsChanges,
+        }))),
     ],
   };
 };
@@ -369,8 +452,6 @@ const settings = [
   'PRAGMA foreign_keys = 1', 'PRAGMA foreign_keys = 1', 'PRAGMA foreign_keys = 0', 'DELETE FROM log',
 ];
 
-// Within a trigger SQLite reads what stands behind the FROM of an UPDATE as a query, which the package does not plan
-// there yet.
 const changes = [writeInsert, writeInsert, writeInsert, writeUpdate, writeUpdate, writeUpdateFrom, writeDelete];
 
 const writeReturning = (random) =>
@@ -387,7 +468,8 @@ export const buildProgramStatement = (random, { tables, views }) =>
     return random.pickFrom(settings);
   }
 
-  const change = random.pickFrom(changes)(random, { tables: tables, views: views, given: [] });
+  const known = { given: [], read: [...tables, ...views] };
+  const change = random.pickFrom(changes)(random, { tables: tables, views: views, known: known });
 
   return `${change}${maybe(random, 3, () => writeReturning(random))}`;
 };

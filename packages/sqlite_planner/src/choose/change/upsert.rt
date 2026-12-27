@@ -3,8 +3,11 @@
 //! The ON CONFLICT clauses of an INSERT: which conflict each is for, and what it does. `upsert.c`, with the part of
 //! `sqlite3GenerateConstraintChecks` in `insert.c` that asks for them.
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_schema::{
-    BoundInsert, BoundTable, BoundUpsert, BoundUpsertUpdate, Index, IndexPosition, RowEffects, SourceId, UniqueKey,
+    BoundAssignment, BoundExpression, BoundInsert, BoundReturning, BoundTable, BoundUpsert, BoundUpsertUpdate, Index,
+    IndexPosition, RowEffects, UniqueKey,
 };
 use rattlebell__sqlite_syntax::ConflictAction;
 use rattlebell__sqlite_vm::ConflictResolution;
@@ -18,23 +21,27 @@ use crate::plan::change::{KeyConflict, UpsertPlan, UpsertPosition};
 /// The clauses of an INSERT, in their order.
 pub(crate) struct ConflictClauses<'q> {
     bound: &'q [BoundUpsert],
-    /// The plans of those that update a row.
-    pub(crate) updates: Vec<UpsertPlan>,
+    /// What updates a row in the place of each `UpsertPosition` that was given out.
+    updates: Vec<&'q BoundUpsertUpdate>,
 }
 
-impl ConflictClauses<'_> {
+impl<'q> ConflictClauses<'q> {
+    pub(crate) fn of(insert: &'q BoundInsert) -> ConflictClauses<'q> {
+        ConflictClauses { bound: &insert.upserts, updates: Vec::new() }
+    }
+
     /// What the clause for an index does, or that for the rowid where `index` is `None`, and `own` where no clause is
-    /// for it.
-    pub(crate) fn conflict_over(&self, index: Option<&Index>, own: ConflictResolution) -> KeyConflict {
-        let place = self.clause_for(index);
-        let Some((place, clause)) = place.and_then(|place| Some((place, self.bound.get(place)?))) else {
+    /// for it. Each answer that is an update stands for a copy of its own.
+    pub(crate) fn conflict_over(&mut self, index: Option<&Index>, own: ConflictResolution) -> KeyConflict {
+        let bound = self.bound;
+        let Some(clause) = self.clause_for(index).and_then(|place| bound.get(place)) else {
             return own.into();
         };
-        if clause.update.is_none() {
+        let Some(update) = &clause.update else {
             return ConflictResolution::Ignore.into();
-        }
-        let updates_before = self.bound.iter().take(place).filter(|clause| clause.update.is_some()).count();
-        KeyConflict::Update(UpsertPosition::new(updates_before))
+        };
+        self.updates.push(update);
+        KeyConflict::Update(UpsertPosition::new(self.updates.len() - 1))
     }
 
     /// The order in which the keys of a new row are looked for.
@@ -78,34 +85,60 @@ impl ConflictClauses<'_> {
 }
 
 impl Chooser<'_> {
-    pub(crate) fn conflict_clauses<'q>(
+    /// The updates that the checks of a new row lead to. SQLite writes the whole of a clause for each of them, with
+    /// RETURNING.
+    pub(crate) fn upserts(
         &mut self,
-        insert: &'q BoundInsert,
-        target: &BoundTable,
-    ) -> Result<ConflictClauses<'q>, PlanError> {
-        let bound = &insert.upserts[..];
-        let updates = bound.iter().filter_map(|clause| clause.update.as_ref());
-        let updates = updates.map(|update| self.upsert(update, insert.source, target)).collect::<Result<_, _>>()?;
-        Ok(ConflictClauses { bound, updates })
+        insert: &BoundInsert,
+        clauses: &ConflictClauses<'_>,
+        target: &Arc<BoundTable>,
+    ) -> Result<Vec<UpsertPlan>, PlanError> {
+        self.known_rows.take_in_table(insert.source, target);
+        let updates = clauses.updates.iter().map(|update| {
+            self.charge(size_of_copy(update, insert.returning.as_ref(), target))?;
+            self.as_unresolved_copy(expressions_of(update), &update.common_tables, |chooser| {
+                chooser.upsert(update, insert, target)
+            })
+        });
+        updates.collect()
     }
 
-    /// `sqlite3UpsertDoUpdate`. `source` is what the update names the row in the table by.
+    /// `sqlite3UpsertDoUpdate`.
     fn upsert(
         &mut self,
         upsert: &BoundUpsertUpdate,
-        source: SourceId,
+        insert: &BoundInsert,
         target: &BoundTable,
     ) -> Result<UpsertPlan, PlanError> {
-        let values = self.computed_values(&upsert.assignments, target)?;
-        let update = self.row_update(ChangedRow {
+        let filter = upsert.filter.as_ref().map(|filter| self.expression(filter)).transpose()?;
+        let mut outcome = self.outcome_of(ChangedRow {
             target,
-            values,
             changed: &upsert.changed,
             conflict: Some(ConflictAction::Abort),
             effects: &upsert.effects,
             replaced: &RowEffects::default(),
         })?;
-        let filter = upsert.filter.as_ref().map(|filter| self.expression(filter)).transpose()?;
-        Ok(UpsertPlan { source, filter, update })
+        let values = self.computed_values(&upsert.assignments, target)?;
+        outcome.effects.returning = self.returned_values(insert.returning.as_ref())?;
+        Ok(UpsertPlan { source: insert.source, filter, update: outcome.with(values) })
     }
+}
+
+/// What the statement has a clause compute.
+fn expressions_of(update: &BoundUpsertUpdate) -> impl Iterator<Item = &BoundExpression> {
+    update.filter.iter().chain(update.assignments.iter().filter_map(BoundAssignment::expression))
+}
+
+/// About how much the plan of a clause holds for each place that it is written for, without its queries, which count
+/// where they are planned. A table can have thousands of unique indexes, each with a check in each copy.
+fn size_of_copy(update: &BoundUpsertUpdate, returning: Option<&BoundReturning>, target: &BoundTable) -> usize {
+    let returned = returning.into_iter().flat_map(|returning| &returning.results);
+    let expressions = expressions_of(update).chain(returned);
+    let RowEffects { triggers, child_keys, parent_keys } = &update.effects;
+    expressions.map(|expression| expression.expressions_outside_queries().count()).sum::<usize>()
+        + target.columns.len()
+        + target.indexes.len()
+        + triggers.len()
+        + child_keys.len()
+        + parent_keys.len()
 }

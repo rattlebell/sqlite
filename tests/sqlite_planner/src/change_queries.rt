@@ -1,0 +1,217 @@
+//! Queries within the expressions of a change, and INSERT with the rows of a query over others: one case of each rule in
+//! each encoding, with what the connection counts, and the bounds of what is written.
+//! `scripts/interop/cases/planner/change-queries.mjs` and `insert-queries.mjs` have the rules themselves.
+
+use sqlite_test_support::corpus::column_names;
+use sqlite_test_support::pages::ENCODINGS;
+use sqlite_vm_tests::support::change_counters;
+
+use super::changes::{check_failure, check_rows, TOO_MANY_EXPRESSIONS};
+use super::support::{empty_connection, joined, FailureStage, PlannedConnection, NOT_NULL};
+
+const ALL: &str = "SELECT a, b, c FROM t NOT INDEXED";
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        check_answers(PlannedConnection::in_memory(encoding));
+        check_copied_operands(PlannedConnection::in_memory(encoding));
+    }
+    check_plans(empty_connection());
+    check_clauses(empty_connection());
+    check_copied_queries(empty_connection());
+}
+
+/// The connection with `u` and a view over it, and an empty table `t`.
+fn with_source(mut connection: PlannedConnection) -> PlannedConnection {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
+        "CREATE TABLE copy(a INTEGER PRIMARY KEY, b, c)",
+        "CREATE TABLE u(x INT, y)",
+        "CREATE VIEW sums AS SELECT x, count(*) AS n, sum(y) AS s FROM u GROUP BY x",
+    ]);
+    connection.rows("INSERT INTO u VALUES (1, 10), (2, 20), (2, 5), (9, 90)");
+    connection
+}
+
+fn check_answers(connection: PlannedConnection) {
+    let mut connection = with_source(connection);
+    // Each row sees those before it.
+    let insert = "INSERT INTO t VALUES \
+        ((SELECT max(x) FROM u), (SELECT n FROM sums WHERE x = 2), EXISTS (SELECT 1 FROM t)), \
+        ((SELECT max(a) FROM t) + 1, 4 IN (SELECT x FROM u), (SELECT count(*) FROM t)) \
+        RETURNING a, b, c, (SELECT count(*) FROM t)";
+    check_rows(&mut connection, insert, &[[9, 2, 0, 1], [10, 0, 0, 2]]);
+    assert_eq!(connection.counters(), change_counters(2, 6, 10));
+
+    check_rows::<3>(&mut connection, "INSERT INTO t SELECT x, n, s FROM sums WHERE x < 9", &[]);
+    assert_eq!(connection.counters(), change_counters(2, 8, 2));
+
+    // One query gives both values.
+    connection.rows("UPDATE t SET (b, c) = (SELECT n, s FROM sums WHERE x = a) WHERE a IN (SELECT x FROM u)");
+    check_rows(&mut connection, ALL, &[[1, 1, 10], [2, 2, 25], [9, 1, 90], [10, 0, 0]]);
+    assert_eq!(connection.counters(), change_counters(3, 11, 2));
+
+    // It sees the rows that changed before.
+    let update = "UPDATE t SET c = (SELECT sum(c) FROM t AS other WHERE other.a <= t.a) \
+        RETURNING a, c, (SELECT sum(c) FROM t)";
+    check_rows(&mut connection, update, &[[1, 10, 125], [2, 35, 135], [9, 135, 180], [10, 180, 360]]);
+
+    // An INSERT gathers the rows of its own table first.
+    connection.rows(
+        "INSERT INTO t SELECT a + 20, b, (SELECT count(*) FROM t) FROM (SELECT * FROM t ORDER BY a DESC LIMIT 2)",
+    );
+    check_rows(&mut connection, "SELECT a, b, c FROM t WHERE a > 20", &[[29, 1, 4], [30, 0, 4]]);
+    assert_eq!(connection.counters(), change_counters(2, 17, 29));
+
+    let delete = "DELETE FROM t WHERE a > (SELECT avg(a) FROM t) RETURNING a, (SELECT max(a) FROM t)";
+    check_rows(&mut connection, delete, &[[29, 30], [30, 10]]);
+    assert_eq!(connection.counters(), change_counters(2, 19, 29));
+
+    connection.rows(
+        "INSERT INTO t SELECT x, 7, 7 FROM sums WHERE 1 ON CONFLICT DO UPDATE \
+         SET b = (SELECT count(*) FROM t) + excluded.b, c = (SELECT max(y) FROM u WHERE x = excluded.a)",
+    );
+    check_rows(&mut connection, ALL, &[[1, 11, 10], [2, 11, 20], [9, 11, 90], [10, 0, 180]]);
+    assert_eq!(connection.counters(), change_counters(3, 22, 29));
+}
+
+/// SQLite copies the first operand of CASE and of BETWEEN and a row before IN, so a query in one runs anew where the rowid
+/// of the only row is asked for once more behind the BEFORE triggers.
+fn check_copied_operands(mut connection: PlannedConnection) {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b)",
+        "CREATE TABLE u(x)",
+        "CREATE TRIGGER filling BEFORE INSERT ON t BEGIN INSERT INTO u VALUES (new.b); END",
+    ]);
+    for key in [
+        "CASE (SELECT count(*) FROM u) WHEN 1 THEN 10 ELSE 20 END",
+        "10 + 10 * ((SELECT max(x) FROM u) BETWEEN 5 AND 9)",
+        "20 - 10 * (((SELECT count(*) FROM u), 1) IN (VALUES (1, 1), (5, 5)))",
+    ] {
+        connection.rows("DELETE FROM t; DELETE FROM u; INSERT INTO u VALUES (1)");
+        check_rows(&mut connection, &format!("INSERT INTO t VALUES ({}, 7) RETURNING a", key), &[[20]]);
+    }
+}
+
+fn check_plans(connection: PlannedConnection) {
+    let mut connection = with_source(connection);
+    let of_view = ["CO-ROUTINE sums", "  SCAN u", "  USE TEMP B-TREE FOR GROUP BY", "SCAN sums"];
+    let within = |line: &str, plan: &[&str]| {
+        let inner = plan.iter().map(|inner| format!("  {}", inner));
+        [line.to_string()].into_iter().chain(inner).collect::<Vec<_>>()
+    };
+    let lines = |plan: &[&str]| plan.iter().map(|line| line.to_string()).collect::<Vec<_>>();
+    for (statement, plan) in [
+        ("INSERT INTO copy SELECT * FROM t", lines(&[])),
+        (
+            "INSERT INTO copy SELECT * FROM (SELECT DISTINCT * FROM t)",
+            lines(&["CO-ROUTINE (subquery-1)", "  SCAN t", "SCAN (subquery-1)"]),
+        ),
+        // A condition that is always true writes nothing, so the line of the loop goes with that of the DISTINCT.
+        (
+            "INSERT INTO copy SELECT DISTINCT q, q, q FROM (SELECT x = y AS q FROM u) WHERE 1 = q AND 3 IS TRUE",
+            lines(&["CO-ROUTINE (subquery-1)", "  SCAN u"]),
+        ),
+        (
+            "INSERT INTO copy SELECT DISTINCT q, q, q FROM (SELECT x = y AS q FROM u) WHERE 1 = q AND 3 IS FALSE",
+            lines(&["CO-ROUTINE (subquery-1)", "  SCAN u", "SCAN (subquery-1)"]),
+        ),
+        ("INSERT INTO copy SELECT x, n, s FROM sums", lines(&of_view)),
+        (
+            "INSERT INTO copy VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE \
+             SET b = (SELECT n FROM sums WHERE x = excluded.a)",
+            within("CORRELATED SCALAR SUBQUERY 1", &of_view),
+        ),
+        (
+            "UPDATE t SET (b, c) = (SELECT n, s FROM sums WHERE x = a) WHERE a IN (SELECT x FROM u)",
+            [
+                lines(&["SEARCH t USING INTEGER PRIMARY KEY (rowid=?)", "LIST SUBQUERY 3", "  SCAN u"]),
+                within("CORRELATED SCALAR SUBQUERY 1", &of_view),
+            ]
+            .concat(),
+        ),
+        (
+            "DELETE FROM t WHERE a > (SELECT avg(a) FROM t) RETURNING (SELECT max(a) FROM t)",
+            lines(&[
+                "SEARCH t USING INTEGER PRIMARY KEY (rowid>?)",
+                "SCALAR SUBQUERY 0",
+                "  SCAN t",
+                "CORRELATED SCALAR SUBQUERY 3",
+                "  SEARCH t",
+            ]),
+        ),
+    ] {
+        assert_eq!(connection.plan_of(statement), plan, "{}", statement);
+    }
+}
+
+/// What each clause leaves of an INSERT and an UPDATE whose third row gets no value from a query, in a transaction and
+/// outside of one. The same for an INSERT whose trigger has that query, where the clause of the statement counts.
+fn check_clauses(mut connection: PlannedConnection) {
+    connection.create(&[
+        "CREATE TABLE s(x)",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL DEFAULT 7)",
+        "CREATE TABLE u(x, y)",
+        "CREATE VIEW ordered AS SELECT * FROM (SELECT * FROM u ORDER BY x)",
+        "CREATE TRIGGER copying AFTER INSERT ON s BEGIN INSERT INTO t SELECT x, y FROM u ORDER BY x; END",
+    ]);
+    connection.rows("INSERT INTO u VALUES (4, 40), (3, NULL), (2, 20), (1, 10)");
+    let kept = [[1, 0], [2, 0], [3, 0], [4, 0]];
+    for (clause, inserted, updated, is_open) in [
+        ("", &[][..], &kept, true),
+        ("OR ABORT", &[], &kept, true),
+        ("OR ROLLBACK", &[], &kept, false),
+        ("OR FAIL", &[[1, 10], [2, 20]], &[[1, 10], [2, 20], [3, 0], [4, 0]], true),
+        ("OR IGNORE", &[[1, 10], [2, 20], [4, 40]], &[[1, 10], [2, 20], [3, 0], [4, 40]], true),
+        ("OR REPLACE", &[[1, 10], [2, 20], [3, 7], [4, 40]], &[[1, 10], [2, 20], [3, 7], [4, 40]], true),
+    ] {
+        let insert = format!("INSERT {} INTO t SELECT * FROM ordered", clause);
+        let update = format!("UPDATE {} t SET b = (SELECT y FROM u WHERE x = a)", clause);
+        let copy = format!("INSERT {} INTO s VALUES (1)", clause);
+        for (filling, statement, rows, copied) in [
+            ("DELETE FROM t", &insert, inserted, 0),
+            ("DELETE FROM t; INSERT INTO t VALUES (1, 0), (2, 0), (3, 0), (4, 0)", &update, &updated[..], 0),
+            ("DELETE FROM t", &copy, inserted, i64::from(!inserted.is_empty())),
+        ] {
+            for begin in ["", "BEGIN"] {
+                connection.rows("DELETE FROM s");
+                connection.rows(filling);
+                connection.rows(begin);
+                if matches!(clause, "OR IGNORE" | "OR REPLACE") {
+                    connection.rows(statement);
+                } else {
+                    check_failure(&mut connection, statement, NOT_NULL, "NOT NULL constraint failed: t.b");
+                }
+                check_rows(&mut connection, "SELECT a, b FROM t NOT INDEXED", rows);
+                check_rows(&mut connection, "SELECT count(*) FROM s", &[[copied]]);
+                let is_open = is_open && !begin.is_empty();
+                assert_eq!(connection.is_in_transaction(), is_open, "{} behind {:?}", statement, begin);
+                if is_open {
+                    connection.rows("COMMIT");
+                }
+            }
+        }
+    }
+}
+
+/// A clause for every key plans its query once for each of them, which counts before the copy is made. It does so too in
+/// the step of a trigger.
+fn check_copied_queries(mut connection: PlannedConnection) {
+    connection.create(&[&format!("CREATE TABLE t({} UNIQUE)", column_names(200).join(" UNIQUE, "))]);
+    let sum = joined(3000, "+", |_| "c1".to_string());
+    let insert = |target: &str| {
+        format!("INSERT INTO t(c0) VALUES (1) ON CONFLICT {} DO UPDATE SET c1 = (SELECT {})", target, sum)
+    };
+    let too_many = (FailureStage::Preparing, TOO_MANY_EXPRESSIONS.to_string());
+    connection.rows(&insert("(c0)"));
+    connection.rows(&insert("(c0)"));
+    assert_eq!(connection.failure(&insert("")), too_many);
+
+    connection.create(&["CREATE TABLE few(x)", "CREATE TABLE many(x)"]);
+    for (table, target) in [("few", "(c0)"), ("many", "")] {
+        let step = insert(target);
+        connection.create(&[&format!("CREATE TRIGGER of_{0} AFTER INSERT ON {0} BEGIN {1}; END", table, step)]);
+    }
+    connection.rows("INSERT INTO few VALUES (1), (2)");
+    assert_eq!(connection.failure("INSERT INTO many VALUES (1)"), too_many);
+}

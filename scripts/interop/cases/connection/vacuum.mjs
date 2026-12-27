@@ -2,7 +2,7 @@ import { checkVacuumCrash, victims } from '../../connection/crashes.mjs';
 import { openVacuumingSession } from '../../connection/sessions.mjs';
 import { compareSideStatements } from '../../connection/side-files.mjs';
 import { formatLayout, plainLayout } from '../../layouts.mjs';
-import { MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { COUNTERS, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // VACUUM as a statement among others: the form that a PRAGMA asks for before, what is refused, what stands behind it,
@@ -17,8 +17,6 @@ const table = [
 const small = ['CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (5, 2), (9, 3)'];
 
 const FORM = ['PRAGMA page_size', 'PRAGMA auto_vacuum', 'PRAGMA freelist_count', 'PRAGMA page_count'];
-
-const COUNTERS = 'SELECT changes(), total_changes(), last_insert_rowid()';
 
 const topics = [
   {

@@ -150,6 +150,25 @@ const topics = [
       'DELETE FROM t WHERE a % 5 = 1',
     ],
   },
+  {
+    name: 'a file that a query names',
+    setup: [
+      'CREATE TABLE names(name)',
+      "INSERT INTO names VALUES ('copy'), ('Another')",
+      'CREATE VIEW ends(ending) AS SELECT max(name) FROM names',
+    ],
+    writeFile: (file) =>
+    {
+      const [name, ending] = file.split('copy');
+
+      return `(WITH w AS (SELECT * FROM ends) SELECT '${name}' || ending || '${ending}' FROM w WHERE ending IN names)`;
+    },
+    statements: [
+      'VACUUM INTO (SELECT 1, 2)',
+      'VACUUM INTO (SELECT nothing FROM names)',
+      'VACUUM INTO (SELECT name FROM names WHERE 0)',
+    ],
+  },
   oldFormatTopic('an index that ascends', [
     'CREATE TABLE t(a UNIQUE, b)',
     'INSERT INTO t(rowid, a, b) VALUES (5, 1, 2), (9, 2, 1)',
@@ -228,14 +247,17 @@ const findFileDifferences = async (session, sqliteFile, packageFile) =>
   });
 };
 
-const compareCopies = async (bench, { statements = [], ...database }, options) =>
+const writeText = (text) => `'${text}'`;
+
+// writeFile gives the expression behind VACUUM INTO for the name of the new file.
+const compareCopies = async (bench, { statements = [], writeFile = writeText, ...database }, options) =>
 {
   const session = await openSession(bench, 'planner');
   await startDatabase(session, { ...options, ...database });
   // Without it sqlite3 leaves what a page held before between its cells, where the package writes zeros.
   await expectAnswer(session.sqlite, 'PRAGMA secure_delete = ON;', '1');
-  const intoStatement = { packageStatement: `VACUUM INTO '${PACKAGE_COPY}'` };
-  const into = await compareStatement(session, `VACUUM INTO '${SQLITE_COPY}'`, intoStatement);
+  const intoStatement = { packageStatement: `VACUUM INTO ${writeFile(PACKAGE_COPY)}` };
+  const into = await compareStatement(session, `VACUUM INTO ${writeFile(SQLITE_COPY)}`, intoStatement);
   const copyDifferences = await findFileDifferences(session, SQLITE_COPY, PACKAGE_COPY);
   const vacuumed = await compareStatement(session, 'VACUUM');
   const differences = [

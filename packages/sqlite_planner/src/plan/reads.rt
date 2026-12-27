@@ -1,106 +1,256 @@
 #![dialect(Rust)]
 
-//! The tables of which a step of a program opens a tree to read alone: that of the rows or one of an index.
+//! The tables of which a query or a step of a program opens a tree to read alone: that of the rows or one of an index.
 //! `readsTable` in `insert.c` looks for each `OP_OpenRead` that a program has so far. What a change opens to write,
 //! such as its target and the indexes of that, does not count.
 
-use rattlebell__sqlite_schema::BoundTable;
+use std::collections::BTreeSet;
 
+use rattlebell__sqlite_schema::{BoundTable, OrderedValue, ResultOrder};
+
+use crate::plan::aggregate::{AggregatePlan, GroupsPlan, StepsPlan};
 use crate::plan::change::{
-    ChangePlan, ChangedRows, DeletePlan, InsertPlan, InsertWork, KeyConflict, RowChecks, RowPass, RowSource, RowUpdate,
-    ToldRows, UpdatedRows, VirtualWork,
+    ChangePlan, ChangedRows, DeletePlan, InsertPlan, InsertWork, KeyConflict, NewKey, NewRowid, NewValue, RowChecks,
+    RowPass, RowSource, RowUpdate, SearchedView, ToldRows, UpdatedRows, ViewRows, ViewWork, VirtualChangePlan,
+    VirtualWork,
 };
+use crate::plan::derived::RowPassage;
+use crate::plan::loops::LoopPlan;
 use crate::plan::row_program::{EffectsPlan, StepPlan};
-use crate::plan::select::SelectPlan;
+use crate::plan::select::{CorePlan, RowsPlan, SelectBody, SelectPlan};
+use crate::plan::statement::PlannedExpression;
 
-impl StepPlan {
-    /// The tables that the step reads, one as often as it is opened.
-    pub(crate) fn read_tables(&self) -> Vec<&BoundTable> {
-        match self {
-            StepPlan::Query(query) => query.tables(),
-            StepPlan::Change(ChangePlan::Insert(insert)) => insert.read_tables(),
-            StepPlan::Change(ChangePlan::PassingInsert(insert)) => insert.source.read_tables().collect(),
-            StepPlan::Change(ChangePlan::Update(update)) => {
-                let mut tables: Vec<&BoundTable> = match &update.rows {
-                    UpdatedRows::Searched(rows) => rows.read_tables().collect(),
-                    UpdatedRows::Joined(query) => query.tables(),
-                };
-                tables.extend(update.update.read_tables());
-                tables
-            }
-            StepPlan::Change(ChangePlan::Delete(DeletePlan::Rows { rows, effects, .. })) => {
-                rows.read_tables().chain(effects.read_tables()).collect()
-            }
-            StepPlan::Change(ChangePlan::Virtual(change)) => match &change.work {
-                VirtualWork::Update { rows: ToldRows::Joined(query), .. } => query.tables(),
-                // A virtual table is opened one way alone, which counts as reading. `OP_VOpen`.
-                VirtualWork::Update { rows: ToldRows::Searched { rows, .. }, .. } | VirtualWork::Delete(rows) => {
-                    rows.loops.tables().collect()
-                }
-            },
-            StepPlan::Change(ChangePlan::Delete(DeletePlan::Clear { .. })) | StepPlan::Nothing => Vec::new(),
-        }
+impl SelectPlan {
+    /// The tables that it reads, also in the queries behind its FROM and in those within its expressions.
+    pub(crate) fn tables(&self) -> Vec<&BoundTable> {
+        PlanParts { tables: Vec::new(), queries: vec![self] }.into_tables()
     }
 }
 
-impl InsertPlan {
-    fn read_tables(&self) -> Vec<&BoundTable> {
-        let (copy, rows) = match &self.work {
+impl StepPlan {
+    /// The tables that the step reads.
+    pub(crate) fn read_tables(&self) -> Vec<&BoundTable> {
+        let mut parts = PlanParts::default();
+        match self {
+            StepPlan::Query(query) => parts.queries.push(query),
+            StepPlan::Change(change) => parts.add_change(change),
+            StepPlan::Nothing => {}
+        }
+        parts.into_tables()
+    }
+}
+
+/// The tables that the queries of an expression read.
+pub(crate) fn tables_within(expression: &PlannedExpression) -> Vec<&BoundTable> {
+    let mut parts = PlanParts::default();
+    parts.add_expressions([expression]);
+    parts.into_tables()
+}
+
+/// What a plan reads itself, and the queries in it that are left to be looked at.
+#[derive(Default)]
+struct PlanParts<'p> {
+    tables: Vec<&'p BoundTable>,
+    /// Those behind a FROM, of a compound, and within expressions.
+    queries: Vec<&'p SelectPlan>,
+}
+
+impl<'p> PlanParts<'p> {
+    /// The tables, with those that the queries read. The clones of a query read what it reads, so one of them is looked
+    /// at: a loop and the check behind it each hold one, and with queries in each other their number would double each
+    /// time.
+    fn into_tables(mut self) -> Vec<&'p BoundTable> {
+        let mut looked_at = BTreeSet::new();
+        while let Some(query) = self.queries.pop() {
+            if looked_at.insert(query.name.own) {
+                self.add_query(query);
+            }
+        }
+        self.tables
+    }
+
+    fn add_query(&mut self, query: &'p SelectPlan) {
+        match &query.body {
+            SelectBody::Core(core) => self.add_core(core),
+            SelectBody::Compound(compound) => self.queries.extend(compound.queries()),
+            SelectBody::Recursion(recursion) => {
+                self.queries.push(&recursion.setup);
+                self.queries.extend(recursion.step.as_deref());
+            }
+            SelectBody::Values { rows, .. } => self.add_expressions(rows.iter().flatten()),
+            SelectBody::Unsolved { .. } => {}
+            SelectBody::Stored(set) => self.tables.push(&set.table),
+        }
+        if let Some(limit) = &query.limit {
+            self.add_expressions(std::iter::once(&limit.count).chain(&limit.offset));
+        }
+    }
+
+    fn add_core(&mut self, core: &'p CorePlan) {
+        for derived in &core.derived {
+            self.queries.extend(derived.passage.query());
+            if let RowPassage::Constants(rows) = &derived.passage {
+                self.add_expressions(rows.iter().flatten());
+            }
+        }
+        match &core.rows {
+            RowsPlan::Loops(loops) => self.add_loops(loops),
+            RowsPlan::Aggregate(group) => self.add_group(group),
+            RowsPlan::Groups(groups) => {
+                let GroupsPlan { group, terms, sorted, .. } = &**groups;
+                self.add_group(group);
+                self.add_expressions(terms.iter().map(|term| &term.expression));
+                self.add_expressions(sorted.iter().flat_map(|sorted| &sorted.columns));
+            }
+            RowsPlan::Count(count) => self.tables.push(&count.table),
+        }
+        self.add_expressions(&core.results);
+        self.add_expressions(core.ordered_by.iter().chain(&core.sorted_by).filter_map(ordering_expression));
+    }
+
+    fn add_group(&mut self, group: &'p AggregatePlan) {
+        self.add_loops(&group.loops);
+        self.add_expressions(&group.bare_columns.values);
+        for call in &group.functions.values {
+            self.add_expressions(call.filter.iter().chain(call.steps.arguments()));
+            if let StepsPlan::ByTerms { terms, .. } = &call.steps {
+                self.add_expressions(terms.iter().map(|term| &term.expression));
+            }
+        }
+        self.add_expressions(&group.having);
+    }
+
+    fn add_loops(&mut self, loops: &'p LoopPlan<SelectPlan>) {
+        self.tables.extend(loops.tables());
+        self.add_queries_of_loops(loops);
+    }
+
+    fn add_queries_of_loops(&mut self, loops: &'p LoopPlan<SelectPlan>) {
+        self.queries.extend(loops.sets().into_iter().map(|set| &set.query));
+        self.add_expressions(loops.expressions());
+    }
+
+    fn add_expressions(&mut self, expressions: impl IntoIterator<Item = &'p PlannedExpression>) {
+        for expression in expressions {
+            self.queries.extend(expression.expressions_outside_queries().filter_map(|(part, _)| part.subquery()));
+        }
+    }
+
+    fn add_change(&mut self, change: &'p ChangePlan) {
+        match change {
+            ChangePlan::Insert(insert) => self.add_insert(insert),
+            ChangePlan::PassingInsert(insert) => {
+                self.queries.extend(insert.source.query());
+                self.add_new_values(Some(&insert.rowid), &insert.columns);
+            }
+            ChangePlan::Update(update) => {
+                match &update.rows {
+                    UpdatedRows::Searched(rows) => self.add_changed_rows(rows),
+                    UpdatedRows::Joined(query) => self.queries.push(query),
+                }
+                self.add_update(&update.update);
+            }
+            ChangePlan::Delete(DeletePlan::Rows { rows, effects, .. }) => {
+                self.add_changed_rows(rows);
+                self.add_effects(effects);
+            }
+            ChangePlan::Delete(DeletePlan::Clear { .. }) => {}
+            ChangePlan::Virtual(change) => self.add_virtual_change(change),
+            ChangePlan::View(change) => match &change.work {
+                ViewWork::Update { rows, values } => {
+                    match rows {
+                        ViewRows::Searched(rows) => self.add_searched_view(rows),
+                        ViewRows::Joined(query) => self.queries.push(query),
+                    }
+                    self.add_expressions(values.computed());
+                }
+                ViewWork::Delete(rows) => self.add_searched_view(rows),
+            },
+        }
+    }
+
+    fn add_searched_view(&mut self, SearchedView { query, rows }: &'p SearchedView) {
+        self.queries.push(query);
+        self.add_queries_of_loops(&rows.loops);
+    }
+
+    fn add_insert(&mut self, insert: &'p InsertPlan) {
+        let (copy, rows) = match &insert.work {
             InsertWork::Copy(copy) => (Some(copy), None),
             InsertWork::Rows { copy_if_empty, rows } => (copy_if_empty.as_ref(), Some(rows)),
         };
-        let mut tables: Vec<&BoundTable> = copy.map(|copy| &*copy.source).into_iter().collect();
-        if let Some(rows) = rows {
-            tables.extend(rows.source.read_tables());
-            tables.extend(rows.effects.read_tables().chain(rows.checks.replaced_reads()));
-            tables.extend(rows.upserts.iter().flat_map(|upsert| upsert.update.read_tables()));
+        self.tables.extend(copy.map(|copy| &*copy.source));
+        let Some(rows) = rows else { return };
+        self.queries.extend(rows.source.query());
+        self.add_new_values(rows.rowid.as_ref(), &rows.columns);
+        self.add_effects(&rows.effects);
+        self.add_replaced(&rows.checks);
+        for upsert in &rows.upserts {
+            self.add_expressions(&upsert.filter);
+            self.add_update(&upsert.update);
         }
-        tables
     }
-}
 
-impl RowSource {
-    fn read_tables(&self) -> impl Iterator<Item = &BoundTable> {
-        let query = match self {
-            RowSource::Single => None,
-            RowSource::Routine(query) | RowSource::Gathered(query) => Some(query),
-        };
-        query.into_iter().flat_map(SelectPlan::tables)
+    fn add_new_values<Own>(&mut self, rowid: Option<&'p NewRowid>, columns: &'p [NewValue<Own>]) {
+        self.add_expressions(rowid.and_then(|rowid| match rowid {
+            NewRowid::Computed(value) => Some(value),
+            NewRowid::Chosen | NewRowid::Null | NewRowid::Given(_) => None,
+        }));
+        self.add_expressions(columns.iter().filter_map(NewValue::computed));
     }
-}
 
-impl ChangedRows {
     /// The loops open the target to write where each row changes in its place, and most often to read where the keys of
     /// all rows are gathered first. `WHERE_ONEPASS_DESIRED` in `where.c`.
-    fn read_tables(&self) -> impl Iterator<Item = &BoundTable> {
-        let reading = match self.pass {
-            RowPass::InPlace | RowPass::Gathered { opens_to_write: true } => None,
-            RowPass::Gathered { opens_to_write: false } => Some(&self.loops),
-        };
-        reading.into_iter().flat_map(|loops| loops.tables())
+    fn add_changed_rows(&mut self, rows: &'p ChangedRows) {
+        match rows.pass {
+            RowPass::InPlace | RowPass::Gathered { opens_to_write: true } => self.add_queries_of_loops(&rows.loops),
+            RowPass::Gathered { opens_to_write: false } => self.add_loops(&rows.loops),
+        }
     }
-}
 
-impl RowUpdate {
-    fn read_tables(&self) -> impl Iterator<Item = &BoundTable> {
-        self.effects.read_tables().chain(self.checks.replaced_reads())
+    fn add_update(&mut self, update: &'p RowUpdate) {
+        self.add_expressions(update.values.computed());
+        self.add_effects(&update.effects);
+        self.add_replaced(&update.checks);
     }
-}
 
-impl<Conflict: Copy + Into<KeyConflict>> RowChecks<Conflict> {
     /// What the removal of a row reads that REPLACE puts another one in the place of.
-    fn replaced_reads(&self) -> impl Iterator<Item = &BoundTable> {
-        let replaced = self.replace_rows().then_some(&self.replaced);
-        replaced.into_iter().flat_map(EffectsPlan::read_tables)
+    fn add_replaced<Conflict: Copy + Into<KeyConflict>>(&mut self, checks: &'p RowChecks<Conflict>) {
+        if checks.replace_rows() {
+            self.add_effects(&checks.replaced);
+        }
     }
-}
 
-impl EffectsPlan {
     /// The parents that a foreign key is looked up in, and the children that a scan goes over: `fkLookupParent` and
     /// `fkScanChildren` in `fkey.c`. What the programs read stands in themselves.
-    fn read_tables(&self) -> impl Iterator<Item = &BoundTable> {
-        let parents = self.child_keys.iter().filter_map(|key| key.parent.as_ref()).map(|parent| &*parent.table);
-        let scans = self.parent_keys.iter().flat_map(|key| key.of_old.iter().chain(&key.of_new));
-        parents.chain(scans.flat_map(|loops| loops.tables()))
+    fn add_effects(&mut self, effects: &'p EffectsPlan) {
+        let parents = effects.child_keys.iter().filter_map(|key| key.parent.as_ref());
+        self.tables.extend(parents.map(|parent| &*parent.table));
+        let scans = effects.parent_keys.iter().flat_map(|key| key.of_old.iter().chain(&key.of_new));
+        self.tables.extend(scans.flat_map(|loops| loops.tables()));
+    }
+
+    /// A virtual table is opened one way alone, which counts as reading. `OP_VOpen`.
+    fn add_virtual_change(&mut self, change: &'p VirtualChangePlan) {
+        match &change.work {
+            VirtualWork::Update { rows: ToldRows::Joined(query), .. } => self.queries.push(query),
+            VirtualWork::Update { rows: ToldRows::Searched { rows, new_key, columns }, .. } => {
+                self.add_loops(&rows.loops);
+                self.add_expressions(match new_key {
+                    NewKey::Rowid(value) => Some(value),
+                    NewKey::Column(_) => None,
+                });
+                self.add_expressions(columns);
+            }
+            VirtualWork::Delete(rows) => self.add_loops(&rows.loops),
+        }
+    }
+}
+
+/// What a term of ORDER BY computes, or `None` where it names a result.
+fn ordering_expression(term: &ResultOrder<SelectPlan>) -> Option<&PlannedExpression> {
+    match &term.value {
+        OrderedValue::Expression(expression) => Some(expression),
+        OrderedValue::Result { .. } => None,
     }
 }

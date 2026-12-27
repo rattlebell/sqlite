@@ -5,7 +5,7 @@ import { expectNoDifferences } from '../../differences.mjs';
 import {
   openSession, openSessionFiles, PACKAGE_DATABASE, startDatabase, toSessionPath,
 } from '../../planner/sessions.mjs';
-import { buildLongText, conflictActions, FAILING, MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { buildLongText, conflictActions, COUNTERS, FAILING, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // Sessions of many statements through a connection, for what a random statement seldom meets: transactions that go on
@@ -337,7 +337,7 @@ const topics = [
       'CREATE INDEX i ON plain(a)',
     ],
     statements: [
-      'SELECT changes(), total_changes(), last_insert_rowid()',
+      COUNTERS,
       "INSERT INTO t(b) VALUES ('x'), ('y')",
       'INSERT INTO t VALUES (100, NULL)',
       'DELETE FROM t WHERE a = 100',

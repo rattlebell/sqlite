@@ -1,5 +1,6 @@
 import { compareSideStatements } from '../../connection/side-files.mjs';
 import { encodings } from '../../layouts.mjs';
+import { COUNTERS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // ATTACH and DETACH: what a name reaches, what is refused, and what the files hold behind it. No transaction here
@@ -16,8 +17,6 @@ const side = {
     'CREATE INDEX i ON u(b)',
   ],
 };
-
-const COUNTERS = 'SELECT changes(), total_changes(), last_insert_rowid()';
 
 const topics = [
   {

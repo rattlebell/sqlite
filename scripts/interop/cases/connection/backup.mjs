@@ -1,5 +1,5 @@
 import { compareSideStatements } from '../../connection/side-files.mjs';
-import { MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { COUNTERS, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // Copies of a whole database among statements: what .backup, .restore, and .open --deserialize of the shell do, by the
@@ -19,8 +19,6 @@ const FORM = [
   ...['page_count', 'page_size', 'freelist_count', 'auto_vacuum', 'encoding', 'schema_version', 'user_version'],
   ...['application_id', 'journal_mode'],
 ].map((name) => `PRAGMA ${name}`);
-
-const COUNTERS = 'SELECT changes(), total_changes(), last_insert_rowid()';
 
 const topics = [
   {

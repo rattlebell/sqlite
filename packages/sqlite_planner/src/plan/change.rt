@@ -23,6 +23,7 @@ pub(crate) enum ChangePlan {
     Update(UpdatePlan),
     Delete(DeletePlan),
     Virtual(VirtualChangePlan),
+    View(ViewChangePlan),
 }
 
 /// `INSERT`
@@ -82,7 +83,7 @@ pub(crate) struct NewRows {
     /// Where each column of the table takes its value from, in their order.
     pub(crate) columns: Vec<NewValue<InsertedColumn>>,
     pub(crate) checks: RowChecks<KeyConflict>,
-    /// The updates that the checks name, in the order of their clauses.
+    /// The updates that the checks lead to, each a plan of its own, in the order in which SQLite writes them.
     pub(crate) upserts: Vec<UpsertPlan>,
     /// What each row sets off.
     pub(crate) effects: EffectsPlan,
@@ -195,11 +196,7 @@ pub(crate) enum UpdatedRows {
 /// changes.
 #[derive(Debug, Clone)]
 pub(crate) struct RowUpdate {
-    /// Where the rowid takes its value from: it is kept where the statement gives none, and in a table WITHOUT ROWID.
-    /// The DEFAULT is that of the column which is another name of it.
-    pub(crate) rowid: NewValue<UpdatedColumn>,
-    /// Where each column of the table takes its value from, in their order.
-    pub(crate) columns: Vec<NewValue<UpdatedColumn>>,
+    pub(crate) values: UpdatedValues,
     /// Whether the statement gives a rowid or a column of the key of a table WITHOUT ROWID, so that the old row goes.
     pub(crate) changes_key: bool,
     /// Whether the old row goes for the sake of a foreign key, with all its entries, before the new one is put in.
@@ -208,6 +205,16 @@ pub(crate) struct RowUpdate {
     pub(crate) checks: RowChecks<ConflictResolution>,
     /// What the change of the row sets off.
     pub(crate) effects: EffectsPlan,
+}
+
+/// Where the values of a row behind an UPDATE come from.
+#[derive(Debug, Clone)]
+pub(crate) struct UpdatedValues {
+    /// Of the rowid. It is kept where the statement gives none, and in a table WITHOUT ROWID. The DEFAULT is that of the
+    /// column which is another name of it.
+    pub(crate) rowid: NewValue<UpdatedColumn>,
+    /// Of each column of the table, in their order. The one that is another name of the rowid has none of its own.
+    pub(crate) columns: Vec<NewValue<UpdatedColumn>>,
 }
 
 /// `ON CONFLICT … DO UPDATE`: the row that is in the way of a new one changes in its place. A clause with DO NOTHING is
@@ -236,6 +243,41 @@ impl DeletePlan {
             DeletePlan::Clear { target } | DeletePlan::Rows { target, .. } => target,
         }
     }
+}
+
+/// An UPDATE or a DELETE of a view, which does nothing but run its INSTEAD OF triggers, the ones before the change, and
+/// RETURNING. An INSERT into one is a `PassingInsertPlan`.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewChangePlan {
+    /// The view as a table that holds its rows.
+    pub(crate) table: Arc<BoundTable>,
+    pub(crate) work: ViewWork,
+    pub(crate) effects: EffectsPlan,
+}
+
+/// Which rows the triggers of a view get.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewWork {
+    /// Those that change, each with a new one of these values.
+    Update { rows: ViewRows, values: UpdatedValues },
+    Delete(SearchedView),
+}
+
+/// Where the rows of an UPDATE of a view come from.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewRows {
+    Searched(SearchedView),
+    /// A query joins the view to what stands behind FROM. It gives the columns of the view and behind them the value of
+    /// each assignment. A row that it gives several times changes as often.
+    Joined(SelectPlan),
+}
+
+/// A query puts the rows of a view for which WHERE holds into a table, and the loops over that ask WHERE once more.
+/// `sqlite3MaterializeView` in `delete.c`.
+#[derive(Debug, Clone)]
+pub(crate) struct SearchedView {
+    pub(crate) query: SelectPlan,
+    pub(crate) rows: ChangedRows,
 }
 
 /// An UPDATE or a DELETE of a virtual table, whose module is told of each row. It checks a row itself, and neither a
@@ -399,14 +441,6 @@ impl NewRows {
     pub(crate) fn upsert(&self, position: UpsertPosition) -> Option<&UpsertPlan> {
         self.upserts.get(position.0)
     }
-
-    /// The update of an upsert for each step that leads to one, which writes the whole of it.
-    pub(crate) fn updating_steps(&self) -> impl Iterator<Item = UpsertPosition> + '_ {
-        self.checks.steps.iter().filter_map(|step| match step.if_taken()? {
-            KeyConflict::Update(position) => Some(position),
-            KeyConflict::Resolve(_) => None,
-        })
-    }
 }
 
 impl<Conflict: Copy> RowCheck<Conflict> {
@@ -430,13 +464,30 @@ impl<Conflict: Copy + Into<KeyConflict>> RowCheck<Conflict> {
     }
 }
 
-impl RowUpdate {
-    /// The values that the statement itself computes for the row.
-    pub(crate) fn computed_values(&self) -> impl Iterator<Item = &PlannedExpression> {
-        [&self.rowid].into_iter().chain(&self.columns).filter_map(|value| match value {
+impl RowSource {
+    /// What gives the rows, or `None` where the only one stands where it goes.
+    pub(crate) fn query(&self) -> Option<&SelectPlan> {
+        match self {
+            RowSource::Single => None,
+            RowSource::Routine(query) | RowSource::Gathered(query) => Some(query),
+        }
+    }
+}
+
+impl<Own> NewValue<Own> {
+    /// What the statement says, if it does.
+    pub(crate) fn computed(&self) -> Option<&PlannedExpression> {
+        match self {
             NewValue::Computed(value) => Some(value),
             NewValue::Null | NewValue::Generated | NewValue::Own(_) => None,
-        })
+        }
+    }
+}
+
+impl UpdatedValues {
+    /// Those that the statement itself computes for the row.
+    pub(crate) fn computed(&self) -> impl Iterator<Item = &PlannedExpression> {
+        [&self.rowid].into_iter().chain(&self.columns).filter_map(NewValue::computed)
     }
 }
 
@@ -444,7 +495,7 @@ impl UpsertPlan {
     /// The expressions of the statement in it, which are written for each constraint that leads to it.
     pub(crate) fn expressions(&self) -> impl Iterator<Item = &PlannedExpression> {
         let returned = self.update.effects.returning.iter().flat_map(|values| values.iter());
-        self.filter.iter().chain(self.update.computed_values()).chain(returned)
+        self.filter.iter().chain(self.update.values.computed()).chain(returned)
     }
 }
 

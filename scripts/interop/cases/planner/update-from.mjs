@@ -1,11 +1,90 @@
-import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack, withCounters } from '../../planner/change-topics.mjs';
 
-// UPDATE with FROM, on both sides: the ways to the joined rows, and the rows of each table behind the change. Left out
-// until the planner plans a query behind FROM: more than one table there, which SQLite reads as such a query.
+// UPDATE with FROM, on both sides: the ways to the joined rows, and the rows of each table behind the change.
+
+const sources = [
+  'CREATE TABLE s(k INT, v, w)', 'CREATE INDEX by_k ON s(k)',
+  "INSERT INTO s VALUES (1, 'one', 5), (2, 'two', 6), (2, 'again', 7), (4, 4.0, 8), (9, 'none', 9), (NULL, 0, 0)",
+  'CREATE TABLE o(k INTEGER PRIMARY KEY, z)', "INSERT INTO o VALUES (1, 'first'), (2, 'second'), (5, 'fifth')",
+  'CREATE VIEW sums AS SELECT k, count(*) AS n, total(w) AS w FROM s GROUP BY k',
+  'CREATE VIEW plain AS SELECT k, v FROM s WHERE k IS NOT NULL',
+];
+
+// What stands behind FROM beside one table, over a table t(a, b, c) with the key a.
+const joinedUpdates = [
+  'UPDATE t SET b = v, c = z FROM s, o WHERE s.k = a AND o.k = a',
+  'UPDATE t SET b = v, c = z FROM s, o WHERE s.k = a AND o.k = s.k RETURNING *',
+  'UPDATE t SET b = v FROM s JOIN o USING (k) WHERE k = a',
+  'UPDATE t SET b = v FROM s NATURAL JOIN o WHERE o.k = a',
+  'UPDATE t SET b = v, c = z FROM s LEFT JOIN o ON o.k = s.k WHERE s.k = a',
+  'UPDATE t SET b = v, c = z FROM s RIGHT JOIN o ON o.k = s.k WHERE o.k = a',
+  'UPDATE t SET b = v, c = z FROM s FULL JOIN o ON o.k = s.k WHERE ifnull(s.k, o.k) = a',
+  'UPDATE t SET b = v, c = z FROM s CROSS JOIN o WHERE s.k = a AND o.k > a',
+  'UPDATE t SET b = x.v || y.v FROM s AS x, s AS y, o WHERE x.k = a AND y.k = x.k AND o.k = y.k',
+  'UPDATE t SET b = other.b, c = z FROM t AS other, o WHERE other.a = t.a + 1 AND o.k = other.a',
+  'UPDATE t SET b = v FROM (s, o) WHERE s.k = a AND o.k = a',
+  'UPDATE t SET b = v FROM (s JOIN o ON s.k = o.k) WHERE s.k = a',
+  'UPDATE t SET b = v FROM s, o',
+  'UPDATE t SET b = v FROM s, o WHERE 0',
+  'UPDATE t SET b = k FROM s, o WHERE s.k = a',
+
+  'UPDATE t SET b = n FROM sums WHERE k = a',
+  'UPDATE t SET b = n, a = a + 10 FROM sums WHERE sums.k = t.a RETURNING a, b, c',
+  'UPDATE t SET b = v FROM plain WHERE k = a',
+  'UPDATE t SET b = n FROM sums AS x WHERE x.k > a',
+  'UPDATE t SET b = n || z FROM sums, o WHERE sums.k = a AND o.k = a',
+  'UPDATE t SET b = n FROM sums WHERE k = a AND n > 1',
+  'UPDATE t SET b = n FROM sums ORDER BY k LIMIT 1',
+
+  'UPDATE t SET b = q.v FROM (SELECT * FROM s) AS q WHERE q.k = a',
+  'UPDATE t SET b = m FROM (SELECT k, max(v) AS m FROM s GROUP BY k) WHERE k = a',
+  'UPDATE t SET b = q.b FROM (SELECT a, b FROM t ORDER BY b DESC) AS q WHERE q.a = t.a + 1',
+  'UPDATE t SET b = q.v FROM (SELECT k, v FROM s ORDER BY w DESC LIMIT 2) AS q WHERE q.k < a',
+  'UPDATE t SET b = q.k FROM (SELECT DISTINCT k FROM s) AS q WHERE q.k IS a',
+  'UPDATE t SET b = q.k FROM (SELECT k FROM s UNION SELECT k FROM o) AS q WHERE q.k = a',
+  'UPDATE t SET b = q.k FROM (SELECT k FROM s UNION ALL SELECT k + 1 FROM o) AS q WHERE q.k = a',
+  'UPDATE t SET b = q.k FROM (SELECT t.a AS k) AS q',
+  "UPDATE t SET b = 'x' FROM (SELECT 1)",
+  "UPDATE t SET b = 'x' FROM (SELECT 1 WHERE 0)",
+  'UPDATE t SET b = column2 FROM (VALUES (1, 5), (2, 6), (2, 7)) WHERE column1 = a',
+  'UPDATE t SET b = value FROM json_each(\'[7,8,9]\') WHERE key = a',
+  'UPDATE t SET b = value FROM s, json_each(\'[7,8,9]\') WHERE key = a AND s.k = a',
+
+  'WITH q(k, v) AS (SELECT k, v FROM s) UPDATE t SET b = v FROM q WHERE k = a',
+  `WITH q AS (SELECT k, max(w) AS m FROM s GROUP BY k)
+    UPDATE t SET b = x.m + y.m FROM q AS x, q AS y WHERE x.k = a AND y.k = 1`,
+  `WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 9)
+    UPDATE t SET b = i, c = 'r' FROM r WHERE i % 5 = a RETURNING *`,
+
+  // Queries around the joined rows.
+  'UPDATE t SET b = (SELECT max(z) FROM o WHERE o.k <= s.k) FROM s WHERE s.k = a',
+  'UPDATE t SET b = (SELECT n FROM sums WHERE sums.k = o.k) FROM s, o WHERE s.k = a AND o.k = a',
+  'UPDATE t SET (b, c) = (SELECT n, w FROM sums WHERE sums.k = s.k) FROM s WHERE s.k = a',
+  'UPDATE t SET b = v FROM s WHERE k = a AND k IN (SELECT k FROM o)',
+  'UPDATE t SET b = v FROM s WHERE k = a AND EXISTS (SELECT 1 FROM o WHERE o.k = s.k AND o.k = t.a)',
+  'UPDATE t SET b = (SELECT count(*) FROM t) FROM s, o WHERE s.k = a AND o.k = a RETURNING b, (SELECT count(*) FROM t)',
+  'UPDATE t SET b = max(n) FROM sums WHERE k = a',
+  'UPDATE t SET b = max(v) FROM s, o WHERE s.k = a AND o.k = a RETURNING *',
+  'UPDATE t SET b = max(v) FROM s, o WHERE s.k = a AND 0 RETURNING *',
+  'UPDATE t SET b = n FROM sums, missing WHERE k = a',
+  'UPDATE t SET b = missing FROM sums, o WHERE sums.k = a',
+];
 
 const writeRepeatedAssignments = (count) => Array.from({ length: count }, (_, i) => `b = w + ${i}`).join(', ');
 
 const topics = [
+  ...[
+    { name: 'a table with a rowid', table: 't(a INTEGER PRIMARY KEY, b, c)' },
+    { name: 'a table with a key beside its rowid', table: 't(a INT PRIMARY KEY, b, c)' },
+    { name: 'a table WITHOUT ROWID', table: 't(a INT, b, c, PRIMARY KEY (a)) WITHOUT ROWID' },
+  ].map(({ name, table }) => ({
+    name: `what stands behind FROM of an UPDATE of ${name}`,
+    setup: [
+      `CREATE TABLE ${table}`, "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z'), (4, 40, NULL)",
+      'CREATE INDEX by_b ON t(b)', ...sources,
+    ],
+    statements: takeBack(joinedUpdates),
+  })),
   {
     name: 'UPDATE FROM over a table with a rowid',
     setup: [
@@ -64,6 +143,8 @@ const topics = [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (2, 2), (5, 5)',
       'CREATE TABLE keyed(a, b, PRIMARY KEY (b, a)) WITHOUT ROWID', 'INSERT INTO keyed VALUES (1, 1), (2, 2), (5, 5)',
       "CREATE TABLE s(k, v)", "INSERT INTO s VALUES (1, 'one'), (2, 'two'), (2, 'last'), (3, 'none')",
+      'CREATE VIEW shown AS SELECT * FROM t',
+      'CREATE TRIGGER updates INSTEAD OF UPDATE ON shown BEGIN UPDATE t SET b = new.b WHERE a = old.a; END',
     ],
     tables: ['t', 'keyed'],
     statements: takeBack([
@@ -75,6 +156,12 @@ const topics = [
       'UPDATE keyed SET a = max(v) FROM s WHERE k = b',
       'UPDATE keyed SET a = count(*) FROM s WHERE k = b AND b = 5 RETURNING *',
       'UPDATE t SET b = max(k) FROM s WHERE max(k) = a',
+      // Aggregates of the joined rows that nobody computes, so they leave the rows as they are.
+      ...['t', 'shown'].flatMap((target) =>
+        ['(SELECT max(s.k) NOT IN ())', '(SELECT 1 OR max(s.k))', '(SELECT 0 AND max(s.k)) IS 0'].flatMap((condition) => [
+          `UPDATE ${target} SET b = v FROM s WHERE k = a AND ${condition}`,
+          `UPDATE ${target} SET b = max(v) FROM s WHERE k = a AND ${condition} RETURNING *`,
+        ])),
     ]),
   },
   {
@@ -180,15 +267,12 @@ const topics = [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)',
       'CREATE TABLE s(k, v)', 'INSERT INTO s VALUES (1, 10), (2, 20), (2, 21)',
     ],
-    statements: [
+    statements: withCounters([
       'UPDATE t SET b = v FROM s WHERE k = a',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'UPDATE t SET a = a + 10 FROM s WHERE k = a RETURNING changes(), total_changes()',
-      'SELECT changes(), total_changes(), last_insert_rowid()',
       'UPDATE t SET b = 0 FROM s WHERE 0',
-      'SELECT changes(), total_changes()',
       'UPDATE t SET b = total_changes() FROM s',
-    ],
+    ]),
   },
   {
     // The query of such an UPDATE has at most 2000 columns: what finds the row, and each assigned value.
@@ -205,6 +289,7 @@ const topics = [
       `UPDATE t SET ${writeRepeatedAssignments(2000)} FROM s WHERE k = a`,
       `UPDATE keyed SET ${writeRepeatedAssignments(1998)} FROM s WHERE k = a`,
       `UPDATE keyed SET ${writeRepeatedAssignments(1999)} FROM s WHERE k = a`,
+      `UPDATE v SET ${writeRepeatedAssignments(1998)} FROM s WHERE k = a RETURNING *`,
       `UPDATE v SET ${writeRepeatedAssignments(1999)} FROM s WHERE k = a`,
       `UPDATE t SET ${writeRepeatedAssignments(1999)}, missing = 1 FROM s`,
       `UPDATE t SET ${writeRepeatedAssignments(2000)} FROM missing`,

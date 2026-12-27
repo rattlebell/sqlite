@@ -1,0 +1,189 @@
+//! UPDATE and DELETE of a view, whose INSTEAD OF triggers do all there is to do: what these see of a row, and what the
+//! connection counts. The answers are those of sqlite3. `scripts/interop/cases/planner/view-changes.mjs` has the rules
+//! themselves.
+
+use rattlebell__sqlite_format::Value;
+use sqlite_test_support::pages::ENCODINGS;
+use sqlite_vm_tests::support::{change_counters, integer, text};
+
+use super::changes::{check_failure, check_rows};
+use super::support::{empty_connection, rows_in, FailureStage, PlannedConnection, ERROR, TRIGGER};
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        check_answers(with_view(PlannedConnection::in_memory(encoding)));
+        check_types(PlannedConnection::in_memory(encoding));
+    }
+    check_returning_alone(empty_connection());
+    check_raise(with_view(empty_connection()));
+    check_refusals(with_view(empty_connection()));
+    check_plans(with_view(empty_connection()));
+}
+
+/// The connection with a table of three rows and a view over it, whose triggers change the table.
+fn with_view(mut connection: PlannedConnection) -> PlannedConnection {
+    connection.create(&[
+        "CREATE TABLE base(a INTEGER PRIMARY KEY, b, c)",
+        "CREATE TABLE log(a, old, new)",
+        "CREATE VIEW v AS SELECT a, b, c, a + b AS d FROM base",
+        "CREATE TRIGGER v_changes INSTEAD OF UPDATE ON v \
+         BEGIN INSERT INTO log VALUES (old.a, old.d, new.d); \
+         UPDATE base SET b = new.b, c = new.c WHERE a = old.a; END",
+        "CREATE TRIGGER v_goes INSTEAD OF DELETE ON v WHEN old.a <> 2 \
+         BEGIN DELETE FROM base WHERE a = old.a; END",
+    ]);
+    connection.rows("INSERT INTO base VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3)");
+    connection
+}
+
+fn check_answers(mut connection: PlannedConnection) {
+    // The view has its rows before the first trigger runs, but a query in a value sees what the triggers did.
+    let update = "UPDATE v SET b = b + (SELECT sum(b) FROM base WHERE base.a <= v.a), d = 0 WHERE d > 11 \
+        RETURNING a, b, d";
+    check_rows(&mut connection, update, &[[2, 50, 0], [3, 120, 0]]);
+    assert_eq!(connection.counters(), change_counters(0, 7, 3));
+    check_rows(&mut connection, "SELECT * FROM log", &[[2, 22, 0], [3, 33, 0]]);
+    check_rows(&mut connection, "SELECT * FROM base", &[[1, 10, 1], [2, 50, 2], [3, 120, 3]]);
+
+    // A row that the join gives twice changes twice, each time from what it was at first.
+    connection.rows("DELETE FROM log");
+    let update = "UPDATE v SET b = x.b, d = x.a FROM base AS x WHERE x.a >= v.a AND v.a > 1 RETURNING a, b, d";
+    check_rows(&mut connection, update, &[[2, 50, 2], [2, 120, 3], [3, 120, 3]]);
+    check_rows(&mut connection, "SELECT * FROM log", &[[2, 52, 2], [2, 52, 3], [3, 123, 3]]);
+    check_rows(&mut connection, "SELECT * FROM base", &[[1, 10, 1], [2, 120, 2], [3, 120, 3]]);
+
+    // RETURNING gives a row also where no trigger takes it out.
+    let delete = "DELETE FROM v WHERE b > 0 AND a > (SELECT min(a) FROM v) RETURNING a, b, d";
+    check_rows(&mut connection, delete, &[[2, 120, 122], [3, 120, 123]]);
+    assert_eq!(connection.counters().changes, 0);
+    check_rows(&mut connection, "SELECT a FROM base", &[[1], [2]]);
+}
+
+/// A new row is converted to the types of the view. An integer in a column of reals is read as a real, but it stays one
+/// within `coalesce()`.
+fn check_types(mut connection: PlannedConnection) {
+    let encoding = connection.encoding();
+    connection.create(&[
+        "CREATE TABLE t(a INT, b TEXT, c REAL)",
+        "CREATE TABLE log(old, new)",
+        "CREATE VIEW v AS SELECT a, b, c, c AS kept, a || '' AS d FROM t",
+        "CREATE TRIGGER x INSTEAD OF UPDATE ON v BEGIN INSERT INTO log VALUES \
+         (typeof(old.a) || old.c || typeof(old.d), \
+          typeof(new.a) || typeof(new.b) || new.c || new.kept || typeof(new.d)); END",
+    ]);
+    connection.rows("INSERT INTO t VALUES (1, 2, 3)");
+    let expected = rows_in(vec![vec![text("integer3.0text"), text("integertext7.03.0integer")]], encoding);
+    for from in ["", " FROM (SELECT 1)"] {
+        connection.rows(&format!("UPDATE v SET a = '5', b = 6, c = 7, d = 8{}", from));
+        assert_eq!(connection.rows("SELECT * FROM log"), expected, "{}", from);
+        let returned = connection.rows(&format!("UPDATE v SET c = '7'{} RETURNING c, typeof(kept)", from));
+        assert_eq!(returned, rows_in(vec![vec![Value::Real(7.0), text("real")]], encoding), "{}", from);
+        let returned = connection.rows(&format!("UPDATE v SET c = 4{} RETURNING coalesce(c, 7), c", from));
+        assert_eq!(returned, [[integer(4), Value::Real(4.0)]], "{}", from);
+        connection.rows("DELETE FROM log");
+    }
+}
+
+/// RETURNING is a trigger for SQLite, so any other one of the view is enough beside it, and then nothing is converted. A
+/// program can change the same view by the same event, whose values are computed for nobody.
+fn check_returning_alone(mut connection: PlannedConnection) {
+    connection.create(&[
+        "CREATE TABLE t(a, b, c)",
+        "CREATE VIEW v(a, b, c) AS SELECT a, CAST(b AS TEXT), c FROM t",
+        "CREATE TRIGGER of_a INSTEAD OF UPDATE OF a ON v \
+         BEGIN UPDATE v SET b = abs(-9223372036854775807 - new.c); END",
+        "CREATE VIEW w AS SELECT a FROM t",
+        "CREATE TRIGGER w_goes INSTEAD OF DELETE ON w BEGIN UPDATE v SET b = 1; END",
+    ]);
+    connection.rows("INSERT INTO t VALUES (1, 2, 0)");
+    let refused = |view: &str| (FailureStage::Preparing, format!("cannot modify {} because it is a view", view));
+    for (change, returned) in [
+        ("UPDATE v SET b = 5", vec![integer(1), integer(5), integer(0)]),
+        ("UPDATE v SET a = 7, b = 5", vec![integer(7), text("5"), integer(0)]),
+        ("DELETE FROM v", vec![integer(1), text("2"), integer(0)]),
+        ("INSERT INTO v VALUES (3, 4, 5)", vec![integer(3), integer(4), integer(5)]),
+    ] {
+        assert_eq!(connection.failure(change), refused("v"), "{}", change);
+        assert_eq!(connection.rows(&format!("{} RETURNING *", change)), [returned], "{}", change);
+    }
+    check_failure(&mut connection, "UPDATE v SET a = 7, c = 1 RETURNING *", ERROR, "integer overflow");
+    // The RETURNING of another view or of another event is no trigger there.
+    assert_eq!(connection.failure("DELETE FROM w RETURNING *"), refused("v"));
+}
+
+/// `RAISE(IGNORE)` goes on with the next row, and no RETURNING sees the one before.
+fn check_raise(mut connection: PlannedConnection) {
+    connection.create(&[
+        "CREATE TRIGGER v_raises INSTEAD OF UPDATE ON v WHEN new.c < 0 \
+         BEGIN SELECT CASE new.c WHEN -1 THEN RAISE(IGNORE) WHEN -2 THEN RAISE(FAIL, 'fails') \
+         ELSE RAISE(ABORT, 'ends') END; END",
+    ]);
+    let update = |failing: i64| {
+        format!("UPDATE v SET b = 0, c = CASE a WHEN 1 THEN 5 WHEN 2 THEN {} ELSE 6 END RETURNING a, c", failing)
+    };
+    check_rows(&mut connection, &update(-1), &[[1, 5], [3, 6]]);
+    check_rows(&mut connection, "SELECT a, c FROM base", &[[1, 5], [2, 2], [3, 6]]);
+    connection.rows("UPDATE base SET c = a");
+    check_failure(&mut connection, &update(-2), TRIGGER, "fails");
+    check_rows(&mut connection, "SELECT a, c FROM base", &[[1, 5], [2, 2], [3, 3]]);
+    connection.rows("UPDATE base SET c = a");
+    check_failure(&mut connection, &update(-3), TRIGGER, "ends");
+    check_rows(&mut connection, "SELECT a, c FROM base", &[[1, 1], [2, 2], [3, 3]]);
+}
+
+fn check_refusals(mut connection: PlannedConnection) {
+    connection.create(&["CREATE VIEW bare AS SELECT a FROM base"]);
+    for (statement, message) in [
+        ("UPDATE bare SET a = 1", "cannot modify bare because it is a view"),
+        ("DELETE FROM bare", "cannot modify bare because it is a view"),
+        ("UPDATE v SET missing = 1", "no such column: missing"),
+        ("DELETE FROM v WHERE missing", "no such column: missing"),
+    ] {
+        assert_eq!(connection.failure(statement), (FailureStage::Preparing, message.to_string()), "{}", statement);
+    }
+}
+
+/// The view is read once with the condition, and the rows of that are looked through with the condition again.
+fn check_plans(connection: PlannedConnection) {
+    for (statement, plan) in [
+        ("DELETE FROM v WHERE d = 1", &["CO-ROUTINE v", "  SCAN base", "SCAN v", "SCAN v"][..]),
+        (
+            "UPDATE v SET b = 1 WHERE a IN (SELECT c FROM base)",
+            &[
+                "CO-ROUTINE v",
+                "  SCAN base",
+                "SCAN v",
+                "LIST SUBQUERY 3",
+                "  SCAN base",
+                "  CREATE BLOOM FILTER",
+                "SCAN v",
+                "REUSE LIST SUBQUERY 3",
+            ],
+        ),
+        (
+            "UPDATE v SET b = x.b FROM base AS x WHERE x.a = v.a",
+            &["MATERIALIZE v", "  SCAN base", "SCAN v", "SEARCH x USING INTEGER PRIMARY KEY (rowid=?)"],
+        ),
+        // The copy of the condition in the query of the view reads the common table once, and nobody knows then that the
+        // condition itself will read it too.
+        (
+            "WITH q(e) AS (SELECT b FROM base LIMIT 9) DELETE FROM v WHERE (SELECT count(*) FROM q WHERE e > d) > 1",
+            &[
+                "CO-ROUTINE v",
+                "  SCAN base",
+                "SCAN v",
+                "CORRELATED SCALAR SUBQUERY 3",
+                "  CO-ROUTINE q",
+                "    SCAN base",
+                "  SCAN q",
+                "SCAN v",
+                "CORRELATED SCALAR SUBQUERY 3",
+                "  MATERIALIZE q",
+                "    SCAN base",
+                "  SCAN q",
+            ],
+        ),
+    ] {
+        assert_eq!(connection.plan_of(statement), plan, "{}", statement);
+    }
+}
