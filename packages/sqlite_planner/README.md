@@ -28,9 +28,10 @@ INSERT into a view with INSTEAD OF triggers. It plans every CREATE, DROP, and AL
 EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check. Where a database has
 samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE writes
 `sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which names
-what is missing: a window, a common table that reads itself, and in a change and its triggers every query within an
-expression and every query, view, or common table behind FROM, then UPDATE and DELETE of a view, several tables or a
-query behind the FROM of an UPDATE, and any FROM of an UPDATE within a trigger.
+what is missing: a window, a common table that reads itself, and in a change and its triggers, in CREATE TABLE AS
+SELECT, ATTACH, DETACH, and VACUUM INTO every query within an expression and every query, view, common table, or join
+in parentheses behind FROM, then UPDATE and DELETE of a view, several tables or a query behind the FROM of an UPDATE,
+and any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -294,7 +295,7 @@ itself as often as `SchemaSettings::trigger_depth` of `sqlite_schema` allows, so
 With the 1,000 that the setting has by default it has 500,000 bytes at most. A smaller filter spares fewer searches. It
 changes neither a plan nor an answer.
 
-Four more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
+Five more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
 but rows without ORDER BY can come in another order:
 
 - Each side of an OR that is searched by an index of its own is searched and written with every condition around the OR.
@@ -310,6 +311,9 @@ but rows without ORDER BY can come in another order:
   for both. Here 1,000 pairs of comparisons are looked at for one OR.
 - An index has 1,000 samples at most, with 4,194,304 bytes together. One with more counts as an index without samples.
   ANALYZE writes 24. What a broken sample holds is read as SQLite reads it, and never past its end.
+- Whether an index over an expression without a column covers a table also rests on the queries behind FROM beside it.
+  10,000 of their parts are looked at for that. SQLite looks at all of them, for each level of such queries once more,
+  so its time grows with the square of the levels.
 
 A check reads a file that can be damaged anywhere. It ends for any, since a walk of `sqlite_btree` does, and gives at
 most as many messages as it may. What cannot be read is a message or an error of the program. In a tree that names one
@@ -321,7 +325,17 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   written. SQLite takes many of them up into the query around them, or passes them conditions from there. It drops an
   ORDER BY that nobody sees and results that nobody reads, and counts the rows of a view over UNION ALL by those of its
   tables. So a condition on a view can search an index there and is held to each row of the view here. The rows are the
-  same, but without ORDER BY they can come in another order, and with LIMIT they can be other ones.
+  same, but without ORDER BY they can come in another order, and with LIMIT they can be other ones. In four cases the
+  answer itself is another one:
+  - A MATCH on an fts5 table finds its rows in SQLite also through a view, a common table, or a query behind FROM, since
+    it then stands beside the table. Here it is the error `unable to use function MATCH in the requested context`.
+  - A result of a query behind FROM that nobody reads is computed here, also below `count(*)`. If that fails, as
+    `abs(-9223372036854775807 - 1)` does with `integer overflow`, the statement fails. SQLite never computes it.
+  - A constant of a query behind FROM is a column of a row here, and so NULL beside an aggregate over no row:
+    `SELECT one, count(*) FROM (SELECT 1 AS one FROM t WHERE a > 5)` gives NULL and 0. SQLite puts the constant itself
+    in its place and gives 1 and 0.
+  - A view over one table whose query the authorizer ignores is empty here. In SQLite no query of the view is left to
+    ask for once it stands in the one around it, so its rows stay.
 - **The samples of `sqlite_stat4`** decide here wherever they are there. The `sqlite3` of sqlite.org does not read them,
   so over such a database this package plans as a build with `SQLITE_ENABLE_STAT4` does. That build also calls a
   function of constants while it plans, as in `x = abs(-5)`, to look for its value among the samples, and ends the
@@ -341,8 +355,9 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   the rows that the query itself gave, but only if no other set was written since. SQLite tells the last set by its
   number modulo 8, so in a statement with more than eight queries it can take another one for that set and still find
   the rows. A search by some values of a row in front of an IN counts as a query more. Its plan then says
-  `REUSE LIST SUBQUERY` where that of this package has the lines of the query again. The rows of VALUES are gathered
-  again where two loops, or a loop and a condition behind it, ask for the same ones. The answer is the same.
+  `REUSE LIST SUBQUERY` where that of this package has the lines of the query again. Several rows of
+  VALUES are gathered again where two loops, or a loop and a condition behind it, ask for the same ones, also for the
+  value that they are in `x > (VALUES (1), (2))`. The answer is the same.
 - **A row of values without a row.** Where OFFSET skips every row of a query for a row of values, all its values are
   NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the
   others of the last row, if DISTINCT dropped that one. So over a table with two rows

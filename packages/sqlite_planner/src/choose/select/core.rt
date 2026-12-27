@@ -4,11 +4,12 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, OrderedValue, ResultOrder,
+    BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, ColumnIndex, OrderedValue, ResultOrder,
 };
 
 use crate::access::entry::OpenLoops;
-use crate::access::{plan_loops, LimitReach, LoopPurpose, LoopQuestion, OrderUse, QueryLimit, WantedTerm};
+use crate::access::row_limits::{LimitReach, QueryLimit};
+use crate::access::{plan_loops, LoopPurpose, LoopQuestion, OrderUse, WantedTerm};
 use crate::choose::select::derived::JoinedSources;
 use crate::choose::select::grouping::{distinct_plan, Grouping};
 use crate::choose::select::WantedRows;
@@ -16,7 +17,7 @@ use crate::choose::Chooser;
 use crate::cost::estimate::LogEstimate;
 use crate::error::{refuse_if, PlanError, PlanErrorKind};
 use crate::expression::definition::has_query;
-use crate::plan::select::{map_order, result_in_term, value_of_term, CorePlan, RowsPlan, SelectPlan};
+use crate::plan::select::{map_order, named_result, result_in_term, value_of_term, CorePlan, RowsPlan, SelectPlan};
 use crate::plan::statement::PlannedExpression;
 
 /// One `SELECT …` with what stands around it and says which of its rows are wanted.
@@ -72,6 +73,13 @@ impl<'q> CoreQuestion<'q> {
         if self.wanted == WantedRows::Any && !self.query.is_distinct { &[] } else { &self.query.results }
     }
 
+    /// Whether all results of a row stand in registers before the terms of ORDER BY, which then read them there: where
+    /// `is_distinct` says that a DISTINCT compares them, and where they go into a table. `selectInnerLoop` in
+    /// `select.c`.
+    pub(crate) fn keeps_results(&self, is_distinct: bool) -> bool {
+        is_distinct || self.wanted == WantedRows::Stored
+    }
+
     pub(crate) fn refuse_windows(&self) -> Result<(), PlanError> {
         let CoreQuestion { query, order_by, .. } = self;
         let mut computed = query.results.iter().chain(&query.having).chain(ordered_expressions(order_by));
@@ -118,8 +126,7 @@ impl Chooser<'_> {
             return Ok(());
         }
         let mut named = BTreeSet::new();
-        for term in order_by {
-            let OrderedValue::Result { column, .. } = term.value else { continue };
+        for column in order_by.iter().filter_map(named_result) {
             let result = query.results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
             if !named.insert(column) {
                 self.charge(result.descent().expressions().count())?;
@@ -145,7 +152,6 @@ impl Chooser<'_> {
         }
         let purpose = LoopPurpose::Query {
             results: &query.results,
-            sources: &query.sources,
             order_by: wanted,
             order_use: OrderUse::Sorting,
             wants_sorted: false,
@@ -164,7 +170,7 @@ impl Chooser<'_> {
         let order_by = separate.as_deref().unwrap_or(order_by);
         let order = map_order(order_by, |expression| loops.read_entries(expression))?;
         let compared: &[ResultOrder] = if is_sorted { &order } else { &[] };
-        if distinct.is_none() && question.wanted != WantedRows::Stored {
+        if !question.keeps_results(distinct.is_some()) {
             self.first_calls.copy_sorted(&mut results, compared.get(term_count..).unwrap_or_default())?;
         }
         let loops = loops.settle(results.iter().chain(ordered_expressions(compared)))?;
@@ -193,12 +199,9 @@ impl Chooser<'_> {
         ordered_by: &[ResultOrder],
     ) -> Result<(Vec<PlannedExpression>, Vec<ResultOrder<SelectPlan>>), PlanError> {
         let place = question.wanted.place_of_results();
-        let keeps_all = is_distinct || question.wanted == WantedRows::Stored;
-        let named = ordered_by.iter().filter(|_| !keeps_all).filter_map(|term| match &term.value {
-            OrderedValue::Result { column, .. } => Some(column.position()),
-            OrderedValue::Expression(_) => None,
-        });
-        let named: BTreeSet<usize> = named.collect();
+        let keeps_all = question.keeps_results(is_distinct);
+        let named = ordered_by.iter().filter(|_| !keeps_all).filter_map(named_result);
+        let named: BTreeSet<usize> = named.map(ColumnIndex::position).collect();
         let is_for_all = matches!(question.wanted, WantedRows::All | WantedRows::Merged { .. });
         let is_deferred = !matches!(question.limit, CoreLimit::Never) && is_for_all && !keeps_all;
         let mut planned = BTreeMap::new();
@@ -214,7 +217,7 @@ impl Chooser<'_> {
         }
         let mut terms = Vec::with_capacity(ordered_by.len());
         for term in ordered_by {
-            if let OrderedValue::Result { column, .. } = &term.value {
+            if let Some(column) = named_result(term) {
                 plan_result(self, column.position())?;
             }
             terms.extend(map_order(std::slice::from_ref(term), |expression| self.expression(expression))?);
@@ -248,16 +251,16 @@ impl Chooser<'_> {
 
     /// The terms of ORDER BY with a copy of the result in each one that names a result with a query, but for the first
     /// such term of those that a sorter sees to, which are those from the place `sorted_from` on. It is `None` where
-    /// there is no copy. SQLite has one in every term, runs the query of each, and only leaves out the results that the
-    /// sorter has in a term. With DISTINCT, and where the rows fill a table, the results are there before the terms,
-    /// which then read them. `resolveAlias` in `resolve.c`, `selectInnerLoop` in `select.c`.
+    /// there is no copy, as wherever `CoreQuestion::keeps_results`. SQLite has one in every term, runs the query of
+    /// each, and only leaves out the results that the sorter has in a term. `resolveAlias` in `resolve.c`,
+    /// `selectInnerLoop` in `select.c`.
     fn separate_terms(
         &self,
         question: CoreQuestion<'_>,
         sorted_from: usize,
     ) -> Result<Option<Vec<ResultOrder>>, PlanError> {
-        let CoreQuestion { query, order_by, wanted, .. } = question;
-        if query.is_distinct || wanted == WantedRows::Stored {
+        let CoreQuestion { query, order_by, .. } = question;
+        if question.keeps_results(query.is_distinct) {
             return Ok(None);
         }
         let mut named = BTreeSet::new();
