@@ -97,3 +97,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     `ErrorKind::Unsupported`, and ATTACH and `VACUUM INTO` follow it, where it was lost without a word.
   - Connections over clones of one `MemoryVfs::with_clock_of` share the databases in it, by the clock and the random bytes
     of the machine.
+- end the transaction with a full disk where SQLite does
+  - A full disk, a database at its `max_page_count`, and a value that is too long take the whole transaction with them,
+    unless the statement can write several rows and fail by itself. The transaction went on without the statement, also
+    where the program had to take it for lost with SQLite.

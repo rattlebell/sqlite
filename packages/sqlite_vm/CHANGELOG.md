@@ -106,6 +106,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - tell within a statement whether the temporary database is open, and the size of the pages of a database (#94)
   - `HostStatement` has the new methods `has_temporary` and `known_geometry`, which one that stands around another one
     hands on. They answer as those of `Machine` do.
+- end the transaction with a full disk where SQLite does
+  - A full disk and a value that is too long cost the whole transaction, also one begun by hand, unless the program can
+    write several rows and fail by itself. They undid the statement alone wherever it had a savepoint.
+  - The new `ProgramBuilder::set_writes_several_rows` says whether it can write several, which counts as so without a
+    call. The machine no longer looks for that in the instructions. So a hand-made program that changes one row of a
+    virtual table says `false` there, or it takes a savepoint in a transaction begun by hand, with which a table that
+    keeps rows in memory, such as one of FTS5, writes out each of them by itself.
+  - The new `ProgramBuilder::allow_abort` says that a program can fail by itself where no instruction of it can.
 
 ### Features
 
@@ -290,11 +298,6 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::DropTree` and `Instruction::RequireNoOther` pass over a running statement that names no database and no
     virtual table and has no `Instruction::Transaction`, such as a `VALUES (1), (2)` that stands on its first row. It was
     `VmError::Locked`.
-- follow the jumps of a program to tell whether it changes one row (#62)
-  - A program that inserts one row into a virtual table takes no savepoint in a transaction begun by hand, also where it
-    loads its constants behind its `Instruction::Halt` and jumps back from there. So a table that keeps rows in memory,
-    such as one of FTS5, does not write out each of them by itself any more.
-  - One that gives rows, as with RETURNING, always takes a savepoint there, as in SQLite.
 - check the rows of a database against its schema (#72)
   - `Instruction::Column` reads a value that stands before a damaged overflow page. It was an error of the code
     `SQLITE_CORRUPT`.
