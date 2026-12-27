@@ -949,16 +949,16 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 313,919      | 13,743              |
-| unsupported | 9,442        | 5,244               |
-| left out    | 0            | 29,788              |
+| passed      | 323,361      | 17,481              |
+| unsupported | 0            | 2,274               |
+| left out    | 0            | 29,017              |
 
-- **Failed:** two records. The lists in `scripts/public-tests/known-failures/` name each one with the package it belongs
+- **Failed:** three records. The lists in `scripts/public-tests/known-failures/` name each one with the package it belongs
   to, and a run fails on any other.
 - **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer or
   has none there.
-- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,948 stand behind one of those that may
-  have changed the database, and 2,641 behind a change that is unsupported. The other 2,182 compare a plan, use a second
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,952 stand behind one of those that may
+  have changed the database, and 1,866 behind a change that is unsupported. The other 2,182 compare a plan, use a second
   connection or file, need what only the test program of SQLite has, or have an answer that depends on the hour of the
   day. A loop counts as the tests that are written in it.
 
