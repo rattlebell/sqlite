@@ -10,16 +10,14 @@ use rattlebell__sqlite_pager::{
     CheckpointMode, CheckpointOutcome, JournalMode, Pager, PagerError, PagerSettings, Patience, Synchronous,
     TransactionState, Waiting, WalObstacle, WriteIntent,
 };
-use rattlebell__sqlite_vfs::{
-    LockKind, MemoryVfs, OpenMode, SharedMemory, SharedVfs, Vfs, VfsError, VfsErrorKind, VfsOperation,
-};
+use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, SharedMemory, SharedVfs, Vfs, VfsErrorKind};
 use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::logs::{
     free_locks, join_index, take_free_locks, CHECKPOINT_MODES, DATABASE_LOCK, MARK_LOCKS, WRITE_LOCK,
 };
 use sqlite_test_support::pages::page;
 use sqlite_test_support::watched_vfs::{
-    files_without_write, interrupt_every_call, refuse_every_call, Interlude, Refusal, WatchedVfs,
+    files_without_write, interrupt_every_call, refuse_every_call, Interlude, Refusal, WatchedVfs, NOT_PERMITTED,
 };
 
 use super::locks::{free_bytes, BESIDE_SHARED};
@@ -30,10 +28,6 @@ use super::support::{
 };
 
 const INTENTS: [WriteIntent; 2] = [WriteIntent::Reserved, WriteIntent::Exclusive];
-
-/// What `files_without_write` answers for a file that the user may not write.
-const NOT_PERMITTED: VfsError =
-    VfsError { operation: VfsOperation::Open, kind: VfsErrorKind::PermissionDenied, errno: None };
 
 pub fn run() {
     check_snapshots();
@@ -745,32 +739,44 @@ fn index_without_log() -> MemoryVfs {
     vfs
 }
 
-/// A user who may have the database, but not the files of its log that are missing. Once somebody made them, the same
-/// pager reads.
+/// Checks that `pager` cannot begin on `vfs` for the `obstacle`, that it leaves nothing open behind that, and that it
+/// reads `expected` once somebody who may has made the files.
+fn check_refused_until_made(vfs: &MemoryVfs, mut pager: Pager, obstacle: WalObstacle, expected: &[u8]) {
+    for _ in 0..2 {
+        let answer = (pager.begin_read(), pager.log_frame_count());
+        assert_eq!(answer, (Err(PagerError::WalNeedsWrite(obstacle)), None));
+        assert_eq!((pager.transaction(), free_bytes(vfs)), (TransactionState::None, [true; 5]));
+    }
+    let mut writer = open_plain(vfs);
+    read_once(&mut writer);
+    assert_eq!(read_once(&mut pager), expected.to_vec());
+}
+
+/// A user who may have the database, but not the files of its log that are missing.
 fn check_log_that_cannot_be_made() {
     let missing = WalObstacle::MissingLog(NOT_PERMITTED);
     let refused = WalObstacle::RefusedFile(NOT_PERMITTED);
-    let states: [(fn() -> MemoryVfs, WalObstacle, u8); 3] =
-        [(|| logged_database(3), missing, 2), (index_without_log, missing, 2), (log_without_index, refused, 20)];
+    let states: [(fn() -> MemoryVfs, &[&str], WalObstacle, u8); 4] = [
+        (|| logged_database(3), &[WAL, SHM], missing, 2),
+        (|| logged_database(3), &[SHM], refused, 2),
+        (index_without_log, &[WAL, SHM], missing, 2),
+        (log_without_index, &[WAL, SHM], refused, 20),
+    ];
     for access in [OpenMode::ReadOnly, OpenMode::ReadWrite] {
-        for (make_files, obstacle, mark) in states {
+        for (make_files, denied, obstacle, mark) in states {
             let vfs = make_files();
-            let mut pager = open_with(files_without_write(&vfs, &[WAL, SHM]), access, plain());
-            for _ in 0..2 {
-                assert_eq!(pager.begin_read(), Err(PagerError::WalNeedsWrite(obstacle)), "{:?}", access);
-                assert_eq!((pager.transaction(), free_bytes(&vfs)), (TransactionState::None, [true; 5]));
-            }
-            let mut writer = open_plain(&vfs);
-            read_once(&mut writer);
-            assert_eq!(read_once(&mut pager), vec![1, mark, 3]);
+            let pager = open_with(files_without_write(&vfs, denied), access, plain());
+            check_refused_until_made(&vfs, pager, obstacle, &[1, mark, 3]);
         }
 
-        // A log that only others may read is there all the same.
-        let vfs = log_without_index();
-        let files = files_without_write(&vfs, &[]);
-        files.deny_open(WAL);
-        let mut pager = open_with(files, access, plain());
-        assert_eq!(pager.begin_read(), Err(PagerError::WalNeedsWrite(refused)));
+        // A file that only others may read is there all the same, and whoever may create the log has one then.
+        let states: [(fn() -> MemoryVfs, &str); 2] = [(log_without_index, WAL), (index_without_log, SHM)];
+        for (make_files, denied) in states {
+            let files = WatchedVfs::new(make_files());
+            files.deny_open(denied);
+            let mut pager = open_with(files, access, plain());
+            assert_eq!(pager.begin_read(), Err(PagerError::WalNeedsWrite(refused)), "{}", denied);
+        }
     }
 }
 
@@ -787,23 +793,15 @@ fn check_faults_of_the_log() {
     });
 }
 
-/// Somebody has the index, but has not made it whole, and this one may not write it. Once somebody did, the same pager
-/// reads.
+/// Somebody has the index, but has not made it whole, and this one may not write it.
 fn check_unprepared_index() {
     let vfs = logged_database(3);
     commit_and_end(&mut open_plain(&vfs), &[(2, 20)]);
     plant_file(&vfs, WAL, b"");
     let shared: SharedVfs = Arc::new(vfs.clone());
     let _memory = join_index(&shared, DATABASE);
-    let mut reader = open_reader(files_without_write(&vfs, &[DATABASE, WAL, SHM]), false);
-    let unfinished = PagerError::WalNeedsWrite(WalObstacle::UnfinishedIndex);
-    for _ in 0..2 {
-        assert_eq!((reader.begin_read(), reader.log_frame_count()), (Err(unfinished), None));
-        assert_eq!((reader.transaction(), free_bytes(&vfs)), (TransactionState::None, [true; 5]));
-    }
-    let mut writer = open_plain(&vfs);
-    read_once(&mut writer);
-    assert_eq!(read_once(&mut reader), vec![1, 20, 3]);
+    let reader = open_reader(files_without_write(&vfs, &[DATABASE, WAL, SHM]), false);
+    check_refused_until_made(&vfs, reader, WalObstacle::UnfinishedIndex, &[1, 20, 3]);
 }
 
 /// What a pager does until it dies.
