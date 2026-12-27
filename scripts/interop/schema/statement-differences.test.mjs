@@ -256,6 +256,22 @@ describe('judgeStatementAnswers over the place of an error', () =>
     assert.equal(judgePlaces({ statement: 'ALTER TABLE t DROP d' }, place, ''), 'fault');
   });
 
+  it('counts the other one of two numbers written alike as another fault', () =>
+  {
+    const big = '0X10000000000000000';
+    const judgeNumbers = (statement, literal) =>
+    {
+      const fault = `hex literal too big: ${literal}`;
+
+      return judge({ statement: statement }, refuse(fault, `\n  ${big}`), refuse(fault, place)).verdict;
+    };
+
+    assert.equal(judgeNumbers(`SELECT CASE ${big} WHEN 1 THEN ${big} END`, big), 'refused for another fault');
+    assert.equal(judgeNumbers(`SELECT CASE ${big} WHEN 1 THEN -${big} END`, `-${big}`), 'refused for another fault');
+    assert.equal(judgeNumbers(`SELECT ${big}`, big), 'fault');
+    assert.equal(judgePlaces({ statement: 'SELECT d, d' }, '', place), 'fault');
+  });
+
   it('excuses no other message', () =>
   {
     const texts = { statement: 'INSERT INTO t VALUES (d)', schemaText: trigger };

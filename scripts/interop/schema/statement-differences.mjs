@@ -14,6 +14,7 @@ const quickCheckPattern = /^PRAGMA 'quick_check' /su;
 const functionPattern = /^FUNCTION NULL '(?<name>.*)' NULL \S+$/su;
 const unreadSourcePattern = /^READ '(?<name>.*)' '' \S+ \S+$/su;
 const unreadArgumentsPattern = /^'(?<name>.*)' is not a function$/su;
+const bigNumberPattern = /^hex literal too big: -?(?<literal>.*)$/su;
 const raiseFault = 'RAISE() may only be used within a trigger-program';
 const unneededValuePattern = new RegExp(
   `^(?:${[
@@ -353,6 +354,19 @@ const isOtherPlace = ({ schemaText, statement }, sqliteAnswer, packageAnswer) =>
   return isForgotten || (dropExplain(tokens)[0] === 'alter' && tokens.includes('add') && tokens.includes('check'));
 };
 
+// Of two numbers that are too big sqlite3 names the one it writes last, and the package the first one. Where both are
+// written alike, only the place tells them apart.
+const isOtherTwin = ({ statement }, sqliteAnswer, packageAnswer) =>
+{
+  const literal = bigNumberPattern.exec(sqliteAnswer.message ?? '')?.groups.literal.toLowerCase();
+
+  return (
+    sqliteAnswer.message === packageAnswer.message &&
+    sqliteAnswer.place !== packageAnswer.place &&
+    cutPlainTokens(statement).filter((token) => token === literal).length > 1
+  );
+};
+
 // The verdict of judgePreparation with the reasons, or 'unseen fault' for a fault in a value nobody needs, which only the
 // package finds.
 export const judgeStatementAnswers = (plannerRefusals, texts, sqliteAnswer, packageAnswer) =>
@@ -360,6 +374,11 @@ export const judgeStatementAnswers = (plannerRefusals, texts, sqliteAnswer, pack
   if (isUnseenFault(texts, sqliteAnswer, packageAnswer))
   {
     return { verdict: 'unseen fault', reasons: ['only the package refuses it'] };
+  }
+
+  if (isOtherTwin(texts, sqliteAnswer, packageAnswer))
+  {
+    return { verdict: 'refused for another fault', reasons: ['the places of the error differ'] };
   }
 
   if (isOtherPlace(texts, sqliteAnswer, packageAnswer))

@@ -17,10 +17,10 @@ use crate::bind::column::AUTHORIZED_ROWID;
 use crate::bind::foreign_key::KeyChange;
 use crate::bind::from::{ExpandedSource, ExpandedSourceKind};
 use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested};
-use crate::bind::target::{ChangeEvent, Target, ViewRows};
+use crate::bind::target::{ChangeEvent, Target};
 use crate::binder::{Binder, Cause, Scope};
 use crate::bound::change::{
-    AssignedValue, BoundAssignment, BoundJoinedRows, BoundUpdate, ChangedColumns, RowEffects,
+    AssignedValue, BoundAssignment, BoundJoinedRows, BoundUpdate, BoundViewRows, ChangedColumns, RowEffects,
 };
 use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowField, RowReference};
 use crate::bound::query::{BoundSource, QueryOrigin};
@@ -30,7 +30,7 @@ use crate::environment::Action;
 use crate::error::name::NameFault;
 use crate::error::row_change::RowChangeFault;
 use crate::error::SchemaError;
-use crate::walk::{sources_of, walk_assignments, walk_optional};
+use crate::walk::{sources_of, walk_expression, walk_optional};
 
 /// `columns = value`, where several columns stand before a subquery alone.
 pub(crate) struct WrittenAssignment<'a> {
@@ -41,12 +41,23 @@ pub(crate) struct WrittenAssignment<'a> {
 }
 
 impl WrittenAssignment<'_> {
-    /// How many columns it has, with its value once that is bound.
-    fn with_value(&self, value: BoundExpression) -> (usize, AssignedValue) {
-        let value = if self.is_of_list { AssignedValue::OfRow(value) } else { AssignedValue::Given(value) };
-        (self.columns.len(), value)
+    /// What it assigns, with its value once that is bound.
+    fn assigned(&self, value: BoundExpression) -> AssignedValue {
+        if self.is_of_list { AssignedValue::OfRow(value) } else { AssignedValue::Given(value) }
     }
 }
+
+/// An assignment whose value the query of an UPDATE with a FROM clause computes.
+struct ComputedAssignment<'w, 'a> {
+    written: &'w WrittenAssignment<'a>,
+    /// `BoundAssignment::columns`.
+    columns: Vec<Option<RowField>>,
+    /// How many copies of the value SQLite looks for tables in beside the first one.
+    copies: u32,
+}
+
+/// What an UPDATE with a FROM clause has of its query: the assignments, the condition of WHERE, and the rows.
+type JoinedUpdate = (Vec<BoundAssignment>, Option<BoundExpression>, BoundJoinedRows);
 
 /// An UPDATE whose names are all bound.
 pub(crate) struct UpdateParts<'p, 'a> {
@@ -55,7 +66,7 @@ pub(crate) struct UpdateParts<'p, 'a> {
     pub(crate) names: &'p [&'p Text],
     pub(crate) assignments: Vec<BoundAssignment>,
     /// The rows of a view, unless `from` has them.
-    pub(crate) view: Option<ViewRows>,
+    pub(crate) view_rows: Option<BoundViewRows>,
     pub(crate) from: Option<BoundJoinedRows>,
     pub(crate) filter: Option<BoundExpression>,
     pub(crate) conflict: Option<ConflictAction>,
@@ -91,24 +102,22 @@ impl<'a> Binder<'a> {
         let written = split_assignments(&change.assignments, self.text.bytes);
         let first = written.first().filter(|_| change.from.is_none()).map(|assignment| assignment.value);
         self.check_returning(&target, returning, true, first)?;
-        let (assignments, view, filter, from) = match &change.from {
+        let (assignments, view_rows, filter, from) = match &change.from {
             None => {
                 let assignments = self.bind_assignments(&target, &written, || target.scope())?;
                 // SQLite begins the list anew behind them: `colUsed` in `sqlite3Update`.
                 drop(self.take_named_columns(target.id));
                 self.note_handed_columns(&target);
-                let (view, filter) = self.bind_target_rows(&target, change.filter.as_ref())?;
-                (assignments, view, filter, None)
+                let (view_rows, filter) = self.bind_target_rows(&target, change.filter.as_ref())?;
+                (assignments, view_rows, filter, None)
             }
             Some(from) => {
                 let columns = written.iter().flat_map(|assignment| assignment.columns);
                 let assigned = columns.map(|name| self.assign_column(&target, name.text()));
                 let assigned = assigned.collect::<Result<Vec<_>, _>>()?;
-                let (joined, late_fault) =
-                    self.bind_apart(|binder| binder.bind_joined_rows(&target, from, change, &written));
-                let joined = joined.and_then(|joined| late_fault.map_or(Ok(joined), |fault| Err(fault.error)));
-                let (values, filter, rows) = match joined {
-                    Ok(joined) => joined,
+                let computed = self.computed_assignments(&target, &assigned, &written);
+                match self.bind_joined_rows(&target, from, change.filter.as_ref(), &computed) {
+                    Ok((assignments, filter, rows)) => (assignments, None, filter, Some(rows)),
                     Err(fault) => {
                         // `sqlite3Update` in `update.c` does not ask whether `updateFromSelect` had a fault. It goes on
                         // to `sqlite3GenerateConstraintChecks` in `insert.c` and to `sqlite3FkCheck` in `fkey.c`, and a
@@ -116,17 +125,14 @@ impl<'a> Binder<'a> {
                         self.bind_changed(&target, kept_fields(&assigned).flatten(), conflict, returning)?;
                         return Err(*fault);
                     }
-                };
-                let values = written.iter().zip(values).map(|(assignment, value)| assignment.with_value(value));
-                let assignments = kept_assignments(&assigned, values).into_iter().flatten();
-                (assignments.collect(), None, filter, Some(rows))
+                }
             }
         };
         self.finish_update(UpdateParts {
             target: &target,
             names: &names,
             assignments,
-            view,
+            view_rows,
             from,
             filter,
             conflict,
@@ -145,25 +151,30 @@ impl<'a> Binder<'a> {
         let mut assigned = Vec::with_capacity(written.len());
         let mut values = Vec::with_capacity(written.len());
         let mut own_faults = Vec::with_capacity(written.len());
+        let names = written.iter().flat_map(|assignment| assignment.columns);
+        let fields = names.map(|name| target.find_written(name.text()).map(|place| place.field));
+        let mut last_places = last_fields(fields).into_iter();
         for assignment in written {
+            let is_replaced = last_places.by_ref().take(assignment.columns.len()).flatten().count() == 0;
             let (value, own_fault) = self.bind_apart(|binder| {
-                binder.over_rows(scope(), |binder| binder.bind_assigned(assignment))
+                binder.over_rows(scope(), |binder| match is_replaced {
+                    // SQLite writes no program for a value that others take the place of.
+                    true => binder.without_program(|binder| binder.bind_assigned(assignment)),
+                    false => binder.bind_assigned(assignment),
+                })
             });
-            values.push(assignment.with_value(value?));
+            values.push((assignment.columns.len(), assignment.assigned(value?)));
             own_faults.push(own_fault);
             for name in assignment.columns {
                 assigned.push(self.assign_column(target, name.text())?);
             }
         }
-        let mut assignments = Vec::with_capacity(written.len());
-        for (assignment, own_fault) in kept_assignments(&assigned, values).into_iter().zip(own_faults) {
-            // SQLite writes no program for a value that goes nowhere.
-            if let Some(assignment) = assignment {
-                self.note_behind(own_fault);
-                assignments.push(assignment);
-            }
-        }
-        Ok(assignments)
+        let kept = kept_assignments(&assigned, values).into_iter().zip(own_faults).filter_map(|(kept, own_fault)| {
+            // SQLite writes no program for a value that goes nowhere either.
+            self.note_behind(own_fault.filter(|_| kept.is_some()));
+            kept
+        });
+        Ok(kept.collect())
     }
 
     /// The value of an assignment, which has to be a row of as many values as it has columns.
@@ -306,36 +317,87 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
+    /// The assignments whose values the query of an UPDATE with a FROM clause computes, in the order of that.
+    /// `updateFromSelect` has them all, as they are written. For a virtual table `updateVirtualTable` lists the key
+    /// first, and then the columns, each with the last value that it gets, so that nobody looks at the others. ALTER
+    /// TABLE looks at them all.
+    fn computed_assignments<'w>(
+        &self,
+        target: &Target<'a>,
+        assigned: &[AssignedField],
+        written: &'w [WrittenAssignment<'a>],
+    ) -> Vec<ComputedAssignment<'w, 'a>> {
+        let key = target.module_key().filter(|_| !self.is_renaming());
+        let fields = kept_fields(assigned);
+        let mut fields = if key.is_some() { last_fields(fields) } else { fields.collect() }.into_iter();
+        let computed = written.iter().map(|written| ComputedAssignment {
+            written,
+            columns: fields.by_ref().take(written.columns.len()).collect(),
+            // The first column of a list brings a copy of the query, and leads to the query itself like the others.
+            copies: u32::from(written.is_of_list),
+        });
+        let mut computed: Vec<_> = computed.collect();
+        let Some(key) = key else { return computed };
+        computed.retain(|assignment| assignment.columns.iter().any(|column| column.is_some()));
+        computed.sort_by_key(|assignment| {
+            let fields = assignment.columns.iter().flatten();
+            fields.map(|field| (*field != key, *field)).min()
+        });
+        for assignment in &mut computed {
+            assignment.copies = match assignment.columns[..] {
+                // A key in place of the rowid is listed once more among the columns.
+                [Some(first), ..] => assignment.copies + u32::from(first == key && key != RowField::Rowid),
+                _ => 0,
+            };
+        }
+        computed
+    }
+
     /// `SELECT key, values FROM target, from WHERE …`, as SQLite has the rows and the values of an UPDATE with a FROM
     /// clause. `updateFromSelect`.
     fn bind_joined_rows(
         &mut self,
         target: &Target<'a>,
         from: &'a FromClause,
-        change: &'a UpdateChange,
-        written: &[WrittenAssignment<'a>],
-    ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>, BoundJoinedRows)> {
+        filter: Option<&'a Expression>,
+        computed: &[ComputedAssignment<'_, 'a>],
+    ) -> Nested<JoinedUpdate> {
         if let Some(view) = target.view() {
             self.text.cause = Cause::of(&view.name);
         }
         let permission = self.authorize(Action::Select, None)?;
-        self.with_expansion(
-            |binder| {
-                binder.expand_joined_rows(target, from, change)?;
-                binder.expand_inner_queries(|found| {
-                    walk_assignments(&change.assignments, found)?;
-                    walk_optional(change.filter.as_ref(), found)
-                })
-            },
-            |binder| {
-                let query = binder.expand_joined_rows(target, from, change)?;
-                let (values, filter, rows) = binder.bind_joined_query(target, &query, written)?;
-                // Without the query there is no row to change.
-                let nothing = || BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(0)));
-                let filter = if permission == Permission::Ignored { Some(nothing()) } else { filter };
-                Ok((values, filter, rows))
-            },
-        )
+        let (joined, late_fault) = self.bind_apart(|binder| {
+            binder.with_expansion(
+                |binder| {
+                    binder.expand_joined_rows(target, from, filter)?;
+                    binder.expand_inner_queries(|found| {
+                        let mut values = computed.iter().map(|assignment| assignment.written.value);
+                        values.try_for_each(|value| walk_expression(value, found))?;
+                        walk_optional(filter, found)
+                    })
+                },
+                |binder| {
+                    let query = binder.expand_joined_rows(target, from, filter)?;
+                    binder.bind_joined_query(target, &query, computed)
+                },
+            )
+        });
+        let (assignments, filter, rows) = joined?;
+        if permission == Permission::Ignored {
+            // SQLite writes nothing of the query, and so finds no late fault in it. An aggregate would give a row where
+            // the condition keeps none, so no value may hold one.
+            let literal = |value| BoundExpression::plain(BoundExpressionKind::Literal(value));
+            let assignments = fields_of(&assignments).map(|field| BoundAssignment {
+                columns: vec![Some(field)],
+                value: AssignedValue::Given(literal(Value::Null)),
+            });
+            let rows = BoundJoinedRows { is_aggregate: false, ..rows };
+            return Ok((assignments.collect(), Some(literal(Value::Integer(0))), rows));
+        }
+        match late_fault {
+            Some(fault) => Err(fault.error),
+            None => Ok((assignments, filter, rows)),
+        }
     }
 
     /// The target with what stands behind FROM, which is one source however many are written there. In a trigger SQLite
@@ -344,7 +406,7 @@ impl<'a> Binder<'a> {
         &mut self,
         target: &Target<'a>,
         from: &'a FromClause,
-        change: &'a UpdateChange,
+        filter: Option<&'a Expression>,
     ) -> Nested<ExpandedQuery<'a>> {
         if let Some(fault) = self.find_fault_of_target(target)? {
             return Err(self.last_fault_of_sources(fault, &sources_of(from).collect::<Vec<_>>()));
@@ -355,22 +417,22 @@ impl<'a> Binder<'a> {
         } else {
             sources.push(*self.within_nested_query(|binder| binder.expand_joined(from, None))?);
         }
-        Ok(ExpandedQuery { written: None, filter: change.filter.as_ref(), sources, columns: Vec::new() })
+        Ok(ExpandedQuery { written: None, filter, sources, columns: Vec::new() })
     }
 
     fn bind_joined_query(
         &mut self,
         target: &Target<'a>,
         query: &ExpandedQuery<'a>,
-        written: &[WrittenAssignment<'a>],
-    ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>, BoundJoinedRows)> {
+        computed: &[ComputedAssignment<'_, 'a>],
+    ) -> Nested<JoinedUpdate> {
         let id = self.numbering.next_query()?;
         let (mut sources, visible) = self.bind_sources(&query.sources)?;
         let outer_windows = self.open_query(id, query, visible)?;
-        let bound = self.bind_joined_clauses(query, &mut sources, written);
+        let bound = self.bind_joined_clauses(query, &mut sources, computed);
         self.queries.windows = outer_windows;
         let mut scope = self.close_scope();
-        let (values, is_aggregate, filter) = bound?;
+        let (assignments, is_aggregate, filter) = bound?;
         self.raise_fault_below_windows(&mut scope);
         self.note_handed_columns(target);
         self.authorize_unread(&query.sources, is_aggregate, scope.has_window);
@@ -380,40 +442,36 @@ impl<'a> Binder<'a> {
         }
         self.keep_named_columns(&mut sources);
         let rows = BoundJoinedRows { sources, query: id, is_aggregate };
-        Ok((values, filter.map(|filter| *filter), rows))
+        Ok((assignments, filter.map(|filter| *filter), rows))
     }
 
-    /// The values, whether one of them goes over all rows at once, and WHERE.
+    /// The assignments, whether a value of them goes over all rows at once, and WHERE.
     fn bind_joined_clauses(
         &mut self,
         query: &ExpandedQuery<'a>,
         sources: &mut [BoundSource],
-        written: &[WrittenAssignment<'a>],
-    ) -> Nested<(Vec<BoundExpression>, bool, Option<Box<BoundExpression>>)> {
+        computed: &[ComputedAssignment<'_, 'a>],
+    ) -> Nested<(Vec<BoundAssignment>, bool, Option<Box<BoundExpression>>)> {
         self.check_sources(&query.sources, sources);
-        let mut values = Vec::with_capacity(written.len());
-        for assignment in written {
-            let value = self.bind_assigned(assignment)?;
-            if assignment.is_of_list {
-                // The copies that SQLite makes of the values lead to the query itself too, and it binds both.
-                // `updateFromSelect`.
-                self.count_unresolved_copy(&value);
+        let mut assignments = Vec::with_capacity(computed.len());
+        for ComputedAssignment { written, columns, copies } in computed {
+            let value = self.bind_assigned(written)?;
+            if *copies > 0 {
+                self.count_unresolved_copies(&value, *copies);
             }
-            values.push(value);
+            // A value that goes nowhere is computed all the same.
+            if columns.iter().any(|column| column.is_some()) {
+                assignments.push(BoundAssignment { columns: columns.clone(), value: written.assigned(value) });
+            }
         }
-        // An aggregate that a query within WHERE has, and that nobody computes, says nothing of the rows.
-        let is_aggregate = self.scopes.last().is_some_and(|scope| scope.has_aggregate);
-        self.change_scope(|scope| {
-            scope.allows_windows = false;
-            scope.allows_aggregates = is_aggregate;
-        });
+        let is_aggregate = self.end_results(false);
         let filter = self.bind_row_conditions(query, sources)?;
-        Ok((values, is_aggregate, filter))
+        Ok((assignments, is_aggregate, filter))
     }
 
     /// An UPDATE with what each changed row sets off.
     pub(crate) fn finish_update(&mut self, parts: UpdateParts<'_, 'a>) -> Result<BoundUpdate, SchemaError> {
-        let UpdateParts { target, names, assignments, view, from, filter, conflict, returning } = parts;
+        let UpdateParts { target, names, assignments, view_rows, from, filter, conflict, returning } = parts;
         let named_columns = from.is_none().then(|| self.take_named_columns(target.id));
         let (changed, mut effects, mut replaced) =
             self.bind_changed(target, fields_of(&assignments), conflict, returning)?;
@@ -430,7 +488,7 @@ impl<'a> Binder<'a> {
             None => target.source_name.clone(),
         };
         Ok(BoundUpdate {
-            target: self.bind_target(target, view)?,
+            target: self.bind_target(target, view_rows)?,
             name,
             source: target.id,
             index: target.index(),
@@ -484,6 +542,16 @@ fn kept_fields(assigned: &[AssignedField]) -> impl Iterator<Item = Option<RowFie
         let is_taken_back = assigned.field == RowField::Rowid && place < last_ignored;
         (assigned.permission == Permission::Granted && !is_taken_back).then_some(assigned.field)
     })
+}
+
+/// These fields, each at the last of its places alone, whose value it gets.
+fn last_fields(fields: impl Iterator<Item = Option<RowField>>) -> Vec<Option<RowField>> {
+    let mut fields: Vec<_> = fields.collect();
+    let mut listed = BTreeSet::new();
+    for field in fields.iter_mut().rev() {
+        *field = field.filter(|field| listed.insert(*field));
+    }
+    fields
 }
 
 /// The assignments of these values, each to as many of the `assigned` fields as it says, or `None` for one that

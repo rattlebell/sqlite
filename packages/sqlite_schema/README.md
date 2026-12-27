@@ -189,9 +189,12 @@ What a planner does with a bound statement:
 - `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, a query `OfRow` for a list of columns in
   parentheses, or `Default`, by which SET DEFAULT of a foreign key names the DEFAULT of its column. That stands once, in
   the `BoundTable` of the target, however many keys set it. `BoundAssignment::expression` gives either of the first two.
-- `BoundUpsertUpdate::common_tables` and `BoundReturning::common_tables` say how often a copy of that part reads each
-  common table in front of the change. SQLite writes the part for every place that asks for it, so
-  `BoundCommonTable::use_count` leaves it out, and a planner adds it for each copy.
+- `CommonTableUses` are the reads of a common table in front of a change that `BoundCommonTable::use_count` leaves out,
+  because SQLite looks for the tables in that part of the change only once it wrote what stands before it. The part has
+  them beside it, and a planner adds them once for each copy that SQLite writes of the part, or, as in `BoundViewRows`,
+  once behind the query that the part is asked over.
+- `BoundUpdate::assignments` stand as they are written. For a virtual table beside a FROM they are those that the query
+  computes: the last value of each column alone, the key first and then the columns in their order.
 - `BoundQuery::gives_other_rows` tells that a query can give other rows each time it runs in one statement, for which
   SQLite makes no Bloom filter in a change: it names a row around it, or it stands in RETURNING and reads the changed
   table. `BoundSubquery::is_correlated` says the same of a query within an expression as a whole, while that of a source
@@ -505,6 +508,11 @@ limit. Beside them:
 - **A query behind FROM that the authorizer ignores** gives no row. SQLite makes many of these one with the query around
   them and forgets the answer then, so `SELECT a FROM v` gives every row there where the query of the view `v` is
   ignored.
+- **A name that is not there, in a query that the authorizer ignores**, refuses the statement. SQLite looks at nothing
+  of a whole SELECT that is ignored, nor of the query that an UPDATE with a FROM clause has, so it takes
+  `SELECT nosuch FROM t` and `UPDATE t SET b = nosuch FROM u`. Neither has a row here or there.
+- **The rowid of a virtual table whose UPDATE the authorizer ignores** stays as it is, like that of any other table.
+  SQLite changes it all the same.
 - **A compound that a COLLATE orders, in a trigger and within ON**, is ordered outside as anywhere else, as in
   `SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE nocase`. SQLite writes no query around it there, merges its queries by
   that collation, and loses one of these two rows. What stands in LIMIT reads the common tables of the compound there,

@@ -159,11 +159,12 @@ const updates = {
     'b = b + 1', 'b = 10', 'b = b * 1.0', 'b = NULL', 'c = c + 1', 'c = NULL', 'c = 1', 'c = 39 - b', 'd = d + 1',
     'd = -1', 'd = 9', "e = 'Z'", 'e = upper(e)', 'e = e || e || e || e || e', 'b = a, a = b', 'b = 1, b = a + 100',
     "c = 6, e = 'z'", "d = 2, e = 'y'", 'a = 9, b = 20', "b = 'x' || a, c = 'y' || a", 'b = c, c = b', 'c = 10 - c',
+    'b = (1, 2), a = 0x12345678901234567, b = a + 100, rowid = a + 10', 'b = 1, b = (1, 2)',
   ],
   'without rowid': [
     "a = 'q' || a", 'b = b + 1', 'b = 1', "a = upper(a)", "a = 'X'", 'a = NULL', 'b = -b, a = a', "c = 'n'", 'c = NULL',
     'c = upper(c)', 'd = d + 1', 'd = 0', 'd = 1', 'e = d', 'e = 1', 'e = NULL', "e = '7'", "a = 'x', d = 1",
-    'b = d, d = b',
+    'b = d, d = b', "a = (1, 2), d = 0x12345678901234567, a = 'x' || a, d = d + 5",
   ],
   'a key alone': ['a = b', 'a = 1', "a = a || ''", 'b = a', 'a = a, b = 5', 'b = 1, b = 2', 'a = NULL'],
   strict: [
