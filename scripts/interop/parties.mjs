@@ -13,6 +13,7 @@ import { formatRow } from './values.mjs';
 // - checkpoint gives the row of PRAGMA wal_checkpoint, and changeMode the journal mode that the database has then.
 // - finish ends the program.
 // - run takes any statements, of a party that works by SQL.
+// - reset makes the connection as new, of the party of the package alone.
 // - staleOutcome is what a change answers in a transaction that is behind a commit.
 
 export const BUSY = 'busy';
@@ -108,7 +109,7 @@ export const createConnectionParty = async (bench, databaseName) =>
     finish: () => connection.finish(),
   });
 
-  return { ...party, ask: ask, reset: () => expectAnswer(connection, 'reset', 'ok') };
+  return { ...party, reset: () => expectAnswer(connection, 'reset', 'ok') };
 };
 
 const pagerRefusals = {
