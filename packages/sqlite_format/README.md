@@ -71,8 +71,8 @@ Places and numbers:
 The database header:
 
 - `DatabaseHeader`: `new(&NewDatabase)`, `parse(page)`, `write_to(page)`, `write_versions_to(page)`, which writes the
-  two versions alone, `stated_page_count()`, which is `None` where the size of the file counts instead, and
-  `record_commit(page_count)`.
+  two versions alone, `names_wal_mode()`, whether they say that the database uses a write-ahead log,
+  `stated_page_count()`, which is `None` where the size of the file counts instead, and `record_commit(page_count)`.
 - `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, whose `number()` is the one in a header, and
   `AutoVacuum`. The `Default` of `NewDatabase` is what SQLite starts with: pages of 4096 bytes with none reserved, UTF-8,
   and no auto-vacuum.
@@ -215,7 +215,7 @@ have none either.
   compares a record with a number or NULL, it takes the first byte of a type for the whole one, which
   `compare_damaged_record` follows and `compare_record` does not.
 - A text of a damaged UTF-16 database converts as SQLite converts it, so `NOCASE` and `RTRIM` keep its order.
-- The write-ahead log is not here; `DatabaseHeader::read_version` says whether a database uses one.
+- The write-ahead log is not here; `DatabaseHeader::names_wal_mode` says whether a database uses one.
 
 ## License
 

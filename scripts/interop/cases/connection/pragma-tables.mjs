@@ -1,10 +1,12 @@
+import { byOtherConnection, compareSideStatements } from '../../connection/side-files.mjs';
 import { createStatementCases } from '../../planner/sessions.mjs';
 import { beforeRunning } from '../../rtree/failures.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
+import { createTopicCases } from '../../topics.mjs';
 import { encodeText } from '../../values.mjs';
 
 // The PRAGMAs that a statement reads as tables, such as pragma_table_info: their columns, their rows beside those of
-// the statement, their arguments, and what else SQL does with a table. Each statement is compared with its plan. What a
+// the statement, their arguments, what else SQL does with a table, and which databases they open and look at. What a
 // statement does that is prepared before a change of the schema stands in tests/sqlite/src/pragma_tables.rt, since the
 // shell of sqlite3 keeps none.
 
@@ -439,4 +441,98 @@ const topics = [
   },
 ];
 
-export const connectionPragmaTableCases = createStatementCases('connection', topics);
+// Statements that are the first of their connection to open the temporary database.
+const openingTopics = [
+  {
+    name: 'a table made of the list of the databases',
+    statements: ['CREATE TEMP TABLE dbs AS SELECT seq, name FROM pragma_database_list', 'SELECT * FROM dbs'],
+  },
+  {
+    name: 'the list beside a PRAGMA of the temporary database',
+    statements: ["SELECT d.name FROM pragma_page_count('temp') AS p, pragma_database_list AS d"],
+  },
+  {
+    name: 'the list beside the temporary schema',
+    statements: ['SELECT d.name FROM pragma_database_list AS d LEFT JOIN temp.sqlite_schema AS s'],
+  },
+  {
+    name: 'the list behind a PRAGMA of the schema of the temporary database',
+    statements: ["SELECT * FROM pragma_table_info('x', 'temp')", 'PRAGMA database_list'],
+  },
+  {
+    name: 'the list behind a setting of the temporary database',
+    statements: ["SELECT * FROM pragma_locking_mode('temp')", 'PRAGMA database_list'],
+  },
+  {
+    // Here nothing opens it.
+    name: 'the list behind a table that is not there',
+    statements: [
+      "SELECT * FROM pragma_table_info('missing')",
+      "SELECT * FROM pragma_table_info('x', 'nope')",
+      'PRAGMA database_list',
+    ],
+  },
+];
+
+const shop = [
+  'CREATE TABLE author(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)',
+  'CREATE TABLE book(title TEXT PRIMARY KEY, author INTEGER REFERENCES author)',
+  "INSERT INTO author VALUES (1, 'Jane')",
+  "INSERT INTO book VALUES ('Emma', 1)",
+];
+
+const attachSide = ["ATTACH 'side.db' AS side", 'SELECT count(*) FROM side.item'];
+
+// What names main does not look at the database that another connection has locked.
+const mainQuestions = [
+  ['table_info', 'author'], ['table_xinfo', 'author'], ['index_list', 'author'],
+  ['index_info', 'sqlite_autoindex_author_1'], ['index_xinfo', 'sqlite_autoindex_author_1'],
+  ['foreign_key_list', 'book'], ['foreign_key_check', 'book'], ['table_list', 'book'],
+];
+
+const sideTopics = [
+  {
+    name: 'a lock on another database',
+    files: { 'side.db': { setup: ['CREATE TABLE item(a UNIQUE)', 'INSERT INTO item VALUES (1)'] } },
+    statements: [
+      ...attachSide,
+      byOtherConnection('BEGIN EXCLUSIVE'),
+      ...mainQuestions.flatMap(([name, argument]) => [
+        `PRAGMA main.${name}(${argument})`,
+        ...(name === 'table_list' ? [] : [`SELECT * FROM pragma_${name}('${argument}', 'main')`]),
+      ]),
+      'PRAGMA main.optimize(-1)',
+      'PRAGMA main.optimize',
+      'SELECT tbl FROM main.sqlite_stat1 ORDER BY tbl',
+      // Without a name each database counts.
+      'PRAGMA table_info(author)',
+      'PRAGMA optimize(-1)',
+      byOtherConnection('COMMIT'),
+      'PRAGMA table_info(author)',
+    ],
+  },
+  {
+    name: 'statistics that another connection wrote',
+    files: { 'side.db': { setup: ['CREATE TABLE item(a UNIQUE)', 'INSERT INTO item VALUES (1)'] } },
+    statements: [
+      ...attachSide,
+      'ANALYZE main',
+      'SELECT * FROM pragma_optimize(-1)',
+      byOtherConnection('ANALYZE'),
+      'SELECT * FROM pragma_optimize(-1)',
+      'SELECT * FROM pragma_optimize(-1)',
+      'PRAGMA optimize(-1)',
+    ],
+  },
+];
+
+export const connectionPragmaTableCases = [
+  ...createStatementCases('connection', topics),
+  ...createTopicCases({
+    subject: 'pragma tables',
+    firstSeed: 0,
+    topics: [...openingTopics, ...sideTopics],
+    check: (bench, { statements, files }, { encoding }) =>
+      compareSideStatements(bench, statements, { encoding: encoding, files: files, setup: shop }),
+  }),
+];

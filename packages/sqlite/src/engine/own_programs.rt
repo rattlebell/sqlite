@@ -16,6 +16,7 @@ use rattlebell__sqlite_vm::{
 use crate::core::blob_place::BlobAccess;
 use crate::core::parameter_slots::encode_slots;
 use crate::engine::deep_stack::Stack;
+use crate::engine::schemas::try_encodings;
 use crate::engine::state::CompileFailure;
 use crate::engine::tasks::Rows;
 
@@ -44,17 +45,14 @@ pub(crate) trait RunProgram {
         Ok(rows)
     }
 
-    /// The bytes of a page of a database, whose texts are in `encoding`, as far as they are known without a look at its
-    /// file. Within a statement that is what the statement finds there.
-    fn known_page_bytes(&mut self, database: DatabaseId, encoding: TextEncoding) -> Result<usize, CallError> {
-        let program = fact_program(encoding, database, DatabaseFact::PageSize).map_err(CompileFailure::from)?;
-        let mut page_bytes = 0;
-        self.run(program, &mut |row| {
-            page_bytes = integer_of(row, 0).unwrap_or(0) as usize;
-            Ok(())
-        })?;
-        Ok(page_bytes)
+    /// The bytes of a page of a database as far as they are known without a look at its file, or `None` where that alone
+    /// tells them, as within a statement.
+    fn known_page_bytes(&mut self, _: DatabaseId) -> Result<Option<usize>, CallError> {
+        Ok(None)
     }
+
+    /// Whether the machine has its temporary database open, also where a statement around the program opened it.
+    fn has_temporary(&self) -> bool;
 
     /// The machine of the connection, or `None` where a statement stands around the program. That can be in the middle
     /// of changing a schema or of a call of a virtual table, and it ends with a failure of the program behind a row.
@@ -109,8 +107,12 @@ impl RunProgram for OwnRunner<'_> {
         Ok(rows.into_iter().map(|row| in_utf8(row, encoding)).collect())
     }
 
-    fn known_page_bytes(&mut self, database: DatabaseId, _: TextEncoding) -> Result<usize, CallError> {
-        Ok(self.machine.known_geometry(database)?.page_size())
+    fn known_page_bytes(&mut self, database: DatabaseId) -> Result<Option<usize>, CallError> {
+        Ok(Some(self.machine.known_geometry(database)?.page_size()))
+    }
+
+    fn has_temporary(&self) -> bool {
+        self.machine.has_temporary()
     }
 
     fn idle_machine(&self) -> Option<&Machine> {
@@ -136,6 +138,10 @@ impl RunProgram for NestedRunner<'_> {
         self.host.run_each(statement, take_row)
     }
 
+    fn has_temporary(&self) -> bool {
+        self.host.has_temporary()
+    }
+
     fn idle_machine(&self) -> Option<&Machine> {
         None
     }
@@ -143,6 +149,16 @@ impl RunProgram for NestedRunner<'_> {
     fn stack(&self) -> Stack<'_> {
         self.stack
     }
+}
+
+/// Runs the program that `write` writes as `run_as_statement`, and answers its rows. It rests on no schema, so it may be
+/// the first that meets the encoding of the main database, and is written in each until one is right, `known` first.
+pub(crate) fn run_in_any_encoding(
+    runner: &mut dyn RunProgram,
+    known: TextEncoding,
+    write: impl Fn(TextEncoding) -> Result<Arc<Program>, BuildError>,
+) -> Result<Rows, CompileFailure> {
+    try_encodings(known, |encoding| Ok(runner.run_as_statement(write(encoding)?, encoding)?))
 }
 
 /// Where a column stands whose values `value_program` finds.
@@ -172,13 +188,13 @@ pub(crate) struct StoredHeader {
 
 /// Gives the row that `header_of` reads.
 pub(crate) fn header_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[reading(database)], |routine| push_header(routine, database))
+    build(encoding, &[use_to_read(database)], |routine| push_header(routine, database))
 }
 
 /// Gives that row, and then one that `schema_row_of` reads for each row of the schema table, in the order of the
 /// rowids.
 pub(crate) fn schema_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[reading(database)], |routine| {
+    build(encoding, &[use_to_read(database)], |routine| {
         push_header(routine, database);
         let source = TableSource::Stored { database, root: Root::Page(PageNumber::FIRST) };
         let cursor = routine.table_cursor(source, SCHEMA_COLUMN_COUNT);
@@ -200,7 +216,7 @@ pub(crate) fn schema_program(encoding: TextEncoding, database: DatabaseId) -> Re
 }
 
 /// Opens databases, and gives these rows, whose texts are in UTF-8. It is `VmError::SchemaChanged` where a database that
-/// it uses `under_schema` has another one by now.
+/// it has a `use_under_schema` of has another one by now.
 pub(crate) fn rows_program(
     encoding: TextEncoding,
     databases: &[DatabaseUse],
@@ -223,7 +239,7 @@ pub(crate) fn fact_program(
     database: DatabaseId,
     fact: DatabaseFact,
 ) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[reading(database)], |routine| {
+    build(encoding, &[use_to_read(database)], |routine| {
         let into = routine.register();
         routine.push(Instruction::ReadDatabase { database, fact, into });
         routine.push(Instruction::EmitRow { values: into.into() });
@@ -237,7 +253,7 @@ pub(crate) fn field_change_program(
     field: HeaderField,
     number: i32,
 ) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[writing(database)], |routine| {
+    build(encoding, &[use_to_write(database)], |routine| {
         let values = routine.registers(1);
         routine.push(Instruction::Load { value: Value::Integer(i64::from(number)), into: values });
         for value in registers_of(values) {
@@ -253,7 +269,7 @@ pub(crate) fn vacuum_mode_program(
     database: DatabaseId,
     is_incremental: bool,
 ) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[writing(database)], |routine| {
+    build(encoding, &[use_to_write(database)], |routine| {
         let (value, end) = (routine.register(), routine.label());
         routine.push(Instruction::ReadDatabase { database, fact: DatabaseFact::AutoVacuum, into: value });
         let is_off = Condition::IsFalse { register: value, if_null: false };
@@ -266,7 +282,7 @@ pub(crate) fn vacuum_mode_program(
 
 /// Begins a transaction that writes a database, changes nothing, and gives no row.
 pub(crate) fn writing_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[writing(database)], |_| ())
+    build(encoding, &[use_to_write(database)], |_| ())
 }
 
 /// Gives up to `pages` free pages of a database back, and gives no row. The branch `PragTyp_INCREMENTAL_VACUUM` of
@@ -276,7 +292,7 @@ pub(crate) fn vacuuming_program(
     database: DatabaseId,
     pages: i32,
 ) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[writing(database)], |routine| {
+    build(encoding, &[use_to_write(database)], |routine| {
         let left = routine.registers(1);
         routine.push(Instruction::Load { value: Value::Integer(i64::from(pages)), into: left });
         let (each, end) = (routine.label(), routine.label());
@@ -295,7 +311,7 @@ pub(crate) fn connecting_program(
     encoding: TextEncoding,
     table: &Arc<VirtualTable>,
 ) -> Result<Arc<Program>, BuildError> {
-    build(encoding, &[reading(DatabaseId::MAIN)], |routine| {
+    build(encoding, &[use_to_read(DatabaseId::MAIN)], |routine| {
         let table = routine.virtual_table(Arc::clone(table));
         routine.push(Instruction::VirtualConnect { table });
     })
@@ -320,8 +336,8 @@ pub(crate) fn transaction_program(
 pub(crate) fn value_program(place: &ValueColumn, access: BlobAccess) -> Result<Arc<Program>, BuildError> {
     let ValueColumn { database, root, column, column_count, schema_cookie, encoding } = *place;
     let used = match access {
-        BlobAccess::Read => reading(database),
-        BlobAccess::ReadWrite => writing(database),
+        BlobAccess::Read => use_to_read(database),
+        BlobAccess::ReadWrite => use_to_write(database),
     };
     let used = DatabaseUse { schema_cookie: Some(schema_cookie), ..used };
     build_with_parameters(encoding, &[used], 1, |routine| {
@@ -395,19 +411,19 @@ fn build_with_parameters(
     Ok(Arc::new(program.build()?))
 }
 
-/// Reads a database whatever its schema is.
-pub(crate) fn reading(database: DatabaseId) -> DatabaseUse {
+/// The use of a program that reads a database whatever its schema is.
+pub(crate) fn use_to_read(database: DatabaseId) -> DatabaseUse {
     DatabaseUse { database, write: None, schema_cookie: None }
 }
 
-/// Reads the database of a schema as long as it has that one.
-pub(crate) fn under_schema(schema: &DatabaseSchema) -> DatabaseUse {
-    DatabaseUse { schema_cookie: Some(schema.header().cookie), ..reading(schema.database()) }
+/// The use of one that reads the database of a schema as long as it has that one.
+pub(crate) fn use_under_schema(schema: &DatabaseSchema) -> DatabaseUse {
+    DatabaseUse { schema_cookie: Some(schema.header().cookie), ..use_to_read(schema.database()) }
 }
 
-/// Writes it whatever its schema is.
-fn writing(database: DatabaseId) -> DatabaseUse {
-    DatabaseUse { write: Some(WriteIntent::Reserved), ..reading(database) }
+/// The use of one that writes a database whatever its schema is.
+fn use_to_write(database: DatabaseId) -> DatabaseUse {
+    DatabaseUse { write: Some(WriteIntent::Reserved), ..use_to_read(database) }
 }
 
 fn push_header(routine: &mut RoutineBuilder, database: DatabaseId) {
