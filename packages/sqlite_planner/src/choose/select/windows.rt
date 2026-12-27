@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+//! A query with windows, whose rows go through them behind its loops. `sqlite3WindowRewrite` in `window.c`, and what
+//! `sqlite3Select` does with `pWin`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundColumn, BoundExpression, BoundExpressionKind, BoundFrame, BoundFrameBound, BoundSourceKind, ColumnIndex,
+    RowField, RowReference,
+};
+
+use crate::choose::select::core::CoreQuestion;
+use crate::choose::select::WantedRows;
+use crate::choose::subquery::CopiedQuery;
+use crate::choose::Chooser;
+use crate::cost::estimate::LogEstimate;
+use crate::error::PlanError;
+use crate::expression::computed_row::ExpressionPlace;
+use crate::expression::window::{own_calls, WindowArguments, WindowCall, WindowStep};
+use crate::plan::loops::LoopPlan;
+use crate::plan::select::SelectPlan;
+use crate::plan::window::WindowPlan;
+use crate::rewrite::windows::{step_over_window, ComparedWindows, NamedTerms, OrderedQuery, WindowedQuery};
+
+impl Chooser<'_> {
+    /// The query with a step of its own for the calls over its first window, or `None` where it has no window. Those
+    /// over others are left to the plan of the query within. It is in a box, and a frame of its own keeps it off the
+    /// stack of the queries within each other.
+    #[inline(never)]
+    pub(crate) fn over_window(&mut self, question: CoreQuestion<'_>) -> Result<Option<Box<WindowedQuery>>, PlanError> {
+        let CoreQuestion { query, order_by, .. } = question;
+        if own_calls(query, order_by).is_empty() {
+            return Ok(None);
+        }
+        self.known_rows.take_in_sources(&query.sources);
+        let ordered = OrderedQuery {
+            query,
+            order_by,
+            keeps_results: question.keeps_results(query.is_distinct),
+            named_terms: match question.wanted {
+                // The ORDER BY of a merge comes behind the copy.
+                WantedRows::Merged { .. } => NamedTerms::Merged,
+                _ if self.inner_queries.copy.is_some() => NamedTerms::Copied,
+                _ => NamedTerms::Resolved,
+            },
+            compared: match self.inner_queries.copy {
+                _ if self.inner_queries.below_windows.contains(&query.original) => ComparedWindows::Written,
+                Some(CopiedQuery::WhileWriting(from)) => ComparedWindows::Copied(from),
+                Some(CopiedQuery::BeforeGathering) | None => ComparedWindows::Resolved,
+            },
+            place_of_results: question.wanted.place_of_results(),
+        };
+        let allowance = &mut self.inner_queries.expressions;
+        let around = (&self.known_rows, &self.first_calls);
+        let windowed = step_over_window(ordered, around, &mut self.numbering, allowance)?;
+        self.first_calls.take_in_alike(&windowed.alike_columns);
+        self.shared_reads.count(&windowed.copied_reads);
+        self.take_in_step(&windowed);
+        Ok(Some(Box::new(windowed)))
+    }
+
+    /// Remembers what whoever reads a row of a window has to know of it.
+    fn take_in_step(&mut self, WindowedQuery { query, step, written_calls, .. }: &WindowedQuery) {
+        for source in &query.sources {
+            if let BoundSourceKind::Query { query, .. } = &source.kind {
+                self.inner_queries.below_windows.insert(query.first.original());
+                self.known_rows.take_in_results(step.rows, &query.columns);
+            }
+        }
+        self.known_rows.functions.insert(step.values);
+        for (place, call) in written_calls.iter().enumerate() {
+            let written: BoundExpression = BoundExpression::plain(BoundExpressionKind::Window(Arc::clone(call)));
+            if self.known_rows.can_give_subtype(&written) {
+                let field = RowField::Column(ColumnIndex::new(place));
+                self.known_rows.with_subtypes.insert(BoundColumn { row: RowReference::Source(step.values), field });
+            }
+        }
+    }
+
+    /// The plan of a step over the rows of these loops, of which there are about `row_count`.
+    pub(crate) fn window_plan(
+        &mut self,
+        step: &WindowStep,
+        loops: LoopPlan<SelectPlan>,
+        row_count: LogEstimate,
+    ) -> Result<WindowPlan, PlanError> {
+        let calls = self.within_rows(row_count, |chooser| {
+            step.calls.iter().map(|call| chooser.window_call(call)).collect::<Result<_, _>>()
+        })?;
+        let frame = BoundFrame {
+            unit: step.frame.unit,
+            start: self.frame_bound(&step.frame.start)?,
+            end: self.frame_bound(&step.frame.end)?,
+            exclusion: step.frame.exclusion,
+        };
+        let step = WindowStep {
+            input: step.input,
+            rows: step.rows,
+            partition: step.partition.clone(),
+            order: step.order.clone(),
+            frame,
+            values: step.values,
+            calls,
+            sees_to_order: step.sees_to_order,
+        };
+        Ok(WindowPlan::new(loops, step))
+    }
+
+    fn window_call(&mut self, call: &WindowCall) -> Result<WindowCall<SelectPlan>, PlanError> {
+        let arguments = match &call.arguments {
+            WindowArguments::Columns(places) => WindowArguments::Columns(places.clone()),
+            WindowArguments::Computed(arguments) => {
+                // The function reads their subtypes.
+                let place = ExpressionPlace { needs_subtype: true, ..ExpressionPlace::VALUE };
+                WindowArguments::Computed(self.expressions_at(arguments, place)?)
+            }
+        };
+        Ok(WindowCall {
+            function: Arc::clone(&call.function),
+            collation: call.collation.clone(),
+            arguments,
+            filter: call.filter,
+            counts_as_query: call.counts_as_query,
+        })
+    }
+
+    fn frame_bound(&mut self, bound: &BoundFrameBound) -> Result<BoundFrameBound<SelectPlan>, PlanError> {
+        Ok(match bound {
+            BoundFrameBound::Unbounded => BoundFrameBound::Unbounded,
+            BoundFrameBound::CurrentRow => BoundFrameBound::CurrentRow,
+            BoundFrameBound::Preceding(distance) => BoundFrameBound::Preceding(Arc::new(self.expression(distance)?)),
+            BoundFrameBound::Following(distance) => BoundFrameBound::Following(Arc::new(self.expression(distance)?)),
+        })
+    }
+}

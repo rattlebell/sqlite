@@ -1,0 +1,336 @@
+#![dialect(Rust)]
+
+//! The columns of the rows that go through a window. `selectWindowRewriteExprCb` in `window.c`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    numbered_column, BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundResultColumn, BoundSelect,
+    BoundSourceKind, BoundWindowCall, ColumnIndex, CommonTableId, Likeness, RowField, RowReference, SourceId,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::allowance::{Allowance, PASSED_PARTS};
+use crate::expression::computed_row::{read_from, ExpressionPlace};
+use crate::expression::definition::{has_query, is_call_of, read_source};
+use crate::expression::inner_query::{map_with_queries, moved_copy, QueryMap};
+use crate::expression::known_rows::KnownRows;
+use crate::expression::mapping::Mapped;
+use crate::expression::window::window_calls;
+use crate::rewrite::windows::collations::{as_column, compare_anew};
+use crate::rewrite::windows::{reads_calls_over_queries, OtherForms};
+
+/// A call over a window with what becomes of it.
+pub(crate) struct PlacedCall {
+    pub(crate) call: Arc<BoundWindowCall>,
+    /// Which call of the step at hand it is, or `None` where the query within computes it.
+    pub(crate) of_step: Option<ColumnIndex>,
+}
+
+/// The results of the query within, while it becomes known what the query around it reads.
+pub(crate) struct RowColumns<'q> {
+    query: &'q BoundQuery,
+    known_rows: &'q KnownRows,
+    forms: &'q dyn OtherForms,
+    /// The sources of the query, which the one around it no longer has.
+    sources: BTreeSet<SourceId>,
+    /// The number by which the query around it names a row.
+    rows: SourceId,
+    /// The number by which it names what the calls of its step give.
+    calls: SourceId,
+    values: Vec<BoundExpression>,
+    /// Where each column of the sources stands first.
+    places: BTreeMap<BoundColumn, ColumnIndex>,
+    /// The places of the calls, and of the columns that stand for one, by what `numbers_in` finds in each. A query with
+    /// many windows would else compare each of its calls with all others, and so would every query within.
+    others: BTreeMap<Vec<i64>, Vec<usize>>,
+    /// The places of what `add_all` got.
+    listed: BTreeSet<usize>,
+    /// For the column of a function over gathered rows the first one that has the same function.
+    alike: Vec<(ColumnIndex, ColumnIndex)>,
+    /// The common tables that the values read.
+    copied_reads: Vec<CommonTableId>,
+    /// Whether an expression read a function over the rows that the query gathers.
+    reads_aggregate: bool,
+    /// The calls that are left in the expression at hand.
+    open_calls: VecDeque<PlacedCall>,
+    /// How many comparisons nobody has paid for yet, and how many can be paid for at most.
+    compared: usize,
+    affordable: usize,
+}
+
+impl<'q> RowColumns<'q> {
+    /// None yet, for a query whose rows and whose calls get these numbers.
+    pub(crate) fn new(
+        query: &'q BoundQuery,
+        (known_rows, forms): (&'q KnownRows, &'q dyn OtherForms),
+        rows: SourceId,
+        calls: SourceId,
+    ) -> RowColumns<'q> {
+        RowColumns {
+            query,
+            known_rows,
+            forms,
+            sources: query.sources.iter().map(|source| source.id).collect(),
+            rows,
+            calls,
+            values: Vec::new(),
+            places: BTreeMap::new(),
+            others: BTreeMap::new(),
+            listed: BTreeSet::new(),
+            alike: Vec::new(),
+            copied_reads: Vec::new(),
+            reads_aggregate: false,
+            open_calls: VecDeque::new(),
+            compared: 0,
+            affordable: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Whether what `read` got has a function over gathered rows outside of a window, as SQLite asks for HAVING once more
+    /// here.
+    pub(crate) fn reads_aggregate(&self) -> bool {
+        self.reads_aggregate
+    }
+
+    /// What each column has the value of.
+    pub(crate) fn values(&self) -> &[BoundExpression] {
+        &self.values
+    }
+
+    /// The common tables that the columns read, each of which is a copy.
+    pub(crate) fn copied_reads(&self) -> &[CommonTableId] {
+        &self.copied_reads
+    }
+
+    /// The columns that have the same function over gathered rows as another one, each with the first of those.
+    pub(crate) fn alike(&self) -> Vec<(BoundColumn, ColumnIndex)> {
+        let column = |place| BoundColumn { row: RowReference::Source(self.rows), field: RowField::Column(place) };
+        self.alike.iter().map(|(place, first)| (column(*place), *first)).collect()
+    }
+
+    /// An expression of the query as the one around it computes it: with a column of the row in place of each column of
+    /// the sources, each function over gathered rows, and each call that the query within computes. `calls` are its
+    /// calls over windows, in their order.
+    pub(crate) fn read(
+        &mut self,
+        expression: &BoundExpression,
+        calls: VecDeque<PlacedCall>,
+        allowance: &mut Allowance,
+    ) -> Result<BoundExpression, PlanError> {
+        self.open_calls = calls;
+        self.affordable = allowance.remaining().saturating_mul(PASSED_PARTS);
+        let read = map_with_queries((expression, ExpressionPlace::VALUE), self)?;
+        self.pay(allowance)?;
+        Ok(read)
+    }
+
+    /// Puts these behind the columns, also those that are there already, and gives their places.
+    pub(crate) fn add_all<'e>(&mut self, values: impl IntoIterator<Item = &'e BoundExpression>) -> Range<usize> {
+        let start = self.values.len();
+        values.into_iter().for_each(|value| self.add(value));
+        self.listed.extend(start..self.values.len());
+        start..self.values.len()
+    }
+
+    /// The last column that is the same as an expression.
+    pub(crate) fn last_like(
+        &mut self,
+        expression: &BoundExpression,
+        allowance: &mut Allowance,
+    ) -> Result<Option<ColumnIndex>, PlanError> {
+        self.compared = self.compared.saturating_add(self.values.len());
+        self.pay(allowance)?;
+        if self.forms.is_like_none(expression) {
+            return Ok(None);
+        }
+        let last = self.values.iter().rposition(|value| value.likeness(expression) == Likeness::Same);
+        Ok(last.map(ColumnIndex::new))
+    }
+
+    /// The columns as the query around the one that has them sees them.
+    pub(crate) fn describe(&self) -> Vec<BoundResultColumn> {
+        let described = self.values.iter().enumerate().map(|(place, value)| BoundResultColumn {
+            name: numbered_column(place),
+            declared_type: None,
+            affinity: value.affinity,
+            collation: value.collation.clone(),
+            is_text_with_numbers: self.is_text_with_numbers(value),
+        });
+        described.collect()
+    }
+
+    /// Whether a value is a column of a query behind FROM that has numbers though its affinity is TEXT.
+    fn is_text_with_numbers(&self, value: &BoundExpression) -> bool {
+        let BoundExpressionKind::Column(BoundColumn {
+            row: RowReference::Source(source),
+            field: RowField::Column(column),
+        }) = &value.kind
+        else {
+            return false;
+        };
+        let source = self.query.sources.iter().find(|own| own.id == *source);
+        match source.map(|source| &source.kind) {
+            Some(BoundSourceKind::Query { query, .. }) => {
+                query.columns.get(column.position()).is_some_and(|column| column.is_text_with_numbers)
+            }
+            _ => false,
+        }
+    }
+
+    fn add(&mut self, value: &BoundExpression) {
+        let place = self.values.len();
+        match &value.kind {
+            BoundExpressionKind::Column(column) if !self.is_gathered(value) => {
+                self.places.entry(*column).or_insert(ColumnIndex::new(place));
+            }
+            _ => self.others.entry(numbers_in(value)).or_default().push(place),
+        }
+        self.copied_reads.extend(value.read_common_tables());
+        self.values.push(moved_copy(value));
+    }
+
+    /// What reads a value here, which gets a column unless it has one.
+    fn read_value(&mut self, value: &BoundExpression) -> BoundExpression {
+        let can_be_known = !self.forms.is_like_none(value);
+        let known = if can_be_known { self.place_of(value) } else { None };
+        let place = match known {
+            Some(place) => place,
+            None => {
+                let place = ColumnIndex::new(self.values.len());
+                if let Some(first) = self.first_like(value).filter(|_| can_be_known) {
+                    self.alike.push((place, first));
+                }
+                self.add(value);
+                place
+            }
+        };
+        as_column(read_from(value, self.rows, place))
+    }
+
+    /// The column that a value has already. SQLite finds a function over gathered rows only among those that came in a
+    /// list, and gives each other one a column of its own.
+    fn place_of(&mut self, value: &BoundExpression) -> Option<ColumnIndex> {
+        let is_gathered = self.is_gathered(value);
+        if let (BoundExpressionKind::Column(column), false) = (&value.kind, is_gathered) {
+            return self.places.get(column).copied();
+        }
+        let part_count = value.expressions_outside_queries().count();
+        let comparisons = self.others_beside(value).len().saturating_add(1);
+        self.compared = self.compared.saturating_add(comparisons.saturating_mul(part_count));
+        // The statement is refused then, once the expression at hand is read.
+        if self.compared > self.affordable {
+            return Some(ColumnIndex::new(0));
+        }
+        let mut found = self.others_beside(value).iter().filter(|place| !is_gathered || self.listed.contains(place));
+        found.find(|place| self.is_like(**place, value)).copied().map(ColumnIndex::new)
+    }
+
+    /// The first column with the same function over gathered rows.
+    fn first_like(&self, value: &BoundExpression) -> Option<ColumnIndex> {
+        let mut found = self.others_beside(value).iter();
+        found.find(|place| self.is_like(**place, value)).copied().map(ColumnIndex::new)
+    }
+
+    /// Those of `others` that can be the same as a value.
+    fn others_beside(&self, value: &BoundExpression) -> &[usize] {
+        self.others.get(&numbers_in(value)).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn is_like(&self, place: usize, value: &BoundExpression) -> bool {
+        self.values.get(place).is_some_and(|other| other.likeness(value) == Likeness::Same)
+    }
+
+    /// Whether it is a function over the rows that the query or one around it gathers.
+    fn is_gathered(&self, value: &BoundExpression) -> bool {
+        let is_known = |source: SourceId| self.known_rows.functions.contains(&source);
+        is_call_of(value, self.query.id) || read_source(value).is_some_and(is_known)
+    }
+
+    /// What reads a call over a window, or `None` for one of a query within the expression at hand.
+    fn read_call(&mut self, part: &BoundExpression, call: &Arc<BoundWindowCall>) -> Option<BoundExpression> {
+        let is_next = self.open_calls.front().is_some_and(|open| is_same_call(&open.call, call));
+        let open = if is_next { self.open_calls.pop_front() } else { None }?;
+        Some(match open.of_step {
+            Some(place) => read_from(part, self.calls, place),
+            None => self.read_value(part),
+        })
+    }
+
+    /// Takes what the comparisons cost.
+    fn pay(&mut self, allowance: &mut Allowance) -> Result<(), PlanError> {
+        let cost = self.compared / PASSED_PARTS;
+        self.compared %= PASSED_PARTS;
+        allowance.take(cost)
+    }
+}
+
+/// The integers in an expression and the places of the columns that it reads, in their order. Two expressions with
+/// `Likeness::Same` have the same ones.
+fn numbers_in(expression: &BoundExpression) -> Vec<i64> {
+    let numbers = expression.expressions_outside_queries().filter_map(|(part, _)| match &part.kind {
+        BoundExpressionKind::Literal(Value::Integer(value)) => Some(*value),
+        BoundExpressionKind::Column(column) => Some(match column.field {
+            RowField::Column(place) => i64::try_from(place.position()).unwrap_or(i64::MAX),
+            RowField::Rowid => -1,
+        }),
+        _ => None,
+    });
+    numbers.collect()
+}
+
+/// Whether both are the one call at one place of a query. As `is_same_place` for expressions.
+fn is_same_call(one: &Arc<BoundWindowCall>, other: &Arc<BoundWindowCall>) -> bool {
+    Arc::ptr_eq(one, other)
+}
+
+impl QueryMap for RowColumns<'_> {
+    fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
+        let read = match &part.kind {
+            BoundExpressionKind::Window(call) => self.read_call(part, call),
+            _ if self.finds(part) => {
+                self.reads_aggregate |= is_call_of(part, self.query.id);
+                Some(self.read_value(part))
+            }
+            _ => None,
+        };
+        read.map_or_else(|| Mapped::Kept(vec![place; part.operands().len()]), Mapped::Replaced)
+    }
+
+    /// Whether it is a value of a row of the query, or of one that it gathers. A function over the rows that a query
+    /// around gathers counts too: it is `TK_AGG_FUNCTION`, whichever query it belongs to.
+    fn finds(&self, part: &BoundExpression) -> bool {
+        self.is_gathered(part) || read_source(part).is_some_and(|source| self.sources.contains(&source))
+    }
+
+    fn settle(&self, part: &mut BoundExpression) {
+        compare_anew(part);
+    }
+
+    /// A function over gathered rows has another column in the copy, so that SQLite no longer sees that DISTINCT and
+    /// ORDER BY ask for the same, or that two windows are. DISTINCT alone never sees it of a result with a query.
+    fn pass_named_result(
+        &mut self,
+        query: &BoundQuery,
+        result: ColumnIndex,
+        _place: ExpressionPlace,
+    ) -> Result<Option<BoundExpression>, PlanError> {
+        let result = query.results.get(result.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        let has_gathered = result.expressions_outside_queries().any(|(part, _)| self.is_gathered(part));
+        let is_compared = !window_calls(result).is_empty() || query.is_distinct && !has_query(result);
+        let is_apart = has_gathered && is_compared;
+        // The query within gathers a function over a query once more for the copy, whoever asks for that.
+        if !is_apart && !reads_calls_over_queries(result, self.query.id) {
+            return Ok(None);
+        }
+        let copy = map_with_queries((result, ExpressionPlace::VALUE), self)?;
+        Ok(is_apart.then_some(copy))
+    }
+}

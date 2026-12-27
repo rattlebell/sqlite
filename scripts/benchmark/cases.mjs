@@ -53,7 +53,7 @@ const buildCodes = (count) => buildList(count, (i) => [formatCode(shuffleNumber(
 // the table. The database is a list of { sql, rows }, each a statement and the values of its runs. What is timed is
 // every text with every row of values, by one of the ways that tests/src/interop/benchmark.rt describes.
 //
-// A window is common too, but the planner of the package refuses it so far.
+// A window is common too, but no case measures one so far.
 export const cases = [
   {
     name: 'open',
