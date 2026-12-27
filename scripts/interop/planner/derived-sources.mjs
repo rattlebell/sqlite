@@ -6,6 +6,7 @@ import { buildJoin, buildQueryOver, joinSources } from './joins.mjs';
 import { buildSource, nameSource } from './scopes.mjs';
 import { innerQueriesOver, operators, writeCompoundOrder, writeQuery, writeValues } from './statements.mjs';
 import { buildJoinedTables } from './tables.mjs';
+import { withoutLongTexts } from './windows.mjs';
 
 // Queries made from a seed that read other queries behind FROM: over a table, over a join, over another such query, or
 // over a list of rows, and a join in parentheses, which SQLite takes for such a query too. Among the tables that they
@@ -332,6 +333,12 @@ export const buildNamedQueryWithoutFault = buildNamedQueryWith({ hasFault: true 
 const compounds = { takesCompounds: true };
 export const buildCompoundViews = buildViewsWith(compounds);
 export const buildCompoundQuery = buildNamedQueryWith(compounds);
+
+// The same, where many of the queries at every place have calls over windows, some compounds among them.
+const windows = { takesWindows: true };
+export const buildWindowViews = buildViewsWith(windows);
+export const buildWindowQuery = withoutLongTexts((random, database, encoding) =>
+  buildNamedQueryWith({ ...windows, takesCompounds: isPicked(random, 4) })(random, database, encoding));
 
 // The same, where most common tables read themselves. A view that fails takes each statement over it along, and most
 // leave few rows to go on from, so only every third database has any.

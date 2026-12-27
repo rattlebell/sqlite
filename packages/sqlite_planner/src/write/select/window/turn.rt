@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+
+//! One turn of the rows of a partition. `windowCodeOp` in `window.c`.
+
+use rattlebell__sqlite_schema::BoundFrameBound;
+use rattlebell__sqlite_syntax::FrameUnit;
+use rattlebell__sqlite_vm::{Comparison, Direction, Instruction, Label, Register};
+
+use crate::error::PlanError;
+use crate::plan::window::RowTurn;
+use crate::write::routine::RoutineWriter;
+use crate::write::select::window::partition::OpenWindow;
+
+/// The next turn of one kind, for a row or, unless rows count one by one, for all its peers.
+#[derive(Clone, Copy)]
+pub(crate) struct Turn {
+    pub(crate) turn: RowTurn,
+    /// How far the row has to be away. A number of rows or groups counts down, and the turn is left out until it is 0.
+    /// By the values of RANGE the turn comes again as long as the next row is far enough away.
+    pub(crate) countdown: Option<Register>,
+    /// Where to behind the last row. Without it that goes on behind the turn.
+    pub(crate) if_last: Option<Label>,
+}
+
+impl Turn {
+    /// One that waits for nothing.
+    pub(crate) fn of(turn: RowTurn) -> Turn {
+        Turn { turn, countdown: None, if_last: None }
+    }
+}
+
+impl OpenWindow<'_> {
+    /// Whether both ends of the frame lie on the same side of its row.
+    fn has_ends_on_one_side(&self) -> bool {
+        let frame = &self.plan.step.frame;
+        matches!(
+            (&frame.start, &frame.end),
+            (BoundFrameBound::Preceding(_), BoundFrameBound::Preceding(_))
+                | (BoundFrameBound::Following(_), BoundFrameBound::Following(_))
+        )
+    }
+}
+
+impl RoutineWriter<'_> {
+    pub(crate) fn write_turn(
+        &mut self,
+        window: &OpenWindow<'_>,
+        Turn { turn, countdown, if_last }: Turn,
+    ) -> Result<(), PlanError> {
+        let frame = &window.plan.step.frame;
+        if turn == RowTurn::TakenOut && matches!(frame.start, BoundFrameBound::Unbounded) {
+            return Ok(());
+        }
+        let (again, each_peer, done) = (self.code.label(), self.code.label(), self.code.label());
+        let is_repeated = countdown.is_some() && frame.unit == FrameUnit::Range;
+        self.code.place(again);
+        if let Some(distance) = countdown {
+            if is_repeated {
+                self.jump_by_distance(window, window.turn_test(turn, distance), done)?;
+            } else {
+                self.code.push(Instruction::JumpIfPositive { register: distance, subtract: 1, to: done });
+            }
+        }
+        if turn == RowTurn::GivenOut {
+            self.read_calls(window)?;
+        }
+
+        self.code.place(each_peer);
+        if is_repeated && window.has_ends_on_one_side() {
+            self.keep_in_order(window, turn, done);
+        }
+        let moved = match turn {
+            RowTurn::TakenIn => window.end,
+            RowTurn::TakenOut => window.start,
+            RowTurn::GivenOut => window.current,
+        };
+        match (turn, window.scan) {
+            (RowTurn::GivenOut, _) => self.give_out(window)?,
+            (RowTurn::TakenIn, Some(scan)) => self.code.push(Instruction::AddTo { register: scan.last, amount: 1 }),
+            (RowTurn::TakenOut, Some(scan)) => self.code.push(Instruction::AddTo { register: scan.first, amount: 1 }),
+            (RowTurn::TakenIn, None) => self.take_in(window, moved.cursor)?,
+            (RowTurn::TakenOut, None) => self.take_out(window, moved.cursor)?,
+        }
+        let cursor = moved.cursor.into();
+        if window.plan.last_turn == Some(turn) {
+            // The step goes to the row behind it all the same.
+            self.code.push(Instruction::Delete { cursor, is_counted: false, reported: None });
+        }
+
+        let has_next = self.code.label();
+        self.code.push(Instruction::Step { cursor, direction: Direction::Forwards, to: has_next, counted_as: None });
+        self.code.push(Instruction::Jump { to: if_last.unwrap_or(done) });
+        self.code.place(has_next);
+        if window.last_peers.is_some() {
+            let peers = self.read_columns(moved.cursor.into(), window.plan.step.order.places())?;
+            self.go_on_with_new_peers(window, (peers, moved.peers), each_peer);
+        }
+        if is_repeated {
+            self.code.push(Instruction::Jump { to: again });
+        }
+        self.code.place(done);
+        Ok(())
+    }
+
+    /// Goes behind the turn where the frame would begin behind its end otherwise, as it can where the first distance is
+    /// the greater one, or where the frame would end behind the newest row while others can still come.
+    fn keep_in_order(&mut self, window: &OpenWindow<'_>, turn: RowTurn, done: Label) {
+        let end = self.code.register();
+        if turn == RowTurn::TakenOut {
+            let start = self.code.register();
+            self.code.push(Instruction::Rowid { cursor: window.start.cursor, into: start });
+            self.code.push(Instruction::Rowid { cursor: window.end.cursor, into: end });
+            self.jump_by_registers(Comparison::GreaterOrEqual, start, end, false, done);
+        } else if let Some(newest) = window.newest {
+            self.code.push(Instruction::Rowid { cursor: window.end.cursor, into: end });
+            self.jump_by_registers(Comparison::GreaterOrEqual, end, newest, false, done);
+        }
+    }
+}
