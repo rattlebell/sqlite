@@ -29,7 +29,7 @@ use crate::core::pragma_values::parse_boolean;
 use crate::engine::checks::check_program;
 use crate::engine::own_programs::{fact_program, rows_program, use_to_read, use_under_schema, RunProgram};
 use crate::engine::questions::Refusal;
-use crate::engine::schemas::SchemaReading;
+use crate::engine::schemas::{SchemaReading, Schemas};
 use crate::engine::state::{set_flag, CompileFailure, CompilerState, TextOrigin};
 use crate::engine::tasks::pragma::reading::PragmaReading;
 use crate::engine::tasks::pragma::tables::HiddenColumn;
@@ -526,26 +526,35 @@ impl PragmaCall {
         catalog: &'c Catalog,
         has_rows: bool,
     ) -> Vec<&'c Arc<DatabaseSchema>> {
-        let asked = self.database.and_then(|database| catalog.schema(database));
-        let asked_name = asked.map(|schema| schema.name());
-        let table_in = |name| catalog.find_relation(asked_name, name).map(|(database, _)| database);
-        let found = match (pragma, &self.value.as_ref().map(PragmaValue::to_text)) {
+        let found = match (pragma, &self.value) {
             (SchemaPragma::TableList, _) | (SchemaPragma::TableInfo | SchemaPragma::TableExtendedInfo, Some(_)) => {
-                return match asked {
+                return match self.database.and_then(|database| catalog.schema(database)) {
                     Some(schema) => vec![schema],
                     None => catalog.databases().map(|(_, schema)| schema).collect(),
                 };
             }
             // A table without an index has no row and counts.
-            (SchemaPragma::IndexList, Some(name)) => table_in(name),
-            (SchemaPragma::ForeignKeyList, Some(name)) if has_rows => table_in(name),
-            // The name of a table WITHOUT ROWID stands for its primary key.
-            (SchemaPragma::IndexInfo | SchemaPragma::IndexExtendedInfo, Some(name)) if has_rows => {
-                catalog.find_index(asked_name, name).map(|(database, _)| database).or_else(|| table_in(name))
-            }
+            (SchemaPragma::IndexList, _) => self.find_named(pragma, catalog),
+            _ if has_rows => self.find_named(pragma, catalog),
             _ => None,
         };
         found.and_then(|database| catalog.schema(database)).into_iter().collect()
+    }
+
+    /// The database in which one that is about a single table or index finds its name, or `None` where none has it, and
+    /// for every other PRAGMA.
+    fn find_named(&self, pragma: SchemaPragma, catalog: &Catalog) -> Option<DatabaseId> {
+        let name = self.value.as_ref()?.to_text();
+        let asked = self.database.and_then(|database| catalog.schema(database)).map(|schema| schema.name());
+        let table = || catalog.find_relation(asked, &name).map(|(database, _)| database);
+        match pragma {
+            SchemaPragma::IndexList | SchemaPragma::ForeignKeyList => table(),
+            // The name of a table WITHOUT ROWID stands for its primary key.
+            SchemaPragma::IndexInfo | SchemaPragma::IndexExtendedInfo => {
+                catalog.find_index(asked, &name).map(|(database, _)| database).or_else(table)
+            }
+            SchemaPragma::TableList | SchemaPragma::TableInfo | SchemaPragma::TableExtendedInfo => None,
+        }
     }
 
     /// The answer counts once the databases are open under the schemas that it rests on, which stay from then on up to
@@ -562,8 +571,9 @@ impl PragmaCall {
     }
 
     /// What `take` makes of what the schemas of now say. Where no database is opened for that, no failure would show
-    /// that it is about an old schema, so their cookies are looked at before: that of the one it names alone, since any
-    /// other can be behind the lock of somebody else, but for the temporary one, whose views can read all of them.
+    /// that it is about an old schema, so their cookies are looked at before: that of the one it names, or in which it
+    /// finds its name, alone, since any other can be behind the lock of somebody else. All of them count for the
+    /// temporary one, whose views can read each, and for a PRAGMA that looks through all of them.
     fn read_schema<Answer>(
         &self,
         pragma: SchemaPragma,
@@ -573,11 +583,20 @@ impl PragmaCall {
         let refusal = if pragma == SchemaPragma::TableList { Refusal::Leaves } else { Refusal::Fails };
         // The temporary one is not opened for this before its first use.
         let (schemas, open) = (reading.compiler.schemas(), reading.open_databases());
-        let looked_at = match self.database {
-            Some(database) if database != DatabaseId::TEMPORARY => vec![database],
-            Some(_) | None => open.clone(),
+        let read = |runner: &mut dyn RunProgram| match (self.database, pragma) {
+            (Some(database), _) if database != DatabaseId::TEMPORARY => {
+                schemas.read_outdated([database], runner).map(drop)
+            }
+            (
+                None,
+                SchemaPragma::IndexList
+                | SchemaPragma::IndexInfo
+                | SchemaPragma::IndexExtendedInfo
+                | SchemaPragma::ForeignKeyList,
+            ) => self.read_named(pragma, schemas, runner),
+            _ => schemas.read_outdated(open.iter().copied(), runner).map(drop),
         };
-        let answered = schemas.try_under_new(&looked_at, reading.runner, |runner| {
+        let answered = schemas.try_behind_read(read, reading.runner, |runner| {
             let asked = schemas.ask(TextOrigin::Connection, refusal, runner, |state, environment, _| {
                 let rows = self.schema_rows(pragma, state, environment)?;
                 let mut opened = self.opened_databases(pragma, &state.catalog, !rows.is_empty());
@@ -588,6 +607,31 @@ impl PragmaCall {
             take(asked, runner)
         });
         Ok(answered?)
+    }
+
+    /// Reads the schema of the database in which `find_named` finds the name, where that is an old one. Where none has
+    /// the name, every schema in reach is read that is old or was never read, as for a text that names no known table.
+    fn read_named(
+        &self,
+        pragma: SchemaPragma,
+        schemas: &Schemas,
+        runner: &mut dyn RunProgram,
+    ) -> Result<(), CompileFailure> {
+        if self.value.is_none() {
+            return Ok(());
+        }
+        let find = || self.find_named(pragma, &schemas.state().get().catalog);
+        // A database that lost the name is not found again, so this goes at most once over each.
+        while let Some(database) = find() {
+            if !schemas.read_outdated([database], runner)? || find() == Some(database) {
+                return Ok(());
+            }
+        }
+        match schemas.read_outdated_in_reach(runner)?.other_encoding {
+            // The name can be there.
+            Some(failure) if find().is_none() => Err(failure),
+            _ => Ok(()),
+        }
     }
 }
 

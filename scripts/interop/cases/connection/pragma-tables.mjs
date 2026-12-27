@@ -464,6 +464,14 @@ const openingTopics = [
     statements: ["SELECT * FROM pragma_locking_mode('temp')", 'PRAGMA database_list'],
   },
   {
+    name: 'the list behind a check of the foreign keys of the temporary database, as a table',
+    statements: ["SELECT * FROM pragma_foreign_key_check(NULL, 'temp')", 'PRAGMA database_list'],
+  },
+  {
+    name: 'the list behind a check of the foreign keys of the temporary database',
+    statements: ['PRAGMA temp.foreign_key_check', 'PRAGMA database_list'],
+  },
+  {
     // Here nothing opens it.
     name: 'the list behind a table that is not there',
     statements: [
@@ -490,6 +498,9 @@ const mainQuestions = [
   ['foreign_key_list', 'book'], ['foreign_key_check', 'book'], ['table_list', 'book'],
 ];
 
+// What looks at the database alone in which it finds the name, also where none is written.
+const namedQuestions = mainQuestions.filter(([name]) => /^(?:index_|foreign_key_list$)/u.test(name));
+
 const sideTopics = [
   {
     name: 'a lock on another database',
@@ -504,7 +515,17 @@ const sideTopics = [
       'PRAGMA main.optimize(-1)',
       'PRAGMA main.optimize',
       'SELECT tbl FROM main.sqlite_stat1 ORDER BY tbl',
-      // Without a name each database counts.
+      ...namedQuestions.flatMap(([name, argument]) => [
+        `PRAGMA ${name}(${argument})`,
+        `SELECT * FROM pragma_${name}('${argument}')`,
+        `PRAGMA ${name}(missing)`,
+        `SELECT * FROM pragma_${name}('missing')`,
+        `PRAGMA ${name}`,
+      ]),
+      'PRAGMA index_list(item)',
+      'PRAGMA side.cache_spill',
+      "SELECT * FROM pragma_cache_spill('side')",
+      // Without a name each database counts for these.
       'PRAGMA table_info(author)',
       'PRAGMA optimize(-1)',
       byOtherConnection('COMMIT'),
