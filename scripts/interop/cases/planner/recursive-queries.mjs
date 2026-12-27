@@ -1,4 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
+import { buildNumbers } from '../../planner/sql-parts.mjs';
 
 // The rows and the plans of common tables that read themselves: in which order the rows wait for their turn, which of
 // them are left out, where a LIMIT ends the loop, and at which places of a statement such a table can stand.
@@ -117,8 +118,7 @@ const numbers = [
   "INSERT INTO e VALUES (1, 2), (1, 3), (2, 4), (3, 4), (4, 1), (4, 5), (5, 6), ('7', 8)",
   'CREATE INDEX e_x ON e(x)',
   'CREATE TABLE big(p, q, w)',
-  `WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200)
-    INSERT INTO big SELECT i, i % 7, i % 13 FROM s`,
+  `${buildNumbers(200)} INSERT INTO big SELECT i, i % 7, i % 13 FROM n`,
   'CREATE INDEX big_q ON big(q, w)',
   'ANALYZE',
   `CREATE VIEW reach AS WITH RECURSIVE r(p, q) AS (SELECT x, y FROM e UNION SELECT p, y FROM r JOIN e ON x = q)

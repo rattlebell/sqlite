@@ -10,6 +10,7 @@ import { buildJoinedTables } from './tables.mjs';
 // Queries made from a seed that read other queries behind FROM: over a table, over a join, over another such query, or
 // over a list of rows, and a join in parentheses, which SQLite takes for such a query too. Among the tables that they
 // read can be views and common tables, each as { name, columns, isQuery: true } in the place of a table of tables.mjs.
+// One that reads itself has isRecursion: true too.
 
 const resultNames = ['a', 'b', 'c d', 'x', 'y'];
 
@@ -69,8 +70,6 @@ const writeDefinition = (random, source, name, pickSource) =>
 // The column of a recursion that counts its steps.
 const STEP_COLUMN = 'step';
 
-const isRecursion = ({ columns }) => columns[0] === STEP_COLUMN;
-
 // The table once behind the FROM of a query of its own, alone or beside a table: { scope, written, step, mostSteps },
 // where step is the column that counts. Fewer steps are enough where each row can meet many.
 const joinOwnTable = (random, inner, table, pickSource) =>
@@ -95,7 +94,7 @@ const joinOwnTable = (random, inner, table, pickSource) =>
 const writeRecursion = (random, { around = [], ...source }, name, pickSource) =>
 {
   const names = pickNames(random);
-  const table = { name: name, columns: [STEP_COLUMN, ...names], isQuery: true };
+  const table = { name: name, columns: [STEP_COLUMN, ...names], isQuery: true, isRecursion: true };
   const inner = { ...source, alias: `${source.alias}_`, around: around, earlier: [] };
 
   // Few conditions beside those that are needed, since most of them leave no row to go on from.
@@ -136,7 +135,7 @@ const writeRecursion = (random, { around = [], ...source }, name, pickSource) =>
   const scope = { statement: source.statement };
   const order = maybe(random, 2, () => writeCompoundOrder(random, scope, table.columns));
   // The rows of two recursions that meet would be millions.
-  const limit = source.tables.some(isRecursion)
+  const limit = source.tables.some((other) => other.isRecursion)
     ? ` LIMIT ${random.pickFrom(rowLimits)}`
     : maybe(random, 2, () => ` LIMIT ${random.pickFrom([...rowLimits, '-1', '-1 OFFSET 3'])}`);
 
@@ -299,7 +298,7 @@ const buildNamedQueryWith = (traits) => (random, database, encoding) =>
     writeInnerQuery: isPicked(random, 4) ? innerQueriesOver(database.tables, pickSource) : null,
   }, fewest + random.pickBelow(4 - fewest), pickSourceBelow(1));
 
-  const recursion = tables.findLast(isRecursion);
+  const recursion = tables.findLast((table) => table.isRecursion);
 
   // The other queries leave a row in one case of six.
   if (recursion !== undefined && isPicked(random, 2))
