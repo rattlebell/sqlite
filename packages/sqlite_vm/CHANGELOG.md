@@ -92,8 +92,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - read every number of a database by one instruction
   - `Instruction::ReadDatabase` with a `DatabaseFact` takes the place of `ReadHeader` and `PageCount`:
     `DatabaseFact::Header(field)` is what `ReadHeader` read, and `DatabaseFact::PageCount` the number of the pages.
-- tell within a statement whether the temporary database is open
-  - `HostStatement` has the new method `has_temporary`, which one that stands around another one hands on.
+- tell within a statement whether the temporary database is open, and the size of the pages of a database
+  - `HostStatement` has the new methods `has_temporary` and `known_geometry`, which one that stands around another one
+    hands on. They answer as those of `Machine` do.
 
 ### Features
 

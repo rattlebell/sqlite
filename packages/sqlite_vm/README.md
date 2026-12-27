@@ -168,9 +168,9 @@ A database as a whole, for what no program can say:
 - `pager_settings` and `change_pager_settings` read and change the `PagerSettings` of a database at any time, and
   `set_waiting` says how each database waits for a lock, also one that is attached later. `set_secure_delete` and
   `change_new_database` are those of the `Btree`, at any time too. `set_open_encodings(encoding)` sets the encoding of
-  every database whose encoding is open. `known_geometry` tells the size of the pages without a look at the file,
-  `release_memory` gives the memory of every cache back, and `cache_counters` tells what all of them did and hold, as
-  the `CacheCounters` of `sqlite_pager`.
+  every database whose encoding is open. `known_geometry` tells the size of the pages without a look at the file, as
+  `HostStatement::known_geometry` does within a statement, `release_memory` gives the memory of every cache back, and
+  `cache_counters` tells what all of them did and hold, as the `CacheCounters` of `sqlite_pager`.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
