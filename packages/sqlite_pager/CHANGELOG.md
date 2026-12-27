@@ -43,6 +43,9 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - Outside of WAL mode a journal or a log that the user may not read is in the way only where its content counts. An
     empty one, or one beside an empty database, was `PagerError::Vfs`. A journal that may have to be played back is
     `PagerError::RecoveryNeedsWrite` for a pager that only reads.
+- let the counters grow without breaking a program (#100)
+  - `CacheCounters` and `CopyProgress` are `#[non_exhaustive]`, so a pattern of one ends with `..`. `CacheCounters`
+    still has its `Default`, and a `CopyProgress` comes from a copy alone.
 
 ### Features
 

@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import {
   blankCommentsAndLiterals,
   findCycleBreaches,
+  findGrowthBreaches,
   findRuleBreaches,
   parsePackageTable,
 } from './package-rules.mjs';
@@ -347,6 +348,153 @@ describe('findCycleBreaches', () =>
   it('accepts a module that several rows name', () =>
   {
     assert.deepEqual(findCycleBreaches('sqlite_a', { table: ['plan', 'error'], plan: ['error'], error: [] }), []);
+  });
+});
+
+describe('findGrowthBreaches', () =>
+{
+  const errorPath = 'packages/sqlite_vfs/src/error.rt';
+
+  // The breaches of a root that exports one type of sqlite_vfs, whose definition a case gives.
+  const findTypeBreaches = (definition, closedNames, exported = 'A') =>
+  {
+    return findGrowthBreaches(
+      [
+        { path: publicRootPath, text: `mod row;\npub use rattlebell__sqlite_vfs::{\n    ${exported},\n};\n` },
+        { path: errorPath, text: definition },
+      ],
+      { 'what a program fills in': closedNames },
+    );
+  };
+
+  const acceptedCases = [
+    { name: 'a marked enum', definition: '#[non_exhaustive]\n/// A.\n#[derive(Eq)]\npub enum A {}', closedNames: [] },
+    { name: 'a marked struct', definition: '#[non_exhaustive]\npub struct A { pub b: u8 }', closedNames: [] },
+    { name: 'a listed enum', definition: 'pub enum A { B }', closedNames: ['A'] },
+    {
+      name: 'a listed struct whose types hold commas and arrows',
+      definition: "pub struct A<'a> { pub b: Map<u8, (u8, u8)>, /* c */ pub d: &'a dyn Fn(u8) -> u8, }",
+      closedNames: ['A'],
+    },
+    { name: 'a listed tuple struct', definition: 'pub struct A(pub (u8, u8), pub u8);', closedNames: ['A'] },
+    { name: 'a struct with a private field', definition: 'pub struct A { pub b: u8, c: Vec<u8> }', closedNames: [] },
+    { name: 'a field for the crate', definition: 'pub struct A { pub b: u8, pub(crate) c: u8 }', closedNames: [] },
+    { name: 'a unit struct', definition: 'pub struct A;', closedNames: [] },
+    { name: 'a trait', definition: 'pub trait A { fn b(); }', closedNames: [] },
+    { name: 'a type that is not exported', definition: 'pub trait A {}\npub enum B { C }', closedNames: [] },
+    { name: 'a type listed by another name', definition: 'pub enum A { B }', closedNames: ['C'], exported: 'A as C' },
+    {
+      name: 'a listed struct with an arrow in its generics',
+      definition: 'pub struct A<F: Fn(u8) -> u8> { pub f: F }',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a listed struct with an arrow in its where clause',
+      definition: 'pub struct A<F> where F: Fn(u8) -> u8 { pub f: F }',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a listed tuple struct with a where clause behind its fields',
+      definition: 'pub struct A<F>(pub F, pub u8) where F: Fn(u8) -> u8;',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a listed struct with an array type in its where clause',
+      definition: 'pub struct A<T> where T: Into<[u8; 4]> { pub f: T }',
+      closedNames: ['A'],
+    },
+    {
+      name: 'a struct with a private field behind an arrow in its generics',
+      definition: 'pub struct A<F: Fn(u8) -> u8> { f: F }',
+      closedNames: [],
+    },
+  ];
+
+  for (const testCase of acceptedCases)
+  {
+    it(`accepts ${testCase.name}`, () =>
+    {
+      assert.deepEqual(findTypeBreaches(testCase.definition, testCase.closedNames, testCase.exported), []);
+    });
+  }
+
+  const refusedCases = [
+    {
+      name: 'an enum that is neither marked nor listed',
+      definition: '\npub enum A { B }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:2: nothing says whether A, which sqlite exports, can grow: `,
+    },
+    {
+      name: 'a struct that is neither',
+      definition: 'pub struct A { #[doc(hidden)] pub b: u8 }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:1: nothing says whether A, which sqlite exports, can grow: `,
+    },
+    {
+      name: 'a type that is both',
+      definition: '#[non_exhaustive]\npub enum A { B }',
+      closedNames: ['A'],
+      breach: `rule 2: ${errorPath}:2: A is #[non_exhaustive] and stands in closedTypes `,
+    },
+    {
+      name: 'a listed name that is exported no more',
+      definition: '#[non_exhaustive]\npub enum A { B }',
+      closedNames: ['C'],
+      breach: 'rule 2: scripts/rules/package-rules.mjs: closedTypes names C, ',
+    },
+    {
+      name: 'a listed struct that got a private field',
+      definition: 'pub struct A { pub b: u8, c: u8 }',
+      closedNames: ['A'],
+      breach: 'rule 2: scripts/rules/package-rules.mjs: closedTypes names A, ',
+    },
+    {
+      name: 'an export whose definition is not in its package',
+      definition: 'pub use b::A;',
+      closedNames: [],
+      breach: `rule 2: ${publicRootPath}:2: no file of sqlite_vfs defines A: `,
+    },
+    {
+      name: 'a struct with an arrow in its generics',
+      definition: 'pub struct A<F: Fn(u8) -> u8> { pub f: F }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:1: nothing says whether A, which sqlite exports, can grow: `,
+    },
+    {
+      name: 'a struct with an arrow in its where clause',
+      definition: 'pub struct A<F> where F: Fn(u8) -> u8 { pub f: F }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:1: nothing says whether A, which sqlite exports, can grow: `,
+    },
+    {
+      name: 'a struct with a tuple in its generics',
+      definition: 'pub struct A<T: Into<(u8, u8)>> { pub f: T }',
+      closedNames: [],
+      breach: `rule 2: ${errorPath}:1: nothing says whether A, which sqlite exports, can grow: `,
+    },
+  ];
+
+  for (const testCase of refusedCases)
+  {
+    it(`refuses ${testCase.name}`, () =>
+    {
+      const breaches = findTypeBreaches(testCase.definition, testCase.closedNames);
+
+      assert.equal(breaches.length, 1);
+      assert.ok(breaches[0].startsWith(testCase.breach), breaches[0]);
+    });
+  }
+
+  it('looks for a type of a module in the package itself', () =>
+  {
+    const files = [
+      { path: publicRootPath, text: 'mod row;\npub use crate::row::A;\npub use row::B;' },
+      { path: publicRowPath, text: 'pub enum A { C }\npub enum B { C }' },
+    ];
+
+    assert.equal(findGrowthBreaches(files, {}).length, 2);
+    assert.deepEqual(findGrowthBreaches(files, { 'the format of the file': ['A', 'B'] }), []);
   });
 });
 

@@ -16,6 +16,8 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
     `write_to` writes it back as 0, and `DatabaseHeader::new` begins with it whatever `NewDatabase::encoding` says, as
     SQLite does. Whoever makes the first table writes the encoding with the format, and whoever reads a file with `None`
     takes the encoding that he would give a new one.
+- let the errors grow without breaking a program (#100)
+  - `FormatError` is `#[non_exhaustive]`, so a `match` over it needs an arm for the rest.
 
 ### Features
 

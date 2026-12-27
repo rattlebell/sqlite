@@ -175,6 +175,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundResultColumn` has the field `is_text_with_numbers`, whether a value of the column can be a number though its
     affinity is TEXT. The column that a FULL JOIN with USING shares is such a one, and so is one that reads it. A column
     of `excluded` and one of a row that RETURNING gives count as such ones too, as in SQLite.
+- let what an authorizer is asked about grow without breaking it (#100)
+  - `Action` and `Access` are `#[non_exhaustive]`: a `match` over an `Action` needs an arm for the rest, and an `Access`
+    is made by the new `Access::new`.
 
 ### Features
 

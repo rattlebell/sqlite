@@ -191,7 +191,7 @@ fn sell(connection: &mut Connection, title: &str) -> Result<bool, Error> {
   fn commit_with_patience(mut transaction: Transaction<'_>) -> Result<(), Error> {
       for _ in 0..10 {
           match transaction.commit() {
-              Err(CommitError { error, transaction: Some(open) }) if error.kind() == ErrorKind::Busy => {
+              Err(CommitError { error, transaction: Some(open), .. }) if error.kind() == ErrorKind::Busy => {
                   transaction = open;
               }
               ended => return Ok(ended?),
@@ -1133,6 +1133,26 @@ The types of the packages below that these name are here too, such as `Value`, `
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
 values, which can be a real; `Settings` holds a time zone; and `Connection`, `Statement`, `Rows`,
 `Transaction`, `Backup`, `Blob`, `CommitError`, and `InterruptHandle` stand for an open database.
+
+### Types that can grow
+
+A later version can add to a type that is `#[non_exhaustive]`, and the program still compiles. A `match` over such an
+enum needs an arm `_`, and a pattern of such a struct ends with `..`. A case that is there keeps its fields: what has
+more to say comes as a new case.
+
+- **These can grow**: errors, such as `ErrorKind`; what a program names, such as `Flag`, or is asked about, such as
+  `Action`; and what it is given, such as `RowChange`. An authorizer had best deny an `Action` that it does not know,
+  and a module leaves a constraint that it does not know to the statement.
+- **What a program is given** has fields to read. What a test of a function or of a module needs has a `new`, such as
+  `FunctionCall`, or a `Default`, such as `Counters`.
+- **An error that a program makes** comes of a function too: `VfsError::with_errno` and `VfsError::without_errno` for a
+  file system, `CallError::failed` and `CallError::new` for a function or a module.
+- **The others are closed: one more case or field in them is a breaking change.** They are what a program fills in, such
+  as `Settings`, since the attribute would forbid `..Settings::default()`; what the format of the file fixes, such as
+  `Value`, or the interface of SQLite, such as `JournalMode`; and what a function, a module, or a file system has to
+  answer, such as `OpenMode`, where the build shall ask for a new case.
+
+A struct with a private field, such as `BrokenConstraint`, can grow by itself.
 
 ## License
 

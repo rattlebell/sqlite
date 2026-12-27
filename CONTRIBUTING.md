@@ -28,6 +28,15 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    type that holds an `f64` or a trait object, or where the derived impl would be wrong for the type; the package README
    names which and why. A type below `src/core/` that the root does not export is no part of the API (rule 7), so it
    derives what its callers use.
+
+   Whoever adds an enum, or a struct of public fields alone, that `sqlite` exports decides whether a later version can
+   add to it. An error, what a program names or is asked about, and what a program is given can grow: they carry
+   `#[non_exhaustive]` where they are defined, in whichever package that is, and what a test of a program has to make of
+   them gets a `new` or a `Default`. The others are closed: what a program fills in, since the attribute would forbid
+   the literal; what the format of the file or the interface of SQLite fixes; and what a function, a module, or a file
+   system has to answer, where the build shall ask for a new case. Each of them stands under its reason in `closedTypes`
+   of `scripts/rules/package-rules.mjs`, and `scripts/check.sh` refuses a type that is neither marked nor there. A
+   struct with a private field grows by itself, so it needs neither.
 3. **No `unsafe`, no dependency outside `std` and sibling packages, and bad input is an `Err`** of an error type of
    the package, never a panic: an enum, or a struct where every fault has the same fields, with a kind once it has
    more than one fault. What comes out of a file is hostile input: its work, its nesting, and its memory are bounded.

@@ -18,6 +18,8 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
   - `LookupError` has the new variant `Internal`, for which a `match` over it needs an arm: `FunctionRegistry::find`
     answers it for a call such as `sqlite_fail(a, b)`, which was `Unknown`. With another number of arguments such a call
     is `WrongArgumentCount`.
+- let the errors grow without breaking a program (#100)
+  - `DefinitionError` is `#[non_exhaustive]`, so a `match` over it needs an arm for the rest.
 
 ### Features
 
