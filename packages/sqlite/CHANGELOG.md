@@ -78,7 +78,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     argument.
   - `pragma_optimize` is `ErrorKind::Unsupported` where its mask asks for an ANALYZE, which SQLite runs within the
     SELECT.
-- hold the file system apart from the settings, and share a database in memory
+- hold the file system apart from the settings, and share a database in memory (#95)
   - `Connection::open_on` takes the settings and a file system, which `Settings::vfs` was before. `open_with` is over the
     files of Linux alone and `#[unconfined]` now. `Settings::default`, `hardened`, and `image` are confined, so a
     confined program builds its settings from them.
