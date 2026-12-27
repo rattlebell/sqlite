@@ -97,6 +97,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     is refused later.
   - `Instruction::VirtualCreate`, `VirtualDestroy`, `VirtualRename`, and `VirtualUpdate` have the new field `database`,
     the one that the table is in. It counts as changed before the module is called.
+  - `HostStatement` has the new method `note_held_change`. A module with constraint support that keeps changes back until
+    the commit calls it before the first of them, and a layer around a host hands it on.
   - `Instruction::ClearTree` leaves an empty tree as it is, and changes no database there.
 
 ### Features
