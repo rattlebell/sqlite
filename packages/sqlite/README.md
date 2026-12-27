@@ -309,6 +309,10 @@ wherever SQLite has one. `offset()` is the byte of the text at which the fault s
 and `None` for one that stands nowhere in it, such as a value that is there already. For a script `statement_begin()`
 says beside it where the statement begins that failed, and both count in the whole text.
 
+A kind can tell more than the code: `ErrorKind::CannotOpen` is a file that is missing or that the user may not open,
+and `ErrorKind::LogNeedsWrite` one that is there, but whose log takes rights that the user has not, though the code can
+be 14 for either. "Files that others use too" says what to do about that.
+
 **The message of an error can hold what a row, an argument, or a path holds**, so mind where it goes. `Display` and
 `Debug` of `Error` show its kind and its code alone. `Debug` of `Row`, `ParameterList`, and `Named` shows no value, and
 that of `DatabasePlace` no path and no byte. `Debug` of `Statement` shows its text, which has no value of a parameter.
@@ -742,7 +746,10 @@ library share it then:
   pool. It is `ErrorKind::Busy` at once otherwise, and the mode stays. `PRAGMA locking_mode = EXCLUSIVE` needs the same
   for the next write, and keeps all others out then.
 - **A connection that only reads can take part.** Where the user may not write the files `-wal` and `-shm`, both have to
-  be there already. It copies nothing and deletes nothing, so the log stays behind it.
+  be there already, and it is `ErrorKind::LogNeedsWrite` otherwise, with the code 14, 1544, or 1288, as SQLite has it.
+  Then open the file with the right to write its folder, or have the last connection that writes leave WAL mode by
+  `PRAGMA journal_mode = DELETE`, or stay open, which keeps both files there. A connection that only reads copies
+  nothing and deletes nothing, so the log stays behind it.
 - **All of them have to run on one machine**, since they share the index of the log in `-shm`. A file system of the
   network does not do.
 - **One process must not open a database both by this package and by the C library**, such as through another dependency:
