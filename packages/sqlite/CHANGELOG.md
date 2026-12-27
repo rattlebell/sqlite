@@ -93,6 +93,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     files of Linux alone and `#[unconfined]` now. `Settings::default`, `hardened`, and `image` are confined, so a
     confined program builds its settings from them.
   - `DatabasePlace::from_uri` reads a path, `:memory:`, or a URI and opens nothing. It is in the place of
-    `Settings::from_uri`, and fits any settings, such as those of `Settings::hardened()`.
+    `Settings::from_uri`, and fits any settings, such as those of `Settings::hardened()`. `mode=ro` without a file is
+    `ErrorKind::Unsupported`, and ATTACH and `VACUUM INTO` follow it, where it was lost without a word.
   - Connections over clones of one `MemoryVfs::with_clock_of` share the databases in it, by the clock and the random bytes
     of the machine.
