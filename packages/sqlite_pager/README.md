@@ -128,9 +128,17 @@ hold a closure and have neither a comparison nor a `Debug`.
   log. A fault of the device there is `PagerError::Vfs` for both.
 - A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
   is deleted before the first page is written.
+- What lies beside a database with a rollback journal counts by its size, also where the user may not read it: an empty
+  journal or log is as good as none. A journal with content that cannot be opened counts as one a crash left, as in
+  SQLite. A pager that only reads is `PagerError::RecoveryNeedsWrite` over it, and one that writes gets the failure of
+  the open and leaves both files as they are, since nobody can tell whether the transaction of that journal finished.
+- The first change with a journal on disk is `PagerError::JournalNeedsWrite`, with the failure of the open inside, where
+  there is no journal and the user may not create one. A journal that is there and that the user may not write is
+  `PagerError::Vfs`.
 - When the log opens, the end of a journal whose file is still there is made durable, or, where `Synchronous` is `Off`
   then, before the first write or checkpoint at a higher level. Nothing else touches that file in WAL mode, and a
-  journal that a power loss brought back would be played over the newer pages of a checkpoint.
+  journal that a power loss brought back would be played over the newer pages of a checkpoint. So a pager that writes
+  needs the right to read that file, also an empty one, and is `PagerError::Vfs` without it. SQLite does not look at it.
 - `Synchronous` may change from one transaction in WAL mode to the next. Before the first write or checkpoint above
   `Off`, after the open of the log and again after each step at `Off`, `rattlebell__sqlite_wal` makes the log and the
   database file durable.
@@ -169,8 +177,8 @@ hold a closure and have neither a comparison nor a `Debug`.
 - A database that only a newer SQLite may write can be read.
 - A transaction over several attached databases, with its super-journal, cannot be written. The journal of one that a
   program with the C library left is recovered as SQLite does it, but its super-journal is not deleted. A super-journal
-  whose name is not UTF-8 is `PagerError::UnknownSuperJournal`, and the journal stays. One the user may not read counts
-  as there, also where it is empty.
+  whose name is not UTF-8 is `PagerError::UnknownSuperJournal`, and the journal stays. An empty one counts as gone, and
+  one with content as there, also where the user may not read it.
 - A database whose path leads to another file or to none by now is `PagerError::DatabaseMoved`: at the first change with
   a journal on disk, and in every journal mode and also for a read before a journal or a log at the path is played back
   or deleted, since that may be of another database.

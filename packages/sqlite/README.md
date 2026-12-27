@@ -311,7 +311,8 @@ says beside it where the statement begins that failed, and both count in the who
 
 A kind can tell more than the code: `ErrorKind::CannotOpen` is a file that is missing or that the user may not open,
 and `ErrorKind::LogNeedsWrite` one that is there, but whose log takes rights that the user has not, though the code can
-be 14 for either. "Files that others use too" says what to do about that.
+be 14 for either. "Files that others use too" says what to do about that. `ErrorKind::ReadOnly` with the code 1544 is a
+file that the user may write, in a folder where the user may not create its journal.
 
 **The message of an error can hold what a row, an argument, or a path holds**, so mind where it goes. `Display` and
 `Debug` of `Error` show its kind and its code alone. `Debug` of `Row`, `ParameterList`, and `Named` shows no value, and

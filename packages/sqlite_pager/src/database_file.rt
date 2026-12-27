@@ -1,15 +1,15 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{PageGeometry, PageNumber, DATABASE_HEADER_LENGTH};
-use rattlebell__sqlite_vfs::{
-    OpenFile, OpenMode, SharedMemory, SharedVfs, SyncMode, VfsError, VfsErrorKind, VfsOperation,
-};
-use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, Wal, WalSync};
+use rattlebell__sqlite_vfs::{OpenFile, OpenMode, SharedVfs, SyncMode, VfsError, VfsErrorKind};
+use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, IndexPlace, Wal, WalSync};
 
 use crate::core::database_state::{
     header_without_log, judge_database, should_open_log, DatabaseFacts, DatabaseVerdict, LogFacts,
 };
-use crate::core::hot_journal::{judge_journal, JournalFacts, JournalVerdict, SuperJournal};
+use crate::core::hot_journal::{
+    judge_journal_content, judge_unopened_journal, JournalContent, JournalSurroundings, JournalVerdict, SuperJournal,
+};
 use crate::core::journal_format::JournalLayout;
 use crate::core::page_cache::PageImage;
 use crate::core::sync_plan::SyncPlan;
@@ -242,7 +242,7 @@ impl DatabaseFile {
     pub(crate) fn should_open_log(&mut self) -> Result<bool, VfsError> {
         let file_size = self.file.size()?;
         let has_log = match &self.paths {
-            Some(paths) => has_content_for_anybody(&self.vfs, &paths.wal)?,
+            Some(paths) => has_content(&self.vfs, &paths.wal)?,
             None => false,
         };
         Ok(should_open_log(file_size, &self.read_start()?, has_log))
@@ -260,14 +260,12 @@ impl DatabaseFile {
         }
         self.require_unmoved()?;
         self.sync_ended_journal(sync)?;
-        let memory = if needed_lock == LockLevel::Exclusive {
-            Ok(SharedMemory::open_private())
+        let index = if needed_lock == LockLevel::Exclusive {
+            IndexPlace::Private
         } else {
-            SharedMemory::open(&self.vfs, &paths.shm, &paths.database)
+            IndexPlace::Shared(&paths.shm)
         };
-        let wal = memory
-            .map_err(PagerError::from)
-            .and_then(|memory| Ok(Wal::open(self.vfs.clone(), &paths.wal, &paths.database, memory)?))
+        let wal = Wal::open(self.vfs.clone(), &paths.wal, &paths.database, index)
             .map_err(|error| self.explain_refused_log(&paths.wal, error))?;
         let is_journal_end_durable = sync.keeps_order();
         self.log = Some(OpenLog { wal, needed_lock, is_journal_end_durable, due_checkpoint: None });
@@ -276,17 +274,16 @@ impl DatabaseFile {
 
     /// What an `error` says that kept the log at `path` or its index from being opened. A file that the user may not
     /// have tells of the rights to the database, and any other fault stays as it is.
-    fn explain_refused_log(&self, path: &str, error: PagerError) -> PagerError {
-        let PagerError::Vfs(refused) = error else { return error };
-        if !matches!(refused.kind, VfsErrorKind::PermissionDenied | VfsErrorKind::ReadOnly) {
-            return error;
+    fn explain_refused_log(&self, path: &str, error: VfsError) -> PagerError {
+        if !error.kind.is_refusal() {
+            return PagerError::Vfs(error);
         }
-        // SQLite opens the log before the index, so without a log that is what it fails at, whichever failed here.
+        // `Wal::open` creates the log before it opens the index, so a log that is still missing was refused itself.
         let is_log_missing = self.vfs.exists(path) == Ok(false);
         PagerError::WalNeedsWrite(if is_log_missing {
-            WalObstacle::MissingLog(refused)
+            WalObstacle::MissingLog(error)
         } else {
-            WalObstacle::RefusedFile(refused)
+            WalObstacle::RefusedFile(error)
         })
     }
 
@@ -467,7 +464,7 @@ impl DatabaseFile {
             Some(_) => JournalPlace::Memory,
             None => JournalPlace::Temporary,
         };
-        Ok(Some(Journal::create(&self.vfs, place, plan, original_page_count, layout)?))
+        Journal::create(&self.vfs, place, plan, original_page_count, layout).map(Some)
     }
 
     /// Starts a journal for savepoints, which stays in memory for good where `is_kept_in_memory` says so. That of a
@@ -528,35 +525,53 @@ impl DatabaseFile {
         Ok(start)
     }
 
+    /// Judges the journal beside the database in the order of `hasHotJournal` of `pager.c`, so that only one whose
+    /// content decides is opened.
     fn judge_journal(&mut self) -> Result<JournalVerdict, PagerError> {
-        let Some(paths) = &self.paths else { return Ok(JournalVerdict::Cold) };
-        if !self.vfs.exists(&paths.journal)? {
+        let Some(path) = self.paths.as_ref().map(|paths| paths.journal.clone()) else {
+            return Ok(JournalVerdict::Cold);
+        };
+        if !has_content(&self.vfs, &path)? {
             return Ok(JournalVerdict::Cold);
         }
         // Asked before a look into the journal: a transaction that ends in between leaves none that looks hot.
-        let is_reserved_elsewhere = self.lock.is_reserved_elsewhere(&mut self.file)?;
-        let is_database_empty = self.file.size()? == 0;
-        let Some(mut journal) = open_existing(&self.vfs, &paths.journal)? else {
-            return Ok(JournalVerdict::Cold);
+        let surroundings = JournalSurroundings {
+            is_reserved_elsewhere: self.lock.is_reserved_elsewhere(&mut self.file)?,
+            is_database_empty: self.file.size()? == 0,
         };
-        let mut first_byte = [0];
-        let length = journal.read_at(&mut first_byte, 0)?;
-        let verdict = judge_journal(JournalFacts {
-            first_byte: first_byte[..length].first().copied(),
-            is_reserved_elsewhere,
-            is_database_empty,
-            super_journal: self.find_super_journal(&mut journal)?,
-        });
+        let verdict = match judge_unopened_journal(surroundings) {
+            Some(verdict) => verdict,
+            None => self.judge_opened_journal(&path)?,
+        };
         if verdict != JournalVerdict::Cold {
             self.require_unmoved()?;
         }
         Ok(verdict)
     }
 
+    /// Judges the journal at `path` by its content.
+    ///
+    /// One that cannot be opened counts as hot, as in SQLite, until the exclusive lock is there. Then it is an error, so
+    /// that no journal is played back that nobody has judged: its transaction may have finished.
+    fn judge_opened_journal(&self, path: &str) -> Result<JournalVerdict, VfsError> {
+        let mut journal = match open_existing(&self.vfs, path) {
+            Ok(Some(journal)) => journal,
+            Ok(None) => return Ok(JournalVerdict::Cold),
+            Err(_) if self.lock_level() < LockLevel::Exclusive => return Ok(JournalVerdict::Hot),
+            Err(error) => return Err(error),
+        };
+        let mut first_byte = [0];
+        let length = journal.read_at(&mut first_byte, 0)?;
+        Ok(judge_journal_content(JournalContent {
+            first_byte: first_byte[..length].first().copied(),
+            super_journal: self.find_super_journal(&mut journal)?,
+        }))
+    }
+
     fn find_super_journal(&self, journal: &mut OpenFile) -> Result<SuperJournal, VfsError> {
         let Some(name) = read_super_journal_name(journal)? else { return Ok(SuperJournal::Unnamed) };
         let Ok(name) = String::from_utf8(name) else { return Ok(SuperJournal::Unreadable) };
-        let is_there = has_content_for_anybody(&self.vfs, &name)?;
+        let is_there = has_content(&self.vfs, &name)?;
         Ok(if is_there { SuperJournal::Present } else { SuperJournal::Gone })
     }
 
@@ -606,24 +621,10 @@ impl DatabaseFile {
     }
 }
 
-/// Whether the file at `path` exists and has bytes. An empty one counts as missing, as `unixAccess` of `os_unix.c`
-/// has it.
+/// Whether the file at `path` exists and has bytes, also where the user may not read it. An empty one counts as missing,
+/// as `unixAccess` of `os_unix.c` has it.
 fn has_content(vfs: &SharedVfs, path: &str) -> Result<bool, VfsError> {
-    if !vfs.exists(path)? {
-        return Ok(false);
-    }
-    match open_existing(vfs, path)? {
-        Some(mut file) => Ok(file.size()? > 0),
-        None => Ok(false),
-    }
-}
-
-/// The same, but one that only others may read counts as there: `unixAccess` of `os_unix.c` does not open it.
-fn has_content_for_anybody(vfs: &SharedVfs, path: &str) -> Result<bool, VfsError> {
-    match has_content(vfs, path) {
-        Err(error) if error.operation == VfsOperation::Open && error.kind == VfsErrorKind::PermissionDenied => Ok(true),
-        answer => answer,
-    }
+    Ok(vfs.size_of(path)?.is_some_and(|size| size > 0))
 }
 
 /// Opens the file at `path` for reading, or gives `None` where none is.

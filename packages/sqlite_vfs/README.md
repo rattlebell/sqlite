@@ -45,8 +45,11 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   - `open_companion(&self, path, owner_path) -> Result<OpenFile, VfsError>`: opens a file such as a journal, and creates
     a missing one with the permissions of the file at `owner_path`, which must exist.
   - `open_temporary(&self) -> Result<OpenFile, VfsError>`: an empty file that no path names.
-  - `delete`, `delete_if_there`, `exists`, `sync_directory`: each takes a path. For `delete_if_there` a missing file
-    counts as deleted; `sync_directory` syncs the folder that holds the path.
+  - `size_of(&self, path) -> Result<Option<u64>, VfsError>`: the bytes of the file there, or `None` where none is. It
+    opens nothing, so it answers for a file that the user may not read too.
+  - `exists`, `delete`, `delete_if_there`, `sync_directory`: each takes a path. A file system has `exists` by its
+    `size_of`. For `delete_if_there` a missing file counts as deleted; `sync_directory` syncs the folder that holds the
+    path.
   - `fill_random(&self, buffer: &mut [u8])`, `sleep(&self, milliseconds: u64)`.
   - `now_milliseconds(&self) -> i64`: the time of day, which somebody can set. `monotonic_nanoseconds(&self) -> u64`
     never goes back and starts anywhere, so the difference of two answers is how long something took.
@@ -82,6 +85,8 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
 - `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`,
   `Attendance`, `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`;
   the two errors have `Display`.
+- `VfsErrorKind::is_refusal(self) -> bool`: whether the user has not the rights that the call takes, which is
+  `PermissionDenied` or `ReadOnly`, a file system without writes.
 
 ## Memory that processes share
 
@@ -130,8 +135,9 @@ state between is harmless.
 - A network file system may keep locks on one machine alone, lose them with its connection, or show a write late.
   Nothing here notices that, so a database that more than one process opens belongs on a local disk. The same holds for
   `SharedMemory`, which needs a file system whose files and mappings share the page cache.
-- An empty file exists for `exists`, while `unixAccess` of SQLite takes it as missing; a caller that needs that asks for
-  the size. A name too long for the file system gives `Ok(false)`, since no file can have it.
+- An empty file exists for `exists`, while `unixAccess` of SQLite takes it as missing; a caller that needs that asks
+  `size_of`. What is no file, such as a folder, has at least one byte there, since SQLite counts it as there. A name too
+  long for the file system gives `Ok(None)`, since no file can have it.
 - `sync_directory` of `LinuxVfs` passes over a folder the user may not open for reading with `Ok(())`, as SQLite does:
   a commit there goes on without a sync of the folder. A sync that fails is an error.
 - A new file has the mode 0644 before the umask. A file of `open_companion` has the permission bits of its owner file

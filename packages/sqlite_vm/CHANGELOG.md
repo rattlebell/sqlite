@@ -90,6 +90,12 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - A log that is missing in a folder where the user may not create one is 1544, `SQLITE_READONLY_DIRECTORY`, where it
     was `SQLITE_CANTOPEN`.
   - `VmError::needs_log_rights` tells whether a log needs write access, whatever the code is.
+- tell a journal that needs write access from other failures
+  - The first change of a transaction in a folder where the user may not create the journal is 1544 too, where it was
+    `SQLITE_CANTOPEN`.
+  - A database beside a journal that may have to be played back and that the user may not read is 776,
+    `SQLITE_READONLY_ROLLBACK`, for a machine that only reads. Outside of WAL mode an empty journal or log that the user
+    may not read is in nobody's way. Both were `SQLITE_CANTOPEN`.
 - add Bloom filters (#20)
 - find misplaced index entries, pin cursors, and fail by a constraint of no kind (#29)
   - `Instruction::DeleteKey` finds the entry of a row also where a computed column of the index has another value in it
