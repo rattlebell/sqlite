@@ -141,9 +141,18 @@ pub(crate) struct CorePlace<'a> {
 
 /// The queries in some expressions, in their order, but not those inside of each other.
 #[derive(Default)]
-pub(crate) struct InnerQueries<'a>(Vec<InnerQuery<'a>>);
+pub(crate) struct InnerQueries<'a> {
+    found: Vec<InnerQuery<'a>>,
+    /// Whether the walk is in the condition of a join.
+    is_in_condition: bool,
+}
 
-enum InnerQuery<'a> {
+struct InnerQuery<'a> {
+    form: InnerForm<'a>,
+    is_in_condition: bool,
+}
+
+enum InnerForm<'a> {
     Select(&'a Select),
     /// `x IN table`
     Table { name: &'a ObjectName, arguments: &'a [Expression] },
@@ -338,6 +347,14 @@ impl<'a> Binder<'a> {
         bound
     }
 
+    /// Goes on in the condition of a join.
+    pub(crate) fn within_condition<T>(&mut self, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
+        let outer = std::mem::replace(&mut self.queries.reach.is_in_condition, true);
+        let bound = bind(self);
+        self.queries.reach.is_in_condition = outer;
+        bound
+    }
+
     /// The sources and the stars of a query, the last one of a compound first. `sqlite3SelectExpand` in `select.c`.
     pub(crate) fn expand_select(&mut self, select: &'a Select) -> Nested<ExpandedSelect<'a>> {
         self.expand_ordered(select, &select.order_by)
@@ -350,7 +367,10 @@ impl<'a> Binder<'a> {
     ) -> Nested<ExpandedSelect<'a>> {
         let behind = ClausesBehind { order_by, limit: select.limit.as_ref() };
         let operators = select.compounds.iter().map(|compound| compound.operator);
-        let (inside, outside) = if self.queries.expands_all && self.orders_outside(operators, order_by)? {
+        let is_wrapped = self.queries.expands_all
+            && self.orders_outside(operators, order_by)?
+            && self.wraps_compound(self.queries.reach.is_in_condition);
+        let (inside, outside) = if is_wrapped {
             (ClausesBehind::default(), behind)
         } else {
             (behind, ClausesBehind::default())
@@ -431,11 +451,14 @@ impl<'a> Binder<'a> {
     ) -> Nested<()> {
         let mut found = InnerQueries::default();
         let Ok(()) = walk(&mut found);
-        for query in found.0 {
-            self.within_levels(INNER_EXPANSION_LEVELS, |binder| match query {
-                InnerQuery::Select(select) => binder.expand_select(select).map(drop),
-                InnerQuery::Table { name, arguments } => binder.expand_table_as_query(name, arguments).map(drop),
-            })?;
+        for InnerQuery { form, is_in_condition } in found.found {
+            let expand = |binder: &mut Binder<'a>| {
+                binder.within_levels(INNER_EXPANSION_LEVELS, |binder| match form {
+                    InnerForm::Select(select) => binder.expand_select(select).map(drop),
+                    InnerForm::Table { name, arguments } => binder.expand_table_as_query(name, arguments).map(drop),
+                })
+            };
+            if is_in_condition { self.within_condition(expand)? } else { expand(self)? }
         }
         Ok(())
     }
@@ -468,12 +491,33 @@ impl<'a> Binder<'a> {
 
     fn bind_whole_select(&mut self, expanded: &ExpandedSelect<'a>, is_statement: bool) -> Nested<Box<BoundResults>> {
         let is_ordered_outside = self.is_ordered_outside(expanded)?;
-        let permission = self.ask_for_whole_select(expanded, is_statement, is_ordered_outside)?;
+        let is_wrapped = is_ordered_outside && self.wraps_compound(expanded.reach_around.is_in_condition);
+        let permission = self.ask_for_whole_select(expanded, is_statement, is_wrapped)?;
+        let (bound, late_fault) = self.bind_apart(|binder| {
+            binder.bind_asked_select(expanded, is_statement, is_ordered_outside, is_wrapped)
+        });
+        let mut bound = bound?;
+        if permission == Permission::Ignored {
+            // SQLite writes nothing of it, and so finds no late fault in it.
+            bound.select.limit = Some(no_rows());
+        } else {
+            self.note_behind(late_fault);
+        }
+        Ok(bound)
+    }
+
+    /// Binds a whole query that the authorizer was asked for. `is_wrapped` is what `wraps_compound` says of it.
+    fn bind_asked_select(
+        &mut self,
+        expanded: &ExpandedSelect<'a>,
+        is_statement: bool,
+        is_ordered_outside: bool,
+        is_wrapped: bool,
+    ) -> Nested<Box<BoundResults>> {
         let limit = match expanded.limit {
-            Some(limit) => Some(self.bind_limit_of(expanded, is_ordered_outside, limit)?),
+            Some(limit) => Some(self.bind_limit_of(expanded, is_wrapped, limit)?),
             None => None,
         };
-        let limit = if permission == Permission::Ignored { Some(no_rows()) } else { limit };
         let (parts, types) = match &expanded.recursion {
             Some(recursion) => self.bind_recursive_parts(expanded, recursion)?,
             None => {
@@ -489,14 +533,14 @@ impl<'a> Binder<'a> {
         &mut self,
         expanded: &ExpandedSelect<'a>,
         is_statement: bool,
-        is_ordered_outside: bool,
+        is_wrapped: bool,
     ) -> Nested<Permission> {
         let permission = match self.authorize_query() {
             Err(fault) if is_statement => return Err(Box::new(fault)),
             answer => self.unless_denied(answer),
         };
         // Of a compound SQLite asks for each part that is a compound itself, and once more where it wraps the whole.
-        for _ in 0..expanded.cores.len().saturating_sub(2) + usize::from(is_ordered_outside) {
+        for _ in 0..expanded.cores.len().saturating_sub(2) + usize::from(is_wrapped) {
             self.ask_for_select();
         }
         Ok(permission)
@@ -522,7 +566,7 @@ impl<'a> Binder<'a> {
         let compound_collations = self.compound_collations(expanded, &parts);
         let limit = match &expanded.recursion {
             Some(recursion) if self.check_recursion(recursion, &parts) == Permission::Ignored => Some(no_rows()),
-            _ => limit,
+            _ => limit.map(|limit| *limit),
         };
         if let Some(first) = parts.first_mut().filter(|_| is_ordered_outside) {
             let names = unique_names(expanded.column_names(), |_| false).names;
@@ -560,7 +604,7 @@ impl<'a> Binder<'a> {
             compound_collations,
             order_by,
             is_ordered_outside,
-            limit: limit.map(|limit| *limit),
+            limit,
             recursion: expanded.recursion,
         };
         Ok(Box::new(BoundResults { select, descriptions }))
@@ -645,10 +689,10 @@ impl<'a> Binder<'a> {
     fn bind_limit_of(
         &mut self,
         expanded: &ExpandedSelect<'a>,
-        is_ordered_outside: bool,
+        is_wrapped: bool,
         limit: &'a RowLimit,
     ) -> Nested<Box<BoundLimit>> {
-        let last = expanded.cores.last().filter(|_| !is_ordered_outside);
+        let last = expanded.cores.last().filter(|_| !is_wrapped);
         let reach = last.map_or(&expanded.reach_around, |last| &last.reach).clone();
         self.within_reach(reach, |binder| binder.bind_limit(limit))
     }
@@ -994,7 +1038,7 @@ impl<'a> Visitor<'a> for InnerQueries<'a> {
     fn visit(&mut self, node: Node<'a>) -> Result<Step, Infallible> {
         match node {
             Node::Select(select) => {
-                self.0.push(InnerQuery::Select(select));
+                self.push(InnerForm::Select(select));
                 Ok(Step::Past)
             }
             Node::Expression(expression) => {
@@ -1002,7 +1046,7 @@ impl<'a> Visitor<'a> for InnerQueries<'a> {
                     return Ok(Step::Into);
                 };
                 walk_expression(operand, self)?;
-                self.0.push(InnerQuery::Table { name, arguments });
+                self.push(InnerForm::Table { name, arguments });
                 walk_all(arguments, self)?;
                 Ok(Step::Past)
             }
@@ -1013,10 +1057,20 @@ impl<'a> Visitor<'a> for InnerQueries<'a> {
     fn looks_into_distances(&self) -> bool {
         false
     }
+
+    fn set_in_condition(&mut self, is_in_condition: bool) {
+        self.is_in_condition = is_in_condition;
+    }
+}
+
+impl<'a> InnerQueries<'a> {
+    fn push(&mut self, form: InnerForm<'a>) {
+        self.found.push(InnerQuery { form, is_in_condition: self.is_in_condition });
+    }
 }
 
 /// `LIMIT 0`, for a query whose rows the authorizer keeps back.
-fn no_rows() -> Box<BoundLimit> {
+fn no_rows() -> BoundLimit {
     let count = BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(0)));
-    Box::new(BoundLimit { count, offset: None })
+    BoundLimit { count, offset: None }
 }

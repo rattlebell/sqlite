@@ -469,7 +469,9 @@ limit. Beside them:
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
   columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it. Where the collation
   is in a later query of a UNION ALL behind FROM, nothing compares by it, and it is taken here. SQLite refuses it where
-  its planner makes one query of that and the one around it.
+  its planner makes one query of that and the one around it. It remembers the columns of any other view too. So where the
+  view `v` has a compound that a COLLATE orders, with a LIMIT that reads a common table of its own,
+  `INSERT INTO v SELECT 1 UNION SELECT 2` is refused there as here, but no more once another statement found the columns.
 - **Two queries that SQLite refuses once it rewrites their windows** are taken. In
   `SELECT 2, row_number() OVER () FROM t GROUP BY 1` it reads the constant 2 as the number of a result, which is not
   there. In `SELECT sum(count(*)) OVER () FROM t HAVING 1` it finds no aggregate for the HAVING.
@@ -488,6 +490,13 @@ limit. Beside them:
   SQLite, but not for that of a query beside a table, as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
 - **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
   asks as well, and gives the value all the same.
+- **A query behind FROM that the authorizer ignores** gives no row. SQLite makes many of these one with the query around
+  them and forgets the answer then, so `SELECT a FROM v` gives every row there where the query of the view `v` is
+  ignored.
+- **A compound that a COLLATE orders, in a trigger and within ON**, is ordered outside as anywhere else, as in
+  `SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE nocase`. SQLite writes no query around it there, merges its queries by
+  that collation, and loses one of these two rows. What stands in LIMIT reads the common tables of the compound there,
+  as in SQLite, and nowhere else.
 - **The depth of nested queries.** SQLite measures only in part how high the expressions are in a row value, in a FILTER,
   in a window, and in the ORDER BY of the arguments of an aggregate. Where a few hundred views or aliases nest there with
   more around them, some are `TreeTooDeep` that it takes. Its measure itself is matched for row values alone, so in the
