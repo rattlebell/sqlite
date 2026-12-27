@@ -2,8 +2,7 @@ import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // INSERT into a view with INSTEAD OF triggers, on both sides: what the triggers see of a row, what they do with it, and
-// what RETURNING gives of it. Left out until the planner plans them: UPDATE and DELETE of a view, and a query behind
-// FROM.
+// what RETURNING gives of it. view-changes.mjs has UPDATE and DELETE of a view.
 
 const typesOf = 'typeof(a), typeof(b), typeof(c)';
 

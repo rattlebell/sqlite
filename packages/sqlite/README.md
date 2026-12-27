@@ -1009,9 +1009,8 @@ against SQLite 3.54.1 in Node 24.24.0.
 
 ## What is not there yet
 
-What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
-[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. A query within an expression of any statement
-but a SELECT is on it, so the file behind ATTACH and `VACUUM INTO` cannot come from one.
+What the planner refuses is `ErrorKind::Unsupported`, whose message names it. A window is the only one, as the README of
+[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) says.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 

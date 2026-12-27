@@ -12,9 +12,10 @@ import {
 import { writeStoredValue } from './tables.mjs';
 import { writeUpserts } from './upserts.mjs';
 
-// Changes made from a seed over a table of tables.mjs. The target of one is { table, scope, written, writeRead }: scope
-// is that of the rows that change, written names the table as an UPDATE and a DELETE do, and writeRead gives an INSERT
-// its query for so many values. A new kind of change is a function that gets the random numbers and the target, and its
+// Changes made from a seed over a table of tables.mjs. The target of one is
+// { table, scope, written, writeRead, pickJoined }: scope is that of the rows that change, written names the table as an
+// UPDATE and a DELETE do, writeRead gives an INSERT its query for so many values, and pickJoined an UPDATE the source of
+// scopes.mjs behind its FROM. A new kind of change is a function that gets the random numbers and the target, and its
 // entry in changeKinds.
 
 // How many rows one INSERT writes.
@@ -148,13 +149,14 @@ const writeUpdate = (random, target) =>
   return `UPDATE${writeAlternative(random, 2)} ${written} SET ${assignments}${writeWhere(random, { scope: scope })}`;
 };
 
-// The table joined to itself, most often by a value of each, so that a row can meet none, one, or several.
-const writeUpdateFrom = (random, { scope, table }) =>
+// The table joined to what pickJoined gives, most often by a value of each, so that a row can meet none, one, or
+// several.
+const writeUpdateFrom = (random, { scope, table, pickJoined }) =>
 {
   const { encoding, statement, writeInnerQuery } = scope;
-  const [updated, joined] = ['s1', 's2'].map((alias) => buildSource(random, {
-    table: table, alias: alias, encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery,
-  }));
+  const source = { encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery };
+  const updated = buildSource(random, { ...source, table: table, alias: 's1' });
+  const joined = pickJoined(random, source);
   const both = mergeScopes(random, [updated.scope, joined.scope]);
   const assignments = writeAssignments(random, { scope: both, table: table });
   const sides = [joined, updated].map((source) => writeSearched(random, source.scope));
@@ -206,7 +208,13 @@ const readOwnRows = (random, { scope }, columns) =>
 export const buildChange = (random, table, encoding) =>
 {
   const scope = buildScope(table, encoding);
-  const target = { table: table, scope: scope, written: writeSource(random, scope), writeRead: readOwnRows };
+  const target = {
+    table: table,
+    scope: scope,
+    written: writeSource(random, scope),
+    writeRead: readOwnRows,
+    pickJoined: (numbers, source) => buildSource(numbers, { ...source, table: table, alias: 's2' }),
+  };
 
   return encodeStatement(writeChange(random, target));
 };
@@ -225,6 +233,16 @@ const readOver = (tables) => (random, { scope }, columns) =>
   const query = writeQuery(random, read.scope, ` FROM ${read.written}`, { resultCount: columns.length });
 
   return / LIMIT [^()]*$/u.test(query) ? query : `${query}${pickRowLimit(random)}`;
+};
+
+// One to three sources over the tables, as pickJoined of a target gives them.
+const joinOver = (tables) => (random, shared) =>
+{
+  const source = { ...shared, tables: tables, earlier: [] };
+
+  return isPicked(random, 3)
+    ? joinSources(random, { ...source, alias: 'j', sourceCount: 3 }, pickSource)
+    : pickSource(random, { ...source, alias: 's2' });
 };
 
 // The tables that hold rows of their own.
@@ -252,8 +270,13 @@ export const buildChangeWithQueries = (random, database, encoding) =>
     statement: statement,
     writeInnerQuery: innerQueriesOver(tables, pickSource),
   });
-  const written = writeSource(random, scope);
-  const change = writeChange(random, { table: table, scope: scope, written: written, writeRead: readOver(tables) });
+  const change = writeChange(random, {
+    table: table,
+    scope: scope,
+    written: writeSource(random, scope),
+    writeRead: readOver(tables),
+    pickJoined: joinOver(tables),
+  });
 
   return encodeStatement(`${named}${change}`);
 };
