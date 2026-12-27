@@ -88,3 +88,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - Outside of WAL mode an empty `-journal` or `-wal` that the user may not read keeps nobody from the database. A
     `-journal` that a crash left is `ErrorKind::ReadOnly` with the code 776 for a connection that only reads and may not
     read it. All of them were `ErrorKind::CannotOpen`.
+- end the transaction with a full disk where SQLite does
+  - A full disk, a database at its `max_page_count`, and a value that is too long take the whole transaction with them,
+    unless the statement can write several rows and fail by itself. The transaction went on without the statement, also
+    where the program had to take it for lost with SQLite.

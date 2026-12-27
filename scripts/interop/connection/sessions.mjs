@@ -61,15 +61,15 @@ export const createStatementCheck = (findDifferences) => async (bench, topic, { 
   );
 };
 
-// The check of createTopicCases for a topic of { statements, setup, autoVacuum }: the statements over a file with the
-// last two.
+// The check of createTopicCases for a topic of { statements, setup, autoVacuum, toComparedCounters }: the statements
+// over a file with the next two. toComparedCounters is the option of compareStatement, without which all are compared.
 export const compareConnectionTopic = async (
   bench,
-  { statements, setup = [], autoVacuum = 'none' },
+  { statements, setup = [], autoVacuum = 'none', toComparedCounters = (counters) => counters },
   { encoding },
 ) =>
 {
-  const session = await openSession(bench, 'connection');
+  const session = { ...(await openSession(bench, 'connection')), toComparedCounters: toComparedCounters };
   await startDatabase(session, { encoding: encoding, setup: setup, autoVacuum: autoVacuum });
   expectNoDifferences(await findSessionDifferences(session, statements));
 };

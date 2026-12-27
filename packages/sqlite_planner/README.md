@@ -352,7 +352,8 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   SQLite passes it LIMIT and OFFSET all the same, so it can stop at rows that are not the first ones of that order. Here
   it gets neither.
 - **An UPDATE with FROM of a virtual table that fails.** Within a transaction SQLite takes no savepoint for it, so the
-  rows before the one that failed stay changed under ABORT. Here none of them does, as in any other statement.
+  rows before the one that failed stay changed under ABORT, and a full disk costs the transaction. Here none of them
+  does, as in any other statement of several rows, and the transaction goes on.
 - **A column beside an aggregate function in an UPDATE with FROM of a virtual table.** SQLite gathers a column once, by
   the first value that names it. For a column that gets no value and stands before the one that does, that is the
   reading for which a module such as FTS5 leaves the value out. So `UPDATE ft SET b = a || max(w) FROM s WHERE
