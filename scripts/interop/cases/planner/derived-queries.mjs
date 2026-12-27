@@ -210,7 +210,7 @@ const types = [
   'SELECT typeof(r), typeof(s.r + 0) FROM u CROSS JOIN (SELECT r FROM t) AS s WHERE z < 3',
   'SELECT json_array(j), json_type(j) FROM (SELECT json_array(a) AS j FROM t LIMIT 3)',
   'SELECT json_array(s.j) FROM k CROSS JOIN (SELECT json_array(a) AS j FROM t LIMIT 3) AS s',
-  // No JSON is JSON any more behind such a query, wherever that has it from.
+  // No JSON is JSON any more behind a query that stands on its own, wherever that has it from.
   "SELECT json_array(v) FROM (SELECT DISTINCT value AS v FROM json_each('[[1], {\"a\": 2}]'))",
   "SELECT json_group_array(v) FROM (SELECT value AS v FROM json_each('[[1], [2]]') LIMIT 2)",
   'SELECT (SELECT json_array(y) FROM (SELECT json_group_array(t.b) AS y)) FROM t',
