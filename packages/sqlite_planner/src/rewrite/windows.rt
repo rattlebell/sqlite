@@ -20,8 +20,8 @@ use rattlebell__sqlite_schema::{
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::allowance::{Allowance, PASSED_PARTS};
 use crate::expression::computed_row::{places_of_operands, ExpressionPlace};
-use crate::expression::definition::{counts_as_query, has_query, is_call_of};
-use crate::expression::first_calls::FirstCalls;
+use crate::expression::definition::{counts_as_query, is_call_of, read_source};
+use crate::expression::first_calls::CallsAround;
 use crate::expression::inner_query::{map_with_queries, with_own_queries, QueryCopies, QueryMap};
 use crate::expression::known_rows::KnownRows;
 use crate::expression::mapping::{with_parts, Mapped};
@@ -143,15 +143,16 @@ impl SharedStep {
     }
 }
 
-/// Puts the calls over the first window of a query, which has one, behind a query within. `known_rows` has the sources of
-/// the query, and `first_calls` the functions of the queries around. `allowance` pays for the copies and the comparisons.
+/// Puts the calls over the first window of a query, which has one, behind a query within. The known rows of
+/// `calls_around` have the sources of the query. `allowance` pays for the copies and the comparisons.
 pub(crate) fn step_over_window(
     ordered: OrderedQuery<'_>,
-    (known_rows, first_calls): (&KnownRows, &FirstCalls),
+    calls_around: CallsAround<'_>,
     numbering: &mut Numbering,
     allowance: &mut Allowance,
 ) -> Result<WindowedQuery, PlanError> {
     let OrderedQuery { query, order_by, keeps_results, named_terms, compared, .. } = ordered;
+    let known_rows = calls_around.known_rows;
     let (mut query, order_by) = if query.is_aggregate {
         with_asked_subtypes(ordered, allowance)?
     } else {
@@ -160,24 +161,24 @@ pub(crate) fn step_over_window(
     let of_joins = query.sources.iter_mut().flat_map(|source| &mut source.conditions);
     of_joins.chain(&mut query.filter).try_for_each(|condition| answer_null_tests(condition, known_rows, allowance))?;
     let query = &query;
-    let mut terms = order_terms((query, &order_by, named_terms), first_calls, numbering, allowance)?;
+    let mut terms = order_terms((query, &order_by, named_terms), calls_around, numbering, allowance)?;
     let of_order = terms.iter().flat_map(OrderTerm::calls).filter_map(|(call, is_own)| is_own.then_some(call));
     let own = own_calls_with(query, of_order);
     allowance.take(own.len() / PASSED_PARTS)?;
-    let shared = SharedStep::of(&own, |window| as_compared(window, compared, first_calls))?;
+    let shared = SharedStep::of(&own, |window| as_compared(window, compared, calls_around))?;
     // SQLite goes by the window that it came to last.
     let window = Arc::clone(&shared.calls.first().ok_or(PlanErrorKind::Inconsistent)?.window);
     let sorted = sorted_terms(&window)?;
     let ordered_terms = &sorted[..order_by.len().min(sorted.len())];
     let sees_to_order = !order_by.is_empty()
         && is_order_of((&order_by, query), &window, &sorted)
-        && !ordered_terms.iter().any(|term| first_calls.is_like_none(&term.expression));
+        && !ordered_terms.iter().any(|term| calls_around.is_like_none(&term.expression));
     if sees_to_order {
         terms.clear();
     }
 
-    let (rows, values) = (numbering.next_source()?, numbering.next_source()?);
-    let mut columns = RowColumns::new(query, (known_rows, first_calls), rows, values);
+    let (id, rows, values) = (numbering.next_query()?, numbering.next_source()?, numbering.next_source()?);
+    let mut columns = RowColumns::new(query, calls_around, rows, values);
     let mut places = shared.places.into_iter();
     let mut results = Vec::with_capacity(query.results.len());
     for result in &query.results {
@@ -211,7 +212,7 @@ pub(crate) fn step_over_window(
     copies.common_tables.extend(columns.copied_reads());
     let input = numbering.next_source()?;
     let query = BoundQuery {
-        id: numbering.next_query()?,
+        id,
         original: query.original,
         is_distinct: query.is_distinct,
         sources: vec![source_of(within, input)],
@@ -240,10 +241,10 @@ pub(crate) fn step_over_window(
 fn as_compared<'w>(
     window: &'w BoundWindow,
     compared: ComparedWindows,
-    first_calls: &FirstCalls,
+    calls_around: CallsAround<'_>,
 ) -> Result<Option<Cow<'w, BoundWindow>>, PlanError> {
     let mut terms = window.partition_by.iter().chain(&window.order_by);
-    if terms.any(|term| first_calls.is_like_none(&term.expression)) {
+    if terms.any(|term| calls_around.is_like_none(&term.expression)) {
         return Ok(None);
     }
     let from = match compared {
@@ -253,7 +254,7 @@ fn as_compared<'w>(
     };
     let mut window = window.clone();
     for term in window.partition_by.iter_mut().chain(&mut window.order_by) {
-        term.expression = first_calls.as_resolved(&term.expression, from)?;
+        term.expression = calls_around.as_resolved(&term.expression, from)?;
     }
     Ok(Some(Cow::Owned(window)))
 }
@@ -295,7 +296,7 @@ fn read_order(
 /// The terms of ORDER BY with what each computes.
 fn order_terms<'q>(
     (query, order_by, named_terms): (&BoundQuery, &'q [ResultOrder], NamedTerms),
-    first_calls: &FirstCalls,
+    calls_around: CallsAround<'_>,
     numbering: &mut Numbering,
     allowance: &mut Allowance,
 ) -> Result<Vec<OrderTerm<'q>>, PlanError> {
@@ -312,11 +313,11 @@ fn order_terms<'q>(
                 let result = query.results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
                 let part_count = result.descent().expressions().count();
                 allowance.take(part_count / PASSED_PARTS)?;
-                if is_read_again(result, query.id) {
+                if is_read_again(result, query) {
                     allowance.take(part_count)?;
                     let copy = match named_terms {
                         NamedTerms::Merged => result.clone(),
-                        NamedTerms::Resolved | NamedTerms::Copied => first_calls.copy_of(result)?,
+                        NamedTerms::Resolved | NamedTerms::Copied => calls_around.copy_of(result)?,
                     };
                     // `sqlite_schema` has counted what the copy reads.
                     Some(Cow::Owned(with_own_queries(&copy, &mut QueryCopies::default(), numbering)?))
@@ -331,14 +332,23 @@ fn order_terms<'q>(
 }
 
 /// Whether a term of ORDER BY that names this result of a query brings something more to the query within.
-fn is_read_again(result: &BoundExpression, query: QueryId) -> bool {
+fn is_read_again(result: &BoundExpression, query: &BoundQuery) -> bool {
     !window_calls(result).is_empty() || reads_calls_over_queries(result, query)
 }
 
 /// Whether an expression, or a query in it, has a function over the rows that a query gathers with a query in its
-/// arguments. SQLite never takes such a one for the same as another one.
-fn reads_calls_over_queries(expression: &BoundExpression, query: QueryId) -> bool {
-    expression.descent().expressions().any(|(part, _)| is_call_of(part, query) && has_query(part))
+/// arguments. SQLite never takes such a one for the same as another one. A column of a query behind FROM can bring one
+/// too, once that query goes up into the query within.
+fn reads_calls_over_queries(expression: &BoundExpression, query: &BoundQuery) -> bool {
+    let is_behind_from = |source: SourceId| {
+        let found = query.sources.iter().find(|own| own.id == source);
+        found.is_some_and(|source| matches!(source.kind, BoundSourceKind::Query { .. }))
+    };
+    let brings_query =
+        |part: &BoundExpression| part.subquery().is_some() || read_source(part).is_some_and(is_behind_from);
+    expression.descent().expressions().any(|(part, _)| {
+        is_call_of(part, query.id) && part.expressions_outside_queries().any(|(inner, _)| brings_query(inner))
+    })
 }
 
 /// Puts 1 or 0 in the place of each test for NULL in a condition of the query within whose operand is never NULL. The

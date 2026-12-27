@@ -4,13 +4,19 @@ import { compareStatement, findCheckDifference, isInTransaction } from './sessio
 // Sessions of random changes over tables with triggers and foreign keys. Behind each statement the rows of every table
 // are compared, the counters, and what PRAGMA foreign_key_check of sqlite3 finds in the file of either side.
 
-// The one failure of the package alone: a primary key of a table WITHOUT ROWID that is taken again behind REPLACE. Its
-// README says why.
-const isKeyTakenAgain = (difference, { tables }) =>
+// The two failures of the package alone, both over a table WITHOUT ROWID whose primary key has several columns. That key
+// is taken again behind REPLACE, or a UNIQUE column is whose row a trigger keeps by RAISE(IGNORE). The README of the
+// package says why.
+const isKeyTakenAgain = (difference, { tables, setup }) =>
 {
-  const failure = /the package fails running with 1555: UNIQUE constraint failed: (\w+)\.a, \1\.b$/mu.exec(difference);
+  const failure = 'the package fails running with';
+  const ofKey = new RegExp(`${failure} 1555: UNIQUE constraint failed: (\\w+)\\.a, \\1\\.b$`, 'mu').exec(difference);
+  const ofColumn = setup.some((creation) => creation.includes('RAISE(IGNORE)'))
+    ? new RegExp(`${failure} 2067: UNIQUE constraint failed: (\\w+)\\.b$`, 'mu').exec(difference)
+    : null;
+  const name = (ofKey ?? ofColumn)?.[1];
 
-  return failure !== null && tables.some((table) => table.isKeyless && table.name === failure[1]);
+  return tables.some((table) => table.isKeyless && table.keys[0].length > 1 && table.name === name);
 };
 
 const findKeyDifference = async (session) =>

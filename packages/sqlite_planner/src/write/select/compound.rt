@@ -3,7 +3,7 @@
 //! The rows of a compound. `multiSelect` and `multiSelectByMerge` in `select.c`.
 
 use rattlebell__sqlite_syntax::CompoundOperator;
-use rattlebell__sqlite_vm::{Condition, Instruction, KeySource, Label, RegisterRange};
+use rattlebell__sqlite_vm::{Instruction, KeySource, Label, RegisterRange};
 
 use crate::depth::COMPOUND_LEVELS;
 use crate::error::PlanError;
@@ -23,62 +23,90 @@ struct MergeOutput<'d> {
     limit: Option<RowLimit>,
     /// Where the merge ends once enough rows went out.
     end: Label,
-    destination: RowDestination<'d>,
+    destination: &'d RowDestination<'d>,
 }
 
 impl RoutineWriter<'_> {
-    /// Gives out the rows of a compound. `limit` counts them where that is not left to the first query.
+    /// Gives out the rows of a compound. `limit` counts them where that is not left to the first query. The answer is
+    /// what counts them in the end. `destination` is behind a reference, so that it lies on the stack once for each of
+    /// the merges that stand inside of each other.
     pub(crate) fn emit_compound(
         &mut self,
         compound: &CompoundPlan,
         limit: Option<RowLimit>,
         end: Label,
-        destination: RowDestination<'_>,
-    ) -> Result<(), PlanError> {
+        destination: &RowDestination<'_>,
+    ) -> Result<Option<RowLimit>, PlanError> {
         self.within_levels(COMPOUND_LEVELS, |writer| match &compound.rows {
-            CompoundRows::Sequence(queries) => writer.emit_sequence(queries, end, destination),
+            CompoundRows::Sequence { queries, has_next } => {
+                writer.emit_sequence((queries, *has_next), limit, end, destination)
+            }
             CompoundRows::Merge(merge) => writer.emit_merge(merge, limit, end, destination),
         })
     }
 
-    /// Each query behind the one before it, for as long as the LIMIT that the first one computes lets rows out.
+    /// Each query behind the one before it, for as long as `around` lets rows out, or the LIMIT that the first one
+    /// computes, which is the answer.
     fn emit_sequence(
         &mut self,
-        queries: &[SelectPlan],
+        (queries, has_next): (&[SelectPlan], bool),
+        around: Option<RowLimit>,
         end: Label,
-        destination: RowDestination<'_>,
-    ) -> Result<(), PlanError> {
-        let Some((first, others)) = queries.split_first() else { return Ok(()) };
+        &destination: &RowDestination<'_>,
+    ) -> Result<Option<RowLimit>, PlanError> {
+        let Some((first, others)) = queries.split_first() else { return Ok(around) };
         self.statement.lines.begin_group(&[b"COMPOUND QUERY"])?;
         self.statement.lines.begin_group(&[b"LEFT-MOST SUBQUERY"])?;
-        let limit = self.emit_limited_rows(first, None, destination)?;
-        self.statement.lines.end_group();
+        let limit = self.emit_query_in_turn(first, around, destination)?;
         for query in others {
             if let Some(limit) = limit {
-                let condition = Condition::IsFalse { register: limit.rows_left(), if_null: false };
-                self.code.push(Instruction::JumpIf { condition, to: end });
+                self.carry_limit_on(limit, end);
             }
             self.statement.lines.begin_group(&[b"UNION ALL"])?;
-            self.emit_limited_rows(query, limit, destination)?;
+            self.emit_query_in_turn(query, limit, destination)?;
+        }
+        if !has_next {
             self.statement.lines.end_group();
         }
-        self.statement.lines.end_group();
-        Ok(())
+        Ok(limit)
     }
 
-    /// Runs both halves side by side, and gives out the lesser one of their next rows each time.
+    /// One query of a sequence with the end of the group that its line began. SQLite forgets that end, and the one of
+    /// the sequence in there, where UNION ALL went up into a query that another one follows. The lines behind it then
+    /// belong to the inner sequence.
+    fn emit_query_in_turn(
+        &mut self,
+        query: &SelectPlan,
+        around: Option<RowLimit>,
+        destination: RowDestination<'_>,
+    ) -> Result<Option<RowLimit>, PlanError> {
+        let limit = self.emit_limited_rows(query, around, destination)?;
+        let goes_on = matches!(
+            &query.body,
+            SelectBody::Compound(inner) if matches!(inner.rows, CompoundRows::Sequence { has_next: true, .. })
+        );
+        if !goes_on {
+            self.statement.lines.end_group();
+        }
+        Ok(limit)
+    }
+
+    /// Runs both halves side by side, and gives out the lesser one of their next rows each time. The answer is `limit`,
+    /// as `emit_compound` gives it on: whoever puts it into the answer there holds that twice for each merge that
+    /// stands inside of another one.
     fn emit_merge(
         &mut self,
         merge: &MergePlan,
         limit: Option<RowLimit>,
         end: Label,
-        destination: RowDestination<'_>,
-    ) -> Result<(), PlanError> {
-        let distinct = self.begin_merge(merge)?;
+        destination: &RowDestination<'_>,
+    ) -> Result<Option<RowLimit>, PlanError> {
+        let output = MergeOutput { distinct: self.begin_merge(merge)?, limit, end, destination };
         let limit_of_halves = limit.filter(|_| merge.limits_halves);
         let left = self.write_half(&merge.left, b"LEFT", limit_of_halves)?;
         let right = self.write_half(&merge.right, b"RIGHT", limit_of_halves)?;
-        self.write_merge(merge, (left, right), &MergeOutput { distinct, limit, end, destination })
+        self.write_merge(merge, (left, right), &output)?;
+        Ok(limit)
     }
 
     /// What stands before the halves. The answer is what leaves out equal rows. Apart from `emit_merge`, and so is
@@ -198,7 +226,7 @@ impl RoutineWriter<'_> {
             // Straight to it, since as many merges stand inside of each other as a compound has queries.
             SelectBody::Compound(inner) => {
                 let end = self.code.label();
-                self.emit_compound(inner, limit, end, destination)?;
+                self.emit_compound(inner, limit, end, &destination)?;
                 self.code.place(end);
             }
             _ => {
@@ -223,8 +251,8 @@ impl RoutineWriter<'_> {
             self.filter_distinct(filter, half.values, left_out);
         }
         self.skip_offset(output.limit, left_out);
-        self.emit_values(half.values, output.destination)?;
-        self.note_filled_filter(output.destination)?;
+        self.emit_values(half.values, *output.destination)?;
+        self.note_filled_filter(*output.destination)?;
         self.count_row(output.limit, output.end);
         self.code.place(left_out);
         self.return_from(give_row);

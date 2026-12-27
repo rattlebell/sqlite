@@ -61,6 +61,10 @@ const commonTables = [
   'WITH c(x, y) AS MATERIALIZED (SELECT a, b FROM t LIMIT 3) SELECT * FROM i JOIN c AS d ON i.k = d.x',
   'WITH c AS (SELECT a, b FROM t LIMIT 3), d AS (SELECT a FROM c LIMIT 2) SELECT * FROM d, c',
   'WITH c AS (SELECT a, b FROM t LIMIT 3), d AS (SELECT a FROM c LIMIT 2) SELECT * FROM d',
+  // Each use of the outer table brings the inner one along, and those are one table where both go up.
+  ...['c AS p JOIN c AS q ON p.b = q.a', 'c AS p LEFT JOIN c AS q ON p.b = q.a',
+    '(SELECT b FROM c) AS p JOIN c AS q ON 1', '(SELECT x FROM c LIMIT 2) AS p JOIN c AS q ON 1'].map((from) =>
+    `WITH c AS (WITH inner(x) AS (SELECT k FROM i LIMIT 2) SELECT a, b, x FROM t JOIN inner) SELECT * FROM ${from}`),
   'WITH c AS (SELECT a FROM t), d AS (SELECT * FROM c) SELECT (SELECT count(*) FROM d), (SELECT count(*) FROM d)',
   `WITH c AS (SELECT a FROM t LIMIT 3), d AS (SELECT * FROM c), e AS (SELECT * FROM d)
     SELECT * FROM e WHERE a IN (SELECT a FROM e)`,
@@ -69,6 +73,13 @@ const commonTables = [
   'WITH c AS (SELECT a FROM t LIMIT 3) SELECT s.a, t.b FROM t, (SELECT a FROM c LIMIT 2) AS s',
   'WITH c AS (SELECT a FROM t LIMIT 3) SELECT a, (SELECT count(*) FROM c WHERE c.a < t.a) FROM t WHERE b IN c',
   'WITH v AS (SELECT 5 AS a) SELECT * FROM v, main.v AS w',
+  // The first query that reads c makes its rows, so the plans of both say which side of the comparison comes first.
+  ...[['WHERE', '((SELECT x FROM d), 1) = ', '(SELECT q.y, 1 FROM (SELECT 1 AS y) JOIN d AS q ON q.a = 1)'],
+    ['WHERE', '(SELECT x FROM d) < ', '(SELECT q.y FROM (SELECT 1 AS y) JOIN d AS q ON q.a = 1) COLLATE nocase'],
+    ['ORDER BY', '(SELECT x FROM d) + ', '(SELECT q.y FROM (SELECT 1 AS y) JOIN d AS q ON q.a = 1) COLLATE nocase'],
+    ['WHERE', '(SELECT x FROM d) IS ', '(SELECT q.y FROM (SELECT 1 AS y) JOIN d AS q ON q.a = 1) COLLATE nocase'],
+  ].map(([clause, left, right]) => `WITH c AS (SELECT 1 AS k), d(x, y, a) AS (SELECT 1, p.k, p.k FROM c AS p)
+    SELECT a FROM t ${clause} ${left}${right}`),
   // One that reads the rows around it has its rows anew for each of them.
   `SELECT a, (WITH c AS (SELECT x, n FROM i WHERE k = t.a LIMIT 2)
     SELECT group_concat(p.n || ':' || q.n) FROM c AS p, c AS q) FROM t`,
@@ -99,6 +110,9 @@ const copied = [
   'SELECT a FROM t WHERE (a, b) > ((SELECT a FROM c), 3)',
   'SELECT a FROM t WHERE (a, b) = (3, (SELECT a FROM c)) OR (SELECT 1)',
   'SELECT a FROM t WHERE (a, b) = (SELECT a, 1 FROM c) OR a = 1 OR (a, b) IN (SELECT 1, 2)',
+  // No search uses the OR, but its comparison has a copy with exchanged sides all the same.
+  'SELECT a FROM t WHERE NULL OR (a, b) >= (a, (SELECT a FROM c))',
+  'SELECT a FROM t WHERE (a, b) >= (a, (SELECT a FROM c)) OR NULL',
   'SELECT a FROM t WHERE ((SELECT a FROM c), a) IN (SELECT x, k FROM i)',
   'SELECT a FROM t WHERE (SELECT a FROM c) IN (1, 2)',
   'SELECT a FROM t WHERE b IN (1, (SELECT a FROM c))',

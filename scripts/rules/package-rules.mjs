@@ -186,7 +186,7 @@ const packageModules = {
     error: [],
     expression: ['error'],
     plan: ['expression'],
-    rewrite: ['error', 'expression'],
+    rewrite: ['depth', 'error', 'expression'],
     write: ['depth', 'error', 'expression', 'plan'],
   },
   sqlite_rtree: {
