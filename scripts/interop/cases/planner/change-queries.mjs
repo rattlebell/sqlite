@@ -198,7 +198,6 @@ const topics = [
   {
     name: 'queries within a change over foreign keys',
     setup: [
-      'PRAGMA foreign_keys = 1',
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)', 'INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)',
       `CREATE TABLE child(a REFERENCES t ON DELETE CASCADE ON UPDATE CASCADE,
         b REFERENCES t(b) ON DELETE SET NULL ON UPDATE CASCADE)`,
@@ -206,7 +205,7 @@ const topics = [
       'CREATE TABLE refuses(a REFERENCES t)', 'INSERT INTO refuses VALUES (4)',
     ],
     tables: ['t', 'child'],
-    statements: takeBack([
+    statements: ['PRAGMA foreign_keys = 1', ...takeBack([
       'INSERT INTO child VALUES ((SELECT max(a) FROM t), (SELECT min(b) FROM t))',
       'INSERT INTO child VALUES ((SELECT max(a) + 1 FROM t), 10)',
       'UPDATE child SET a = (SELECT a FROM t WHERE t.b = child.b)',
@@ -216,7 +215,7 @@ const topics = [
       'DELETE FROM t WHERE a IN (SELECT a FROM child)',
       'DELETE FROM t WHERE a = (SELECT max(a) FROM child) RETURNING (SELECT count(*) FROM child)',
       'DELETE FROM t WHERE (SELECT count(*) FROM child) > 1',
-    ]),
+    ])],
   },
   ...clauses.map((clause) => ({
     name: `a change with queries that fails at the third row${clause}`,

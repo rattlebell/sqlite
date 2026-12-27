@@ -25,16 +25,14 @@ UNION, EXCEPT, and INTERSECT run one query behind the other or merge them in one
 stand. Its rows wait in a queue, in the order they came or in that of its ORDER BY, with UNION each row once. It plans
 INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and
 RETURNING, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans the
-same three over a virtual table, also within the triggers of a stored one, an UPDATE with one table behind FROM, stored
-or virtual, and an INSERT into a view with INSTEAD OF triggers. The expressions of a change can hold queries, also those
-of ON CONFLICT and RETURNING, and an INSERT takes the rows of any query. It plans every CREATE, DROP, and ALTER TABLE,
-REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and
+same three over a virtual table, and over a view with INSTEAD OF triggers. The expressions of a change can hold queries,
+also those of ON CONFLICT and RETURNING, an INSERT takes the rows of any query, and an UPDATE can have behind its FROM
+what a query can. All this works in the condition and the steps of a trigger too. It plans every CREATE, DROP, and ALTER
+TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and
 foreign_key_check. CREATE TABLE AS takes any query too, and so do the values of ATTACH, DETACH, and VACUUM INTO. Where a
 database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE
-writes `sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which
-names what is missing: a window, then in a trigger every query within an expression, every query, view, common table, or
-join in parentheses behind FROM, and any FROM of an UPDATE, and outside of one UPDATE and DELETE of a view, and several
-tables or a query behind the FROM of an UPDATE.
+writes `sqlite_stat1` alone, as a build without it does. A window is an `Err` of the kind `Unsupported`, which names
+it.
 
 ## Example
 

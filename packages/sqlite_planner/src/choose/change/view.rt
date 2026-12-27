@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+//! An UPDATE and a DELETE of a view, for whose rows its INSTEAD OF triggers run. An INSERT into one stands in `insert`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundDelete, BoundExpression, BoundJoinedRows, BoundReturning, BoundSelect, BoundSource, BoundSourceKind,
+    BoundTable, BoundUpdate, BoundView, ColumnIndex, QueryOrigin, RowEffects, RowField, RowReference, SourceId,
+    SourceName,
+};
+
+use crate::access::derived::{table_of, DerivedRows};
+use crate::access::LoopPurpose;
+use crate::choose::change::assignments::assigned_values;
+use crate::choose::change::effects::RowChange;
+use crate::choose::select::WantedRows;
+use crate::choose::Chooser;
+use crate::cost::table::assumed_row_count;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::definition::plain_field;
+use crate::plan::change::{ChangedRows, RowPass, UpdatedValues, ViewChangePlan, ViewRows};
+use crate::plan::row_program::EffectsPlan;
+use crate::plan::select::SelectPlan;
+
+/// The rows of a view that a statement without FROM changes.
+struct SearchedView<'q> {
+    view: &'q BoundView,
+    /// How the statement calls it, and by which number and with which of its columns.
+    name: &'q SourceName,
+    source: SourceId,
+    named_columns: &'q [ColumnIndex],
+    filter: Option<&'q BoundExpression>,
+    /// As in `Chooser::changed_rows`.
+    takes_duplicates: bool,
+}
+
+impl Chooser<'_> {
+    /// The part of `sqlite3Update` in `update.c` for a view.
+    pub(crate) fn update_view(
+        &mut self,
+        update: &BoundUpdate,
+        view: &BoundView,
+    ) -> Result<ViewChangePlan, PlanError> {
+        let assignments = &update.assignments;
+        let (table, rows, values) = match &update.from {
+            Some(from) => {
+                let table = joined_view(view, from)?;
+                let rows = ViewRows::Joined(self.joined_view_rows(update, from, table.columns.len())?);
+                let values = UpdatedValues::joined(assignments, &table)?;
+                (table, rows, values)
+            }
+            None => {
+                let (table, rows) = self.searched_view_rows(SearchedView {
+                    view,
+                    name: &update.name,
+                    source: update.source,
+                    named_columns: update.named_columns.as_deref().ok_or(PlanErrorKind::Inconsistent)?,
+                    filter: update.filter.as_ref(),
+                    takes_duplicates: false,
+                })?;
+                let values = self.computed_values(assignments, &table)?;
+                (table, rows, values)
+            }
+        };
+        let returning = update.returning.as_ref();
+        let effects = self.effects_of_view(&update.effects, returning, &table, RowChange::Update)?;
+        Ok(ViewChangePlan { table, rows, values: Some(values), effects })
+    }
+
+    /// The part of `sqlite3DeleteFrom` in `delete.c` for a view.
+    pub(crate) fn delete_from_view(
+        &mut self,
+        delete: &BoundDelete,
+        view: &BoundView,
+    ) -> Result<ViewChangePlan, PlanError> {
+        let (table, rows) = self.searched_view_rows(SearchedView {
+            view,
+            name: &delete.name,
+            source: delete.source,
+            named_columns: &delete.named_columns,
+            filter: delete.filter.as_ref(),
+            takes_duplicates: true,
+        })?;
+        let effects = self.effects_of_view(&delete.effects, delete.returning.as_ref(), &table, RowChange::Delete)?;
+        Ok(ViewChangePlan { table, rows, values: None, effects })
+    }
+
+    /// The table with the rows of a view, and the loops over it, which have no key that would find a single row. SQLite
+    /// gathers what they find before the first trigger runs.
+    fn searched_view_rows(
+        &mut self,
+        searched: SearchedView<'_>,
+    ) -> Result<(Arc<BoundTable>, ViewRows), PlanError> {
+        let SearchedView { view, name, source, named_columns, filter, takes_duplicates } = searched;
+        let found: &Arc<BoundSelect> = view.query.as_ref().ok_or(PlanErrorKind::Inconsistent)?;
+        let query = self.select(found, WantedRows::Stored)?;
+        let origin = QueryOrigin::View { database: view.database, name: view.name.clone() };
+        let table = Arc::new(table_of(view.name.clone(), &found.columns));
+        let derived = DerivedRows {
+            table: Arc::clone(&table),
+            // SQLite takes the count of the view itself, which knows nothing of WHERE.
+            row_count: self.shared_reads.last_rows(&origin, source).unwrap_or_else(assumed_row_count),
+            order: Vec::new(),
+            is_coroutine: false,
+            is_correlated: false,
+            keeps_order: false,
+        };
+        let kind = BoundSourceKind::Query { query: Arc::clone(found), is_correlated: false, origin };
+        let read = BoundSource { named_columns: named_columns.to_vec(), ..BoundSource::new(source, name.clone(), kind) };
+        self.known_rows.take_in_sources(std::slice::from_ref(&read));
+        let purpose = LoopPurpose::Change { allows_many: false, takes_duplicates };
+        let (loops, _) = self.counted_table_loops(read, Some(derived), filter, purpose)?;
+        let rows = ChangedRows { source, loops, pass: RowPass::Gathered { opens_to_write: false } };
+        Ok((table, ViewRows::Searched { query, rows }))
+    }
+
+    /// Each row of the view with the values of the assignments behind it.
+    fn joined_view_rows(
+        &mut self,
+        update: &BoundUpdate,
+        from: &BoundJoinedRows,
+        column_count: usize,
+    ) -> Result<SelectPlan, PlanError> {
+        let row = RowReference::Source(update.source);
+        let columns = (0..column_count).map(|place| plain_field(row, RowField::Column(ColumnIndex::new(place))));
+        let mut results: Vec<BoundExpression> = columns.collect();
+        for assignment in &update.assignments {
+            results.extend(assigned_values(assignment)?);
+        }
+        self.joined_query(update, from, results, from.is_aggregate)
+    }
+
+    fn effects_of_view(
+        &mut self,
+        effects: &RowEffects,
+        returning: Option<&BoundReturning>,
+        table: &BoundTable,
+        change: RowChange,
+    ) -> Result<EffectsPlan, PlanError> {
+        let mut planned = self.effects(effects, table.columns.len(), change)?;
+        self.return_changed_row(&mut planned, returning, table.columns.len())?;
+        Ok(planned)
+    }
+}
+
+/// A view as the table that holds its rows, where the query of an UPDATE with FROM reads it first.
+fn joined_view(view: &BoundView, from: &BoundJoinedRows) -> Result<Arc<BoundTable>, PlanError> {
+    match from.sources.first().map(|source| &source.kind) {
+        Some(BoundSourceKind::Query { query, .. }) => Ok(Arc::new(table_of(view.name.clone(), &query.columns))),
+        _ => Err(PlanErrorKind::Inconsistent.into()),
+    }
+}
