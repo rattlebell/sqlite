@@ -88,7 +88,7 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - Outside of WAL mode an empty `-journal` or `-wal` that the user may not read keeps nobody from the database. A
     `-journal` that a crash left is `ErrorKind::ReadOnly` with the code 776 for a connection that only reads and may not
     read it. All of them were `ErrorKind::CannotOpen`.
-- hold the file system apart from the settings, and share a database in memory
+- hold the file system apart from the settings, and share a database in memory (#95)
   - `Connection::open_on` takes the settings and a file system, which `Settings::vfs` was before. `open_with` is over the
     files of Linux alone and `#[unconfined]` now. `Settings::default`, `hardened`, and `image` are confined, so a
     confined program builds its settings from them.
