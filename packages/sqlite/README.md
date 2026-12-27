@@ -23,6 +23,9 @@ fn stock_books(path: &str) -> Result<Vec<(String, i64)>, Error> {
   answer. "What is not there yet" below says more.
 - **No call here yields.** An async program gives the connection a thread; "Threads and async" below shows how.
 
+This is an independent port of SQLite to Rattle, not affiliated with or endorsed by the SQLite project, and SQLite is a
+trademark of its owners.
+
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Three calls are
 `#[unconfined]`, since they work on the files of Linux: `Connection::open`, `open_in_memory`, and `open_with`. Everything
 else is confined, `Settings` and `DatabasePlace` with it, so a confined program opens its connections by
@@ -929,6 +932,65 @@ fn deliver_beside_a_sale() -> Result<i64, Error> {
 - **`MemoryVfs::new` is for tests.** Its random numbers are the same each time, its clock stands still, and a wait for a
   lock is over at once.
 
+## For the author of a driver or a pool
+
+A connection that is kept open spares each request the open, the read of the schema, and the compile of its texts.
+`Connection::reset` makes it as new in between, so that no request finds what the one before it left:
+
+```rust
+/// Connections to one database, each lent to one request at a time.
+struct Pool {
+    settings: Settings,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl Pool {
+    /// Does the work of a request on a connection that is as new.
+    fn lend<Answer>(&self, work: impl FnOnce(&Connection) -> Result<Answer, Error>) -> Result<Answer, Error> {
+        let idle = self.idle.lock().expect("nobody panics with the lock").pop();
+        let mut connection = match idle {
+            Some(connection) => connection,
+            None => Connection::open_with(self.settings.clone())?,
+        };
+        let answer = work(&connection);
+        // One that is not as new is dropped here, and a later request opens another one.
+        if connection.reset().is_ok() {
+            self.idle.lock().expect("nobody panics with the lock").push(connection);
+        }
+        answer
+    }
+}
+
+/// Runs a text that a request sent, and answers its rows and whether it can have changed a database.
+fn run_text(connection: &Connection, sql: &str) -> Result<(Vec<Row>, bool), Error> {
+    let rows = connection.stream(sql, ())?;
+    let is_change = !rows.is_read_only();
+    Ok((rows.collect::<Result<_, _>>()?, is_change))
+}
+```
+
+- **What `reset` ends.** It rolls back an open transaction, detaches every database, drops the temporary tables, and sets
+  `last_insert_rowid`, `changes`, and `total_changes` to 0. What a PRAGMA set goes back to what the program said, by
+  `Settings` and by `set_flag`, `set_limits`, `harden`, and `set_busy_handler` since. That gives up a lock that
+  `PRAGMA locking_mode` kept, but not the shared one that a connection to a database in WAL mode has while it is open.
+- **What it keeps.** The functions, collations, modules, hooks, and the authorizer of the program stay, so add them once
+  behind the open, and so do the page cache, the schemas, and the compiled statements. What stands in the file is no
+  matter of the connection: its rows, `user_version`, `application_id`, and whether it is in WAL mode.
+- **What it costs.** Behind a request that left nothing it reads nothing of the file, and no text is compiled again. A
+  PRAGMA that sets a flag, such as `foreign_keys`, costs a compile of each text, and once more behind the reset, so say
+  in `Settings` what every request needs. A lock that `locking_mode` kept goes with a transaction that reads the header.
+- **Drop a connection whose `reset` fails.** Only a part was done then. It is `ErrorKind::Misuse` where `Rows` or a
+  `Blob` went to `mem::forget`, and that of the file system where a rollback failed, which the next open finishes.
+- **End a request that takes too long** by its `InterruptHandle`, as "Ending a statement from another thread" above
+  shows. An `interrupt` ends what runs at that moment and nothing later, but it does not know whose statement that is. So
+  end or join whoever may call it before the connection is lent again.
+- **`Rows::is_read_only`** tells of the statement that runs what `Statement::is_read_only` tells of a prepared one, so
+  `stream` does alone. As in SQLite a `BEGIN` only reads and a `BEGIN IMMEDIATE` does not.
+- **Decide by `Error::kind`** what to do with a failure: try a `Busy` again, and begin the transaction of a `Stale` anew.
+  `Error::code` is the extended result code of SQLite, for a driver whose errors have one.
+- **Start the thread of a connection by `spawn_with_deep_stack`**, as "Threads and async" above does, so that a text that
+  is new costs no thread.
+
 ## How it is held against SQLite
 
 `scripts/check-against-sqlite.sh` sends the same statements to a `Connection` and to the `sqlite3` of the release the
@@ -1039,8 +1101,9 @@ These calls of the C library have no sense here:
 ## API
 
 - `Connection`, `Statement`, `Rows`, `Transaction`, `TransactionOptions`, and `CommitError` are what a program works
-  with. Beside the calls above, a connection has `changes`, `total_changes`, `last_insert_rowid`, `is_autocommit`, and
-  `is_read_only(database)`. All of them answer a `Result`, since each can be called from within another.
+  with. Beside the calls above, a connection has `changes`, `total_changes`, `last_insert_rowid`, `is_autocommit`,
+  `is_read_only(database)`, and `reset`. All of them answer a `Result`, since each can be called from within another.
+  `Rows` has `columns` and `is_read_only`.
 - `Connection` takes what a program adds by `add_function`, `add_collation`, `add_module`, a `remove_…` for each, and
   `set_authorizer`. `FunctionDefinition`, `Module`, `Access`, and what they name come from the packages below.
 - `Connection` tells a program of its statements by `set_update_hook`, `set_commit_hook`, `set_rollback_hook`,
