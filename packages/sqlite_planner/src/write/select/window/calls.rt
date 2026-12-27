@@ -5,10 +5,10 @@
 
 use std::ops::Range;
 
-use rattlebell__sqlite_format::{Collation, Value};
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::{FrameRow, Implementation, OffsetRow};
 use rattlebell__sqlite_schema::{BoundFrameBound, ColumnIndex};
-use rattlebell__sqlite_syntax::FrameExclusion;
+use rattlebell__sqlite_syntax::{FrameExclusion, FrameUnit};
 use rattlebell__sqlite_vm::{
     AccumulatorFunction, AccumulatorId, BinaryOperator, Comparison, Condition, Direction, EphemeralTable, Instruction,
     Label, Register, RegisterRange, SeekBound, TableCursor,
@@ -35,9 +35,9 @@ enum ValueSource {
     /// An accumulator that the rows of the frame go into.
     Accumulator {
         id: AccumulatorId,
-        /// Whether it passes over the rows of `WaitingRows`. SQLite has `min` and `max` look into an index of the frame,
-        /// which takes those rows too.
-        passes_over: bool,
+        /// The rows that it passes over. SQLite has `min` and `max` look into an index of the frame, which takes those
+        /// rows too.
+        waiting: Option<WaitingRows>,
     },
     /// A row of the frame, by its number there.
     FrameRow {
@@ -51,6 +51,15 @@ enum ValueSource {
     OffsetRow { row: OffsetRow, cursor: TableCursor },
 }
 
+/// How many rows calls still pass over, each time that one of them gets a row: the first ones of a partition, which are
+/// in no frame where each frame begins so far behind its row. They would else come and go. `regSkipStep` and
+/// `regSkipInv`.
+#[derive(Clone, Copy)]
+struct WaitingRows {
+    taken_in: Register,
+    taken_out: Register,
+}
+
 impl<'p> RoutineWriter<'_> {
     /// Makes room for what the calls take in of a partition, whose rows stand in this table.
     pub(crate) fn open_calls(
@@ -59,19 +68,27 @@ impl<'p> RoutineWriter<'_> {
         tree: EphemeralTable,
         column_count: usize,
     ) -> Result<Vec<OpenCall<'p>>, PlanError> {
+        let frame = &step.frame;
+        let is_late = matches!(frame.start, BoundFrameBound::Following(_))
+            && frame.unit == FrameUnit::Rows
+            && !step.gathers_anew();
+        let shared = is_late.then(|| self.waiting_rows());
         let mut calls = Vec::with_capacity(step.calls.len());
         for (place, call) in step.calls.iter().enumerate() {
-            let is_growing = matches!(step.frame.start, BoundFrameBound::Unbounded);
+            let is_growing = matches!(frame.start, BoundFrameBound::Unbounded);
+            // A call with FILTER counts for itself. The rows that it leaves out would else count for the other calls
+            // too, which then no longer pass over all rows that they do in SQLite.
+            let waiting = if call.filter.is_some() { shared.map(|_| self.waiting_rows()) } else { shared };
             let source = match call.function.implementation() {
                 Implementation::Aggregate { moving: Some(moving), .. } if !is_growing && !step.gathers_anew() => {
-                    self.accumulator_of(call, AccumulatorFunction::Window(moving.clone()), false)?
+                    self.accumulator_of(call, AccumulatorFunction::Window(moving.clone()), None)?
                 }
-                Implementation::Aggregate { function, .. } => self.accumulator_of(call, function.clone(), true)?,
+                Implementation::Aggregate { function, .. } => self.accumulator_of(call, function.clone(), waiting)?,
                 Implementation::Window { function, .. } => {
-                    self.accumulator_of(call, AccumulatorFunction::Window(function.clone()), true)?
+                    self.accumulator_of(call, AccumulatorFunction::Window(function.clone()), waiting)?
                 }
                 Implementation::FrameRow { scan, .. } if step.gathers_anew() => {
-                    self.accumulator_of(call, AccumulatorFunction::Aggregate(scan.clone()), true)?
+                    self.accumulator_of(call, AccumulatorFunction::Aggregate(scan.clone()), waiting)?
                 }
                 Implementation::FrameRow { row, .. } => ValueSource::FrameRow {
                     row: *row,
@@ -96,13 +113,25 @@ impl<'p> RoutineWriter<'_> {
         &mut self,
         call: &WindowCall<SelectPlan>,
         function: AccumulatorFunction,
-        passes_over: bool,
+        waiting: Option<WaitingRows>,
     ) -> Result<ValueSource, PlanError> {
-        let collation = match &call.collation {
-            Some(collation) => collation.require()?.clone(),
-            None => Collation::Binary,
-        };
-        Ok(ValueSource::Accumulator { id: self.code.accumulator(call.function.name(), function, collation), passes_over })
+        Ok(ValueSource::Accumulator { id: self.accumulator(&call.function, function, &call.collation)?, waiting })
+    }
+
+    fn waiting_rows(&mut self) -> WaitingRows {
+        WaitingRows { taken_in: self.code.register(), taken_out: self.code.register() }
+    }
+
+    /// Lets the calls pass over as many rows of a partition as `distance` says, where each frame begins that far behind
+    /// its row.
+    pub(crate) fn await_first_frame(&mut self, window: &OpenWindow<'_>, distance: Register) {
+        for call in &window.calls {
+            if let ValueSource::Accumulator { waiting: Some(waiting), .. } = call.source {
+                for register in [waiting.taken_in, waiting.taken_out] {
+                    self.code.push(Instruction::Copy { from: distance.into(), into: register.into() });
+                }
+            }
+        }
     }
 
     /// Lets every call begin with an empty frame. `windowInitAccum`.
@@ -126,8 +155,8 @@ impl<'p> RoutineWriter<'_> {
     pub(crate) fn take_in(&mut self, window: &OpenWindow<'_>, row: TableCursor) -> Result<(), PlanError> {
         for call in &window.calls {
             match call.source {
-                ValueSource::Accumulator { id, passes_over } => {
-                    let waiting = window.waiting.filter(|_| passes_over).map(|waiting| waiting.taken_in);
+                ValueSource::Accumulator { id, waiting } => {
+                    let waiting = waiting.map(|waiting| waiting.taken_in);
                     self.write_step(window, call.call, (row, waiting), |arguments| Instruction::StepAccumulator {
                         accumulator: id,
                         arguments,
@@ -147,8 +176,8 @@ impl<'p> RoutineWriter<'_> {
     pub(crate) fn take_out(&mut self, window: &OpenWindow<'_>, row: TableCursor) -> Result<(), PlanError> {
         for call in &window.calls {
             match call.source {
-                ValueSource::Accumulator { id, passes_over } => {
-                    let waiting = window.waiting.filter(|_| passes_over).map(|waiting| waiting.taken_out);
+                ValueSource::Accumulator { id, waiting } => {
+                    let waiting = waiting.map(|waiting| waiting.taken_out);
                     self.write_step(window, call.call, (row, waiting), |arguments| Instruction::InvertAccumulator {
                         accumulator: id,
                         arguments,
@@ -163,8 +192,8 @@ impl<'p> RoutineWriter<'_> {
         Ok(())
     }
 
-    /// Computes the arguments of a call from the row of a cursor for `instruction`, unless FILTER leaves the row out or
-    /// `waiting` still counts it.
+    /// Computes the arguments of a call from the row of a cursor for `instruction`, unless FILTER leaves the row out.
+    /// The call passes over the first rows that `waiting` counts, whether FILTER leaves them out or not.
     fn write_step(
         &mut self,
         window: &OpenWindow<'_>,
@@ -172,7 +201,7 @@ impl<'p> RoutineWriter<'_> {
         (row, waiting): (TableCursor, Option<Register>),
         instruction: impl FnOnce(RegisterRange) -> Instruction,
     ) -> Result<(), PlanError> {
-        let is_left_out = self.code.label();
+        let (is_left_out, done) = (self.code.label(), self.code.label());
         if let Some(filter) = call.filter {
             let register = register_of(self.read_columns(row.into(), [filter])?, 0)?;
             let condition = Condition::IsFalse { register, if_null: true };
@@ -189,11 +218,19 @@ impl<'p> RoutineWriter<'_> {
                 values
             }
         };
+        // Behind the arguments, since one that fails for a row in no frame ends the statement in SQLite.
         if let Some(register) = waiting {
-            self.code.push(Instruction::JumpIfPositive { register, subtract: 1, to: is_left_out });
+            self.code.push(Instruction::JumpIfPositive { register, subtract: 1, to: done });
         }
         self.code.push(instruction(arguments));
-        self.code.place(is_left_out);
+        if let (Some(register), Some(_)) = (waiting, call.filter) {
+            self.code.push(Instruction::Jump { to: done });
+            self.code.place(is_left_out);
+            self.code.push(Instruction::JumpIfPositive { register, subtract: 1, to: done });
+        } else {
+            self.code.place(is_left_out);
+        }
+        self.code.place(done);
         Ok(())
     }
 

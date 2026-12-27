@@ -20,13 +20,15 @@ use rattlebell__sqlite_schema::{
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::allowance::{Allowance, PASSED_PARTS};
 use crate::expression::computed_row::{places_of_operands, ExpressionPlace};
-use crate::expression::constant::literal_integer;
 use crate::expression::definition::{counts_as_query, has_query, is_call_of};
+use crate::expression::first_calls::FirstCalls;
 use crate::expression::inner_query::{map_with_queries, with_own_queries, QueryCopies, QueryMap};
 use crate::expression::known_rows::KnownRows;
 use crate::expression::mapping::{with_parts, Mapped};
-use crate::expression::sort_term::{map_order, result_in_term, result_of_term, value_of_term};
-use crate::expression::window::{window_calls, KeyColumns, WindowArguments, WindowCall, WindowStep};
+use crate::expression::sort_term::{map_order, result_in_term, value_of_term};
+use crate::expression::window::{
+    is_own_call, own_calls_with, window_calls, KeyColumns, WindowArguments, WindowCall, WindowStep,
+};
 use crate::rewrite::windows::row_columns::{PlacedCall, RowColumns};
 
 /// A query that can have windows in its results and in its ORDER BY.
@@ -92,13 +94,12 @@ struct OrderTerm<'q> {
 }
 
 impl OrderTerm<'_> {
-    /// Its calls over windows, each with whether it is one of the query. SQLite counts none that an alias or the name of
-    /// a result brought, so that the query within has them all. `gatherSelectWindows` in `expr.c`.
+    /// Its calls over windows, each with whether it is one of the query.
     fn calls(&self) -> impl Iterator<Item = (&Arc<BoundWindowCall>, bool)> {
-        let copies_result = result_of_term(self.written).is_some();
+        let written = self.written;
         let calls = self.computed.as_deref().map(window_calls).unwrap_or_default().into_iter();
         let has_all = self.named_terms == NamedTerms::Copied;
-        calls.map(move |call| (call, has_all || !copies_result && !call.is_from_alias))
+        calls.map(move |call| (call, has_all || is_own_call(written, call)))
     }
 }
 
@@ -142,29 +143,11 @@ impl SharedStep {
     }
 }
 
-/// What SQLite has for an expression at another place or at another time, where the queries around have changed it. They
-/// do so to the functions over their rows.
-pub(crate) trait OtherForms {
-    /// The expression that a term of ORDER BY stands for which names this result.
-    fn copy_of(&self, result: &BoundExpression) -> Result<BoundExpression, PlanError>;
-
-    /// The expression where all calls of a function over the rows of one query are alike, as they were when SQLite
-    /// resolved the names. With `from`, only of a query that numbers its rows from there on.
-    fn as_resolved(
-        &self,
-        expression: &BoundExpression,
-        from: Option<SourceId>,
-    ) -> Result<BoundExpression, PlanError>;
-
-    /// Whether it holds such a function over a query, which SQLite takes for the same as no other expression.
-    fn is_like_none(&self, expression: &BoundExpression) -> bool;
-}
-
 /// Puts the calls over the first window of a query, which has one, behind a query within. `known_rows` has the sources of
-/// the query. `allowance` pays for the copies and the comparisons.
+/// the query, and `first_calls` the functions of the queries around. `allowance` pays for the copies and the comparisons.
 pub(crate) fn step_over_window(
     ordered: OrderedQuery<'_>,
-    (known_rows, forms): (&KnownRows, &impl OtherForms),
+    (known_rows, first_calls): (&KnownRows, &FirstCalls),
     numbering: &mut Numbering,
     allowance: &mut Allowance,
 ) -> Result<WindowedQuery, PlanError> {
@@ -177,28 +160,29 @@ pub(crate) fn step_over_window(
     let of_joins = query.sources.iter_mut().flat_map(|source| &mut source.conditions);
     of_joins.chain(&mut query.filter).try_for_each(|condition| answer_null_tests(condition, known_rows, allowance))?;
     let query = &query;
-    let mut terms = order_terms((query, &order_by, named_terms), forms, numbering, allowance)?;
+    let mut terms = order_terms((query, &order_by, named_terms), first_calls, numbering, allowance)?;
     let of_order = terms.iter().flat_map(OrderTerm::calls).filter_map(|(call, is_own)| is_own.then_some(call));
-    let own: Vec<_> = query.results.iter().flat_map(window_calls).chain(of_order).collect();
+    let own = own_calls_with(query, of_order);
     allowance.take(own.len() / PASSED_PARTS)?;
-    let shared = SharedStep::of(&own, |window| as_compared(window, compared, forms))?;
+    let shared = SharedStep::of(&own, |window| as_compared(window, compared, first_calls))?;
     // SQLite goes by the window that it came to last.
     let window = Arc::clone(&shared.calls.first().ok_or(PlanErrorKind::Inconsistent)?.window);
     let sorted = sorted_terms(&window)?;
     let ordered_terms = &sorted[..order_by.len().min(sorted.len())];
     let sees_to_order = !order_by.is_empty()
         && is_order_of((&order_by, query), &window, &sorted)
-        && !ordered_terms.iter().any(|term| forms.is_like_none(&term.expression));
+        && !ordered_terms.iter().any(|term| first_calls.is_like_none(&term.expression));
     if sees_to_order {
         terms.clear();
     }
 
     let (rows, values) = (numbering.next_source()?, numbering.next_source()?);
-    let mut columns = RowColumns::new(query, (known_rows, forms), rows, values);
+    let mut columns = RowColumns::new(query, (known_rows, first_calls), rows, values);
     let mut places = shared.places.into_iter();
     let mut results = Vec::with_capacity(query.results.len());
     for result in &query.results {
-        results.push(columns.read(result, placed_calls(result, |_| places.next().flatten()), allowance)?);
+        let calls = window_calls(result).into_iter().map(|call| (call, true));
+        results.push(columns.read(result, placed_calls(calls, &mut places), allowance)?);
     }
     let (outer_order, copies) = read_order(&terms, places, &mut columns, allowance)?;
     if !keeps_results {
@@ -256,10 +240,10 @@ pub(crate) fn step_over_window(
 fn as_compared<'w>(
     window: &'w BoundWindow,
     compared: ComparedWindows,
-    forms: &impl OtherForms,
+    first_calls: &FirstCalls,
 ) -> Result<Option<Cow<'w, BoundWindow>>, PlanError> {
     let mut terms = window.partition_by.iter().chain(&window.order_by);
-    if terms.any(|term| forms.is_like_none(&term.expression)) {
+    if terms.any(|term| first_calls.is_like_none(&term.expression)) {
         return Ok(None);
     }
     let from = match compared {
@@ -269,7 +253,7 @@ fn as_compared<'w>(
     };
     let mut window = window.clone();
     for term in window.partition_by.iter_mut().chain(&mut window.order_by) {
-        term.expression = forms.as_resolved(&term.expression, from)?;
+        term.expression = first_calls.as_resolved(&term.expression, from)?;
     }
     Ok(Some(Cow::Owned(window)))
 }
@@ -285,11 +269,7 @@ fn read_order(
     let mut order_by = Vec::with_capacity(terms.len());
     let mut copies = BTreeMap::new();
     for term in terms {
-        let calls = term.calls().map(|(call, is_own)| {
-            let of_step = if is_own { places.next().flatten() } else { None };
-            PlacedCall { call: Arc::clone(call), of_step }
-        });
-        let calls = calls.collect();
+        let calls = placed_calls(term.calls(), &mut places);
         let computed = term.computed.as_deref().map(|computed| columns.read(computed, calls, allowance)).transpose()?;
         let (value, copy) = match (&term.written.value, computed) {
             (OrderedValue::Expression { copied, .. }, computed) => {
@@ -315,7 +295,7 @@ fn read_order(
 /// The terms of ORDER BY with what each computes.
 fn order_terms<'q>(
     (query, order_by, named_terms): (&BoundQuery, &'q [ResultOrder], NamedTerms),
-    forms: &impl OtherForms,
+    first_calls: &FirstCalls,
     numbering: &mut Numbering,
     allowance: &mut Allowance,
 ) -> Result<Vec<OrderTerm<'q>>, PlanError> {
@@ -336,7 +316,7 @@ fn order_terms<'q>(
                     allowance.take(part_count)?;
                     let copy = match named_terms {
                         NamedTerms::Merged => result.clone(),
-                        NamedTerms::Resolved | NamedTerms::Copied => forms.copy_of(result)?,
+                        NamedTerms::Resolved | NamedTerms::Copied => first_calls.copy_of(result)?,
                     };
                     // `sqlite_schema` has counted what the copy reads.
                     Some(Cow::Owned(with_own_queries(&copy, &mut QueryCopies::default(), numbering)?))
@@ -430,14 +410,16 @@ impl QueryMap for AskedSubtypes {
     }
 }
 
-/// The calls in an expression of a query, each with its place among those of the step, if it is one.
-fn placed_calls(
-    expression: &BoundExpression,
-    mut place_of: impl FnMut(&BoundWindowCall) -> Option<ColumnIndex>,
+/// The calls in an expression, which come with whether each is one of the query, with their places among those of the
+/// step. `places` goes on with the calls of the query, as `SharedStep::places` has them.
+fn placed_calls<'c>(
+    calls: impl IntoIterator<Item = (&'c Arc<BoundWindowCall>, bool)>,
+    places: &mut impl Iterator<Item = Option<ColumnIndex>>,
 ) -> VecDeque<PlacedCall> {
     let mut placed = VecDeque::new();
-    for call in window_calls(expression) {
-        placed.push_back(PlacedCall { call: Arc::clone(call), of_step: place_of(call) });
+    for (call, is_own) in calls {
+        let of_step = if is_own { places.next().flatten() } else { None };
+        placed.push_back(PlacedCall { call: Arc::clone(call), of_step });
     }
     placed
 }
@@ -478,7 +460,7 @@ fn sorted_terms(window: &BoundWindow) -> Result<Vec<SortTerm>, PlanError> {
     let mut sorted = Vec::with_capacity(window.partition_by.len() + window.order_by.len());
     for SortTerm { expression, order } in window.partition_by.iter().chain(&window.order_by) {
         let number = expression.without_marks();
-        let expression = if literal_integer(number).is_some() {
+        let expression = if number.literal_integer().is_some() {
             // SQLite makes NULL of it, but leaves in there what stands behind a sign, so that it compares that too.
             let constant = match &number.kind {
                 BoundExpressionKind::Plus(operand) | BoundExpressionKind::Negate(operand) => {
@@ -519,7 +501,7 @@ fn is_order_of((order_by, query): (&[ResultOrder], &BoundQuery), window: &BoundW
 /// one of. SQLite looks at nothing below a written NULL, so that it takes the two for the same. `sqlite3ExprCompare`.
 fn is_null_before_number(written: &BoundExpression, term: &BoundExpression) -> bool {
     matches!(written.kind, BoundExpressionKind::Literal(Value::Null))
-        && matches!(&term.kind, BoundExpressionKind::Plus(operand) if literal_integer(operand).is_some())
+        && matches!(&term.kind, BoundExpressionKind::Plus(operand) if operand.literal_integer().is_some())
 }
 
 /// The query that gives the rows, with all that it does before a window sees them. The numbers of its queries stay with
@@ -548,7 +530,7 @@ fn query_within(
         let copy = with_own_queries(expression, copies, numbering)?;
         let is_collated = gets_collate(&copy, order);
         // `sorted_terms` made a NULL of a number, which is the same as no column any more.
-        let is_number = literal_integer(copy.without_marks()).is_some();
+        let is_number = copy.without_marks().literal_integer().is_some();
         let named = if is_number { None } else { columns.last_like(&copy, allowance)? };
         let value = match named {
             Some(column) => OrderedValue::Result { column, is_collated },

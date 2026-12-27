@@ -30,6 +30,11 @@ export const listFrames = (unit, distances) =>
     write(start).flatMap((first) => write(end).map((last) => `${unit} BETWEEN ${first} AND ${last}`)));
 };
 
+// Whether sqlite3 passes over rows of the frame where FILTER left out others: over one that counts rows, begins behind
+// its row, and has no EXCLUDE. min and max alone are right there. Its answer stands beside the right one in
+// cases/planner/windows.mjs.
+export const losesFilteredRows = (frame) => /^ROWS BETWEEN .+ FOLLOWING AND (?!.*EXCLUDE)/u.test(frame);
+
 const rangeDistances = ['0', '1', '2', '3', '1.5', "'1'", '1e3'];
 const rowDistances = ['0', '1', '2', '3', '5', '1 + 1', "'2'"];
 const faultyDistances = ['-1', 'NULL', "'x'", '1.25'];
@@ -76,7 +81,8 @@ const pickOrderCount = (random) => random.pickFrom([0, 1, 1, 1, 1, 2]);
 
 const joinParts = (parts) => `(${parts.filter((part) => part !== '').join(' ')})`;
 
-// What a window with a name can add to another one: { name, orderCount }, with how many terms order it already.
+// A window with what it can add to one with a name, { name, orderCount }, with how many terms order that already: its
+// text and its frame, which can be empty.
 const writeWindow = (random, scope, base) =>
 {
   const canOrder = base === null || base.orderCount === 0;
@@ -85,7 +91,7 @@ const writeWindow = (random, scope, base) =>
   const start = base === null ? writePartition(random, scope) : base.name;
   const frame = isPicked(random, 4) ? '' : writeFrame(random, scope, orderCount);
 
-  return joinParts([start, writeOrder(random, scope, added), frame]);
+  return { text: joinParts([start, writeOrder(random, scope, added), frame]), frame: frame };
 };
 
 // Up to two windows with names for a WINDOW clause, neither of which has a frame, since only such ones can be extended:
@@ -108,7 +114,7 @@ const writeOver = (random, scope, named) =>
   const base = named.length === 0 ? null : random.pickFrom([null, ...named]);
   const isAlone = base !== null && isPicked(random, 2);
 
-  return isAlone ? base.name : writeWindow(random, scope, base);
+  return isAlone ? { text: base.name, frame: '' } : writeWindow(random, scope, base);
 };
 
 const plainCalls = ['row_number()', 'rank()', 'dense_rank()', 'percent_rank()', 'cume_dist()'];
@@ -118,7 +124,7 @@ const writeWindowFunction = (random, scope) =>
 {
   const value = () => writeTerm(random, scope);
 
-  return random.pickFrom([
+  const call = random.pickFrom([
     () => random.pickFrom(plainCalls),
     () => `ntile(${random.pickFrom(['1', '2', '3', '7'])})`,
     () => `${random.pickFrom(valueNames)}(${value()})`,
@@ -126,6 +132,8 @@ const writeWindowFunction = (random, scope) =>
     () => `${random.pickFrom(['lag', 'lead'])}(${value()}, ${random.pickFrom(['0', '1', '2', '-1', value()])})`,
     () => `${random.pickFrom(['lag', 'lead'])}(${value()}, ${random.pickFrom(['1', '3'])}, ${value()})`,
   ])();
+
+  return { call: call, filter: '' };
 };
 
 const writeAggregateCall = (random, scope) =>
@@ -138,7 +146,14 @@ const writeAggregateCall = (random, scope) =>
     [5, () => `${random.pickFrom(oneArgumentNames)}(${value()})`],
   ]))();
 
-  return `${call}${filter}`;
+  return { call: call, filter: filter };
+};
+
+const writeOverWindow = ({ call, filter }, { text, frame }) =>
+{
+  const isFilterLeftOut = losesFilteredRows(frame) && !/^(?:min|max)\(/u.test(call);
+
+  return `${call}${isFilterLeftOut ? '' : filter} OVER ${text}`;
 };
 
 // One to four calls over windows, some of which can run together, and the clause that names windows for them:
@@ -151,7 +166,7 @@ export const writeWindows = (random, scope) =>
   {
     const write = random.pickFrom([writeWindowFunction, writeAggregateCall, writeAggregateCall]);
 
-    return `${write(random, scope)} OVER ${random.pickFrom(windows)}`;
+    return writeOverWindow(write(random, scope), random.pickFrom(windows));
   });
   const definitions = named.map(({ name, definition }) => `${name} AS ${definition}`);
 

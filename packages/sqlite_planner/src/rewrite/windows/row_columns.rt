@@ -9,19 +9,20 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
     numbered_column, BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundResultColumn, BoundSelect,
-    BoundSourceKind, BoundWindowCall, ColumnIndex, CommonTableId, Likeness, RowField, RowReference, SourceId,
+    BoundWindowCall, ColumnIndex, CommonTableId, Likeness, RowField, RowReference, SourceId,
 };
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::allowance::{Allowance, PASSED_PARTS};
 use crate::expression::computed_row::{read_from, ExpressionPlace};
 use crate::expression::definition::{has_query, is_call_of, read_source};
+use crate::expression::first_calls::FirstCalls;
 use crate::expression::inner_query::{map_with_queries, moved_copy, QueryMap};
 use crate::expression::known_rows::KnownRows;
 use crate::expression::mapping::Mapped;
 use crate::expression::window::window_calls;
 use crate::rewrite::windows::collations::{as_column, compare_anew};
-use crate::rewrite::windows::{reads_calls_over_queries, OtherForms};
+use crate::rewrite::windows::reads_calls_over_queries;
 
 /// A call over a window with what becomes of it.
 pub(crate) struct PlacedCall {
@@ -34,7 +35,7 @@ pub(crate) struct PlacedCall {
 pub(crate) struct RowColumns<'q> {
     query: &'q BoundQuery,
     known_rows: &'q KnownRows,
-    forms: &'q dyn OtherForms,
+    first_calls: &'q FirstCalls,
     /// The sources of the query, which the one around it no longer has.
     sources: BTreeSet<SourceId>,
     /// The number by which the query around it names a row.
@@ -60,20 +61,22 @@ pub(crate) struct RowColumns<'q> {
     /// How many comparisons nobody has paid for yet, and how many can be paid for at most.
     compared: usize,
     affordable: usize,
+    /// Whether there were more, so that a column stands where none was looked for and `read` refuses the statement.
+    has_too_many: bool,
 }
 
 impl<'q> RowColumns<'q> {
     /// None yet, for a query whose rows and whose calls get these numbers.
     pub(crate) fn new(
         query: &'q BoundQuery,
-        (known_rows, forms): (&'q KnownRows, &'q dyn OtherForms),
+        (known_rows, first_calls): (&'q KnownRows, &'q FirstCalls),
         rows: SourceId,
         calls: SourceId,
     ) -> RowColumns<'q> {
         RowColumns {
             query,
             known_rows,
-            forms,
+            first_calls,
             sources: query.sources.iter().map(|source| source.id).collect(),
             rows,
             calls,
@@ -87,6 +90,7 @@ impl<'q> RowColumns<'q> {
             open_calls: VecDeque::new(),
             compared: 0,
             affordable: 0,
+            has_too_many: false,
         }
     }
 
@@ -148,7 +152,7 @@ impl<'q> RowColumns<'q> {
     ) -> Result<Option<ColumnIndex>, PlanError> {
         self.compared = self.compared.saturating_add(self.values.len());
         self.pay(allowance)?;
-        if self.forms.is_like_none(expression) {
+        if self.first_calls.is_like_none(expression) {
             return Ok(None);
         }
         let last = self.values.iter().rposition(|value| value.likeness(expression) == Likeness::Same);
@@ -157,32 +161,18 @@ impl<'q> RowColumns<'q> {
 
     /// The columns as the query around the one that has them sees them.
     pub(crate) fn describe(&self) -> Vec<BoundResultColumn> {
+        let has_numbers = |value: &BoundExpression| match &value.kind {
+            BoundExpressionKind::Column(column) => self.known_rows.holds_numbers_as_text(column),
+            _ => false,
+        };
         let described = self.values.iter().enumerate().map(|(place, value)| BoundResultColumn {
             name: numbered_column(place),
             declared_type: None,
             affinity: value.affinity,
             collation: value.collation.clone(),
-            is_text_with_numbers: self.is_text_with_numbers(value),
+            is_text_with_numbers: has_numbers(value),
         });
         described.collect()
-    }
-
-    /// Whether a value is a column of a query behind FROM that has numbers though its affinity is TEXT.
-    fn is_text_with_numbers(&self, value: &BoundExpression) -> bool {
-        let BoundExpressionKind::Column(BoundColumn {
-            row: RowReference::Source(source),
-            field: RowField::Column(column),
-        }) = &value.kind
-        else {
-            return false;
-        };
-        let source = self.query.sources.iter().find(|own| own.id == *source);
-        match source.map(|source| &source.kind) {
-            Some(BoundSourceKind::Query { query, .. }) => {
-                query.columns.get(column.position()).is_some_and(|column| column.is_text_with_numbers)
-            }
-            _ => false,
-        }
     }
 
     fn add(&mut self, value: &BoundExpression) {
@@ -199,7 +189,7 @@ impl<'q> RowColumns<'q> {
 
     /// What reads a value here, which gets a column unless it has one.
     fn read_value(&mut self, value: &BoundExpression) -> BoundExpression {
-        let can_be_known = !self.forms.is_like_none(value);
+        let can_be_known = !self.first_calls.is_like_none(value);
         let known = if can_be_known { self.place_of(value) } else { None };
         let place = match known {
             Some(place) => place,
@@ -225,8 +215,8 @@ impl<'q> RowColumns<'q> {
         let part_count = value.expressions_outside_queries().count();
         let comparisons = self.others_beside(value).len().saturating_add(1);
         self.compared = self.compared.saturating_add(comparisons.saturating_mul(part_count));
-        // The statement is refused then, once the expression at hand is read.
         if self.compared > self.affordable {
+            self.has_too_many = true;
             return Some(ColumnIndex::new(0));
         }
         let mut found = self.others_beside(value).iter().filter(|place| !is_gathered || self.listed.contains(place));
@@ -264,8 +254,11 @@ impl<'q> RowColumns<'q> {
         })
     }
 
-    /// Takes what the comparisons cost.
+    /// Takes what the comparisons cost, or refuses the statement where `place_of` left some out.
     fn pay(&mut self, allowance: &mut Allowance) -> Result<(), PlanError> {
+        if self.has_too_many {
+            return Err(allowance.refusal());
+        }
         let cost = self.compared / PASSED_PARTS;
         self.compared %= PASSED_PARTS;
         allowance.take(cost)

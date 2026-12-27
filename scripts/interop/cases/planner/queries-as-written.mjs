@@ -1,11 +1,8 @@
-import assert from 'node:assert/strict';
-
 import { expectAnswer } from '../../bench.mjs';
-import { askPackage, askSqlite, openSession, startDatabase } from '../../planner/sessions.mjs';
-import { createTopicCases } from '../../topics.mjs';
+import { createBothAnswersCases } from '../../planner/both-answers.mjs';
 
 // Queries behind FROM that sqlite3 writes into the query around them, or of which it leaves out what nobody reads,
-// which can change the answer. Each one stands with both answers: the rows, or the message of the failure.
+// which can change the answer.
 
 const FAR_DOWN = 'abs(-9223372036854775807 - (a = 2))';
 const LISTED = "SELECT value AS v FROM json_each('[[1, 2, 3]]')";
@@ -69,25 +66,11 @@ const topics = [
   },
 ];
 
-const toAnswer = ({ rows, failure }) => (failure === null ? rows : failure.message);
-
-const checkTopic = async (bench, { statements, sqliteAnswer, packageAnswer }, { encoding }) =>
-{
-  const session = await openSession(bench, 'fts5');
-  await startDatabase(session, { encoding: encoding, setup: setup });
-  // The sessions turn off what is asked for here.
-  await expectAnswer(session.sqlite, '.output rows.txt\n.testctrl optimizations 0\n.output', '');
-
-  for (const statement of statements)
-  {
-    assert.deepEqual(toAnswer(await askSqlite(session, statement)), sqliteAnswer, `sqlite3: ${statement}`);
-    assert.deepEqual(toAnswer(await askPackage(session, statement)), packageAnswer, `the package: ${statement}`);
-  }
-};
-
-export const plannerQueriesAsWrittenCases = createTopicCases({
+export const plannerQueriesAsWrittenCases = createBothAnswersCases({
   subject: 'planner: queries behind FROM as written',
-  firstSeed: 0,
+  commandSet: 'fts5',
+  setup: setup,
   topics: topics,
-  check: checkTopic,
+  // The sessions turn off what is asked for here.
+  prepare: ({ sqlite }) => expectAnswer(sqlite, '.output rows.txt\n.testctrl optimizations 0\n.output', ''),
 });
