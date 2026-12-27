@@ -172,6 +172,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     has.
   - The `columns` of a `BoundSelect` behind FROM have the names by which the source is read, such as `a:1` for the second
     `a`. They had those of its results.
+  - `BoundResultColumn` has the field `is_text_with_numbers`, whether a value of the column can be a number though its
+    affinity is TEXT. The column that a FULL JOIN with USING shares is such a one, and so is one that reads it.
 
 ### Features
 
