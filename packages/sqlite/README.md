@@ -309,9 +309,48 @@ wherever SQLite has one. `offset()` is the byte of the text at which the fault s
 and `None` for one that stands nowhere in it, such as a value that is there already. For a script `statement_begin()`
 says beside it where the statement begins that failed, and both count in the whole text.
 
+**Which constraint was broken** says `broken_constraint()`, a `BrokenConstraint` with its `kind()`, its `table()`, its
+`columns()`, and its `name()`, that of the index or of the CHECK. The message is no way to them: `t.a, b` names one
+column or two there, and `age` a CHECK of that name or one that is `CHECK (age)`.
+
+```rust
+/// What a form says beside the field that its user has to correct.
+fn advice(error: &Error) -> Option<String> {
+    let broken = error.broken_constraint()?;
+    match (broken.kind(), broken.columns()) {
+        (ConstraintKind::Unique, [column]) => Some(format!("this {column} is taken")),
+        (ConstraintKind::NotNull, [column]) => Some(format!("{column} is missing")),
+        (ConstraintKind::Check, _) if broken.name() == Some("adult") => Some(String::from("only for adults")),
+        _ => None,
+    }
+}
+```
+
+- The index that SQLite makes for a UNIQUE or a PRIMARY KEY has its name too, such as `sqlite_autoindex_t_1`. An
+  `INTEGER PRIMARY KEY` has no index and so no name.
+- A CHECK without a name gives its `condition()` as the schema has it, and none of its columns. An index over an
+  expression gives its name alone, and so does SQLite.
+- Where a statement of a trigger or of a virtual table broke it, it names the table that this one changed.
+- `None` is a constraint of which SQLite names nothing: a foreign key, a `RAISE`, the no of a commit hook, one that a
+  module does not name, such as `fts5` for a rowid that is taken, and one that `ALTER TABLE` is to add. The kind tells
+  them apart. `ConstraintKind::Restrict` is a key that `ON DELETE RESTRICT` or `ON UPDATE RESTRICT` keeps, which has the
+  code 1811 of a `RAISE` in SQLite, and `ConstraintKind::ForeignKey` one that points nowhere.
+
 **The message of an error can hold what a row, an argument, or a path holds**, so mind where it goes. `Display` and
-`Debug` of `Error` show its kind and its code alone. `Debug` of `Row`, `ParameterList`, and `Named` shows no value, and
-that of `DatabasePlace` no path and no byte. `Debug` of `Statement` shows its text, which has no value of a parameter.
+`Debug` of `Error` show its kind and its code alone, and a `BrokenConstraint` holds names and conditions of the schema
+and no value. These messages can hold data:
+
+- the text of a `RAISE`, which a trigger can compute from its row;
+- what a function, a collation, a tokenizer, or a module of the program writes itself;
+- a JSON path, as in `bad JSON path: '…'` and `not an array element: '…'`;
+- what a MATCH of `fts5` looks for, as in `fts5: syntax error near "…"`, `no such column: …`,
+  `expected integer, got "…"`, `unknown special query: …`, and `parse error in rank function: …`;
+- a rowid, as in `no such rowid: …` and `fts5: missing row … from content table …`;
+- a path, a URI, or a name that ATTACH, DETACH, or `VACUUM INTO` computes, as in `unable to open database: …`;
+- the text of the statement, as in `near "…": syntax error`, where a program wrote a value into it in place of a `?`.
+
+`Debug` of `Row`, `ParameterList`, and `Named` shows no value, and that of `DatabasePlace` no path and no byte. `Debug`
+of `Statement` shows its text, which has no value of a parameter.
 
 ## Functions, collations, and modules of the program
 
@@ -871,7 +910,7 @@ These calls of the C library have no sense here:
   `write_at`, `move_to`, and `close`.
 - `Row`, `Column`, `FromValue`, `Parameters`, and `Named` carry the values.
 - `Settings`, `DatabasePlace`, `JournalMode`, `Flags`, `Flag`, and `Limits` say how a database is opened.
-- `Error`, `ErrorKind`, and `ColumnFault` say what went wrong.
+- `Error`, `ErrorKind`, `ColumnFault`, and `BrokenConstraint` say what went wrong.
 
 The types of the packages below that these name are here too, such as `Value`, `ConstraintKind`, and `Vfs`. The `Row` of
 `rattlebell__sqlite_vm`, which a statement of a module or of a function gives, is `StatementRow` here.
