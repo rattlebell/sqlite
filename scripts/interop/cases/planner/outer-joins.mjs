@@ -138,8 +138,8 @@ const lastPasses = {
   statements: [
     't.id = 5', 't.id IN (5, 6, 1)', 't.id > 20', 't.id BETWEEN 3 AND 6', 't.x = 2', 't.x IN (2, 3)',
     't.y = 3 AND t.z > \'a\'', 't.z LIKE \'a%\'', 't.z GLOB \'a*\'', 't.z = \'a\' AND t.x > 1', 't.x + t.y = 4',
-    't.x = 1 OR t.y = 2', 't.x = 1 OR t.id = 2 OR t.y = 6', '(t.x = 1 OR t.y = 2) AND t.id > 5', 't.x = 1 AND l.p IS NULL',
-    't.x = l.p', 't.x IS l.p', 't.x = 1 AND l.p IS NOT 1', 't.x = coalesce(l.p, 3)', '(t.x = 1 OR t.y = l.p)',
+    't.x = 1 OR t.y = 2', 't.x = 1 OR t.id = 2 OR t.y = 6', '(t.x = 1 OR t.y = 2) AND t.id > 5',
+    't.x = 1 AND l.p IS NULL', 't.x = l.p', 't.x IS l.p', 't.x = 1 AND l.p IS NOT 1', 't.x = coalesce(l.p, 3)', '(t.x = 1 OR t.y = l.p)',
     '(t.x, t.y) = (1, 2)', '(t.x, t.y) > (2, 2)', 't.rowid IS NULL AND t.y = 1', 't.y = 1 AND t.rowid IS NULL',
     't.rowid IS NULL AND abs(t.y) = 1', 'abs(t.y) = 1 AND t.rowid IS NULL', 't.n IS NULL OR t.y = 1',
     'abs(t.y) COLLATE nocase = 1 AND t.n IS NULL AND t.x = 1', 'likely(t.y = 1)', 'unlikely(t.x = 1) AND t.y = 1',
@@ -419,7 +419,22 @@ const changes = {
   ]),
 };
 
+// The last pass of a RIGHT JOIN can have 99 others around it, in its own query and in those that run within each other.
+// A query behind FROM that gathers its rows first runs apart, so that those of the query around it do not count.
+const joinOften = (name, count) => Array.from({ length: count }, (_, place) =>
+  ` RIGHT JOIN u AS ${name}${place} ON ${name}${place}.a = 1`).join('');
+const nested = {
+  name: 'RIGHT JOINs around each other up to the limit of SQLite',
+  setup: ['CREATE TABLE t(a)', 'CREATE TABLE u(a)', 'INSERT INTO t VALUES (1)', 'INSERT INTO u VALUES (1), (2)'],
+  statements: [[2, 2], [49, 50], [50, 49], [50, 50], [49, 51], [51, 49], [60, 60]].flatMap(([outer, inner]) => [
+    `SELECT count((SELECT count(*) FROM t AS i${joinOften('i', inner)} WHERE i.a IS o0.a)) `
+      + `FROM t AS o${joinOften('o', outer)}`,
+    `SELECT count(*) FROM t AS o${joinOften('o', outer)} `
+      + `JOIN (SELECT count(*) AS n FROM t AS i${joinOften('i', inner)}) AS s ON s.n >= o0.a`,
+  ]),
+};
+
 export const plannerOuterJoinCases = createPlannerCases([
   matches, strengths, ...chains, sharedColumns, emptySides, lastPasses, ...queriesOfLastPasses, keyed, checkOrders,
-  specialIndexes, alternatives, orders, leftOfRight, ...filled, changes,
+  specialIndexes, alternatives, orders, leftOfRight, ...filled, changes, nested,
 ]);
