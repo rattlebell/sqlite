@@ -6,7 +6,8 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 ### Features
 
-- add the package rattlebell__sqlite_planner (#25)
+- add the package rattlebell__sqlite_planner (#25, #30, #35, #36, #45, #54, #63, #64, #72, #73, #78, #82, #90, #101,
+  #102, #106, #110)
 - plan by the samples of sqlite_stat4 (#68)
 - check the rows of a database against its schema (#72)
   - `plan_integrity_check` and `plan_foreign_key_check` choose how `PRAGMA integrity_check`, `quick_check`, and
