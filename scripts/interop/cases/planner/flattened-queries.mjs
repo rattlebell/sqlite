@@ -523,6 +523,58 @@ const manySetup = [
   'CREATE VIEW small AS SELECT a FROM one UNION ALL SELECT a FROM two',
 ];
 
+// The sources that come together in one FROM are 200 at most, and SQLite counts them only where it needs more room. It
+// joins 64 of them at most.
+const inTurn = (count, text) => Array.from({ length: count }, (_, place) => text(place)).join(', ');
+const manySources = [
+  'SELECT 1 FROM w60', 'SELECT 1 FROM w60, w60 AS b, w60 AS c, w60 AS d', 'SELECT 1 FROM w60, w60 AS b, w60 AS c, w20',
+  ...[19, 21].map((count) => `SELECT 1 FROM w60, w60 AS b, w60 AS c, ${inTurn(count, (place) => `t AS y${place}`)}`),
+  'SELECT 1 FROM (w60 JOIN w60 AS b JOIN w60 AS c JOIN w60 AS d)',
+  'SELECT (SELECT 1 FROM w60, w60 AS b, w60 AS c, w60 AS d)',
+  'SELECT 1 FROM (SELECT a FROM t UNION ALL SELECT a FROM w60) AS u, w60, w60 AS b, w60 AS c',
+  'SELECT 1 FROM v60', 'SELECT 1 FROM v70', 'SELECT 1 FROM v100, v100 AS b', 'SELECT 1 FROM d5', 'SELECT 1 FROM d12',
+];
+const above = (count, text) => Array.from({ length: count }, (_, place) => text(place + 1, place));
+const manySourcesSetup = [
+  'CREATE TABLE t(a INT)',
+  'INSERT INTO t VALUES (1)',
+  ...[20, 60].map((count) =>
+    `CREATE VIEW w${count} AS SELECT x0.a FROM ${inTurn(count, (place) => `t AS x${place}`)}`),
+  'CREATE VIEW v0 AS SELECT a FROM t',
+  ...above(100, (own, below) => `CREATE VIEW v${own} AS SELECT x.a FROM v0 AS y, v${below} AS x`),
+  'CREATE VIEW d0 AS SELECT 1 AS a FROM t',
+  ...above(12, (own, below) => `CREATE VIEW d${own} AS SELECT 1 AS a FROM d${below} AS p, d${below} AS q`),
+];
+
+// Each condition that comes to those of the query around puts an AND above them. All of it has 1,000 levels at most.
+const highConditions = [
+  ['SELECT a FROM h20 WHERE ?', 979], ['SELECT h20.a FROM h20 JOIN t ON h20.?', 978],
+  ['SELECT h20.a FROM t LEFT JOIN h20 ON h20.?', 978], ['SELECT x.a FROM h20 AS x, h20 AS y WHERE x.?', 958],
+  ['SELECT a FROM h20 GROUP BY a HAVING ?', 999], ['SELECT ? FROM h20', 999], ['SELECT a FROM plain20 WHERE ?', 999],
+].flatMap(([query, most]) => [most, most + 1].map((count) => query.replace('?', `a${' + 1'.repeat(count)}`)));
+const highConditionsSetup = [
+  'CREATE TABLE t(a INT)',
+  'INSERT INTO t VALUES (1)',
+  ...['h', 'plain'].flatMap((name) => [`CREATE VIEW ${name}0 AS SELECT a FROM t`,
+    ...above(20, (own, below) =>
+      `CREATE VIEW ${name}${own} AS SELECT a FROM ${name}${below}${name === 'h' ? ' WHERE a < 9' : ''}`)]),
+];
+
+// An automatic index holds all columns of a view, by which its entries are ordered then, but of a common table only
+// those that somebody reads.
+const heldColumns = ['kept', '(SELECT DISTINCT a, b, c FROM s)', 'q', 'm', 'r'].flatMap((source) =>
+  ['SELECT (SELECT c FROM ? WHERE a = k) FROM p', 'SELECT v, c FROM p LEFT JOIN ? ON a = k LIMIT 1']
+    .map((query) => `WITH RECURSIVE q AS (SELECT DISTINCT a, b, c FROM s), m AS MATERIALIZED (SELECT a, b, c FROM s),
+      r(a, b, c) AS (SELECT a, b, c FROM s UNION SELECT a + 1, b, c FROM r WHERE a < 3)
+      ${query.replace('?', source)}`));
+const heldColumnsSetup = [
+  'CREATE TABLE p(k, v)',
+  "INSERT INTO p VALUES (1, 'x')",
+  'CREATE TABLE s(a, b, c)',
+  'INSERT INTO s VALUES (1, 1, 9), (1, 2, 5)',
+  'CREATE VIEW kept AS SELECT DISTINCT a, b, c FROM s',
+];
+
 const linesTakenBack = ['NOT FALSE', 'NOT 0', 'NOT (0 OR NOT 1)', 'NOT 1 OR NOT 0', '(NOT 0) IS TRUE',
   'FALSE IS NOT TRUE', 'NOT 0 AND 1', 'NOT NULL', '1 + 0', 'NOT 1'].map((condition) =>
   `SELECT DISTINCT a FROM (SELECT a FROM t EXCEPT SELECT x FROM u) WHERE ${condition}`);
@@ -626,7 +678,22 @@ const changes = [
   'CREATE TABLE made AS SELECT s, a FROM above ORDER BY b DESC',
 ];
 
-export const plannerFlattenedQueryCases = [...createPlannerCases([
+// SQLite loses the end of a group of lines where a compound goes up into the first query of another one, and finds it
+// again behind the whole query.
+const behindCompounds = [
+  'INSERT INTO t SELECT y.a, y.b FROM y, y AS z', 'INSERT INTO t SELECT y.a, z.b FROM y, y AS z, t',
+  'UPDATE t SET b = s.a FROM y AS s, y', 'UPDATE t SET b = (SELECT max(y.a) FROM y, y AS z)',
+  'DELETE FROM t WHERE a IN (SELECT y.a FROM y, y AS z)',
+].map((change) => `${change} RETURNING (SELECT p.b FROM p WHERE p.a = t.a)`);
+const behindCompoundsSetup = [
+  ...['p', 'q', 't'].map((name) => `CREATE TABLE ${name}(a, b)`),
+  'INSERT INTO p VALUES (1, 2), (3, 4)',
+  'INSERT INTO q VALUES (1, 5)',
+  'INSERT INTO t VALUES (1, 1)',
+  'CREATE VIEW y AS SELECT a, b FROM p UNION ALL SELECT a, b FROM q',
+];
+
+export const plannerFlattenedQueryCases =[...createPlannerCases([
   { name: 'queries that go up', statements: goingUp, setup },
   { name: 'queries that stay behind FROM', statements: staying.map(([, statement]) => statement), setup },
   { name: 'queries that go up without a row', statements: optional, setup },
@@ -655,6 +722,9 @@ export const plannerFlattenedQueryCases = [...createPlannerCases([
   { name: 'lines that DISTINCT takes back', statements: linesTakenBack, setup },
   { name: 'copies of constant rows', statements: copiedValues, setup: copiedValuesSetup },
   { name: 'compounds that go up into many copies', statements: manyCopies, setup: manySetup },
+  { name: 'joins that go up into one of many sources', statements: manySources, setup: manySourcesSetup },
+  { name: 'conditions that go up into a high one', statements: highConditions, setup: highConditionsSetup },
+  { name: 'columns of an automatic index over a query', statements: heldColumns, setup: heldColumnsSetup },
 ]), ...createStatementCases('fts5', [
   { name: 'a MATCH over a query that goes up', statements: matches, setup: matchSetup },
 ]), ...createChangeCases([{
@@ -662,4 +732,8 @@ export const plannerFlattenedQueryCases = [...createPlannerCases([
   statements: takeBack(changes),
   setup: changedSetup,
   tables: ['t', 'k', 'twice', 'log'],
+}, {
+  name: 'lines behind compounds that go up in a change',
+  statements: takeBack(behindCompounds),
+  setup: behindCompoundsSetup,
 }])];

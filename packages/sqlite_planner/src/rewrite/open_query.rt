@@ -4,15 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
-    BoundColumn, BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, BoundSourceKind, ColumnIndex,
-    OrderedValue, QueryOrigin, ResultOrder, RowField, RowReference, SourceId, TreePart,
+    BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, BoundSource, BoundSourceKind, ColumnIndex, Numbering,
+    OrderedValue, QueryOrigin, ResultOrder, RowField, RowReference, SchemaErrorKind, SourceId, TreePart,
 };
+use rattlebell__sqlite_syntax::ParseErrorKind;
 
+use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::condition::{Condition, OptionalRows};
+use crate::expression::definition::columns_within;
 use crate::expression::known_rows::KnownRows;
 use crate::expression::sort_term::ordered_expressions;
 use crate::expression::window::WindowStep;
 use crate::expression::written_results::WrittenResults;
+
+/// How many sources one FROM has at most. `SQLITE_MAX_SRCLIST` in `sqliteInt.h`.
+const MAXIMUM_SOURCES: usize = 200;
 
 /// A `SELECT …` with all that a rewrite can change of it, as `Select` in `sqliteInt.h` has it: its conditions in one
 /// list, and its ORDER BY beside it.
@@ -21,6 +27,10 @@ pub(crate) struct OpenQuery {
     /// The query without its conditions, which stand in `conditions`.
     pub(crate) query: BoundQuery,
     pub(crate) conditions: Vec<Condition>,
+    /// `Numbering::condition_height` of all its conditions, those that came up included.
+    pub(crate) condition_height: Option<u32>,
+    /// How many sources SQLite has room for before it asks for more. `nAlloc` of `SrcList` in `sqliteInt.h`.
+    pub(crate) source_room: usize,
     pub(crate) optional: OptionalRows,
     pub(crate) order_by: Vec<ResultOrder>,
     /// The calls over a window that its rows go through before anything else reads them. A query with one reads the
@@ -43,12 +53,44 @@ pub(crate) struct OpenQuery {
 pub(crate) struct Surroundings {
     /// Whether a LIMIT ends it.
     pub(crate) has_limit: bool,
-    /// Whether it is one of a compound. `SF_Compound`.
-    pub(crate) is_of_compound: bool,
-    /// Whether it reads the common table that it is a query of. `SF_Recursive`.
-    pub(crate) is_of_recursion: bool,
+    pub(crate) part: QueryPart,
     /// Whether it joins the rows of an UPDATE to what stands behind the FROM of that. `SF_UpdateFrom`.
     pub(crate) is_of_update: bool,
+}
+
+/// Where a `SELECT …` stands among others.
+#[derive(Debug, Clone, Copy, Default, std::cmp::PartialEq)]
+pub(crate) enum QueryPart {
+    /// By itself.
+    #[default]
+    Alone,
+    /// In a compound. `has_next` says whether another query of the statement stands behind it there, in the compound
+    /// itself or in one that it is a query of. `SF_Compound` and `pNext` of `Select` in `sqliteInt.h`.
+    OfCompound { has_next: bool },
+    /// Among the queries of a common table that read it. `SF_Recursive`.
+    OfRecursion,
+}
+
+impl QueryPart {
+    pub(crate) fn has_next(self) -> bool {
+        self == QueryPart::OfCompound { has_next: true }
+    }
+
+    /// The place of the last one of the queries that stand here.
+    pub(crate) fn as_last(self) -> QueryPart {
+        match self {
+            QueryPart::Alone => QueryPart::OfCompound { has_next: false },
+            QueryPart::OfCompound { .. } | QueryPart::OfRecursion => self,
+        }
+    }
+
+    /// The place of the queries before the last one that stands here.
+    pub(crate) fn before_last(self) -> QueryPart {
+        match self {
+            QueryPart::OfRecursion => self,
+            QueryPart::Alone | QueryPart::OfCompound { .. } => QueryPart::OfCompound { has_next: true },
+        }
+    }
 }
 
 /// What is known of the sources of a query that a rewrite brought there.
@@ -77,6 +119,26 @@ impl SourceOrigins {
             written_columns: written.collect(),
         }
     }
+
+    /// Whether a source is a view, or came up out of the query of one.
+    pub(crate) fn is_of_view(&self, source: &BoundSource) -> bool {
+        matches!(source.kind, BoundSourceKind::Query { origin: QueryOrigin::View { .. }, .. })
+            || self.of_views.contains(&source.id)
+    }
+}
+
+/// How many sources the parser has room for once it has read so many, which it adds one by one.
+fn room_of_parser(count: usize) -> usize {
+    let mut room = 1;
+    while room < count.min(MAXIMUM_SOURCES) {
+        room = room * 2 + 1;
+    }
+    room.min(MAXIMUM_SOURCES)
+}
+
+/// The refusal that the parser has too.
+fn refusal(kind: ParseErrorKind) -> PlanError {
+    PlanErrorKind::Schema(SchemaErrorKind::Statement(kind)).into()
 }
 
 /// The new numbers of these sources.
@@ -93,12 +155,14 @@ impl OpenQuery {
         mut query: BoundQuery,
         order_by: Vec<ResultOrder>,
         surroundings: Surroundings,
-        known_rows: &KnownRows,
+        (known_rows, numbering): (&KnownRows, &Numbering),
     ) -> OpenQuery {
         let conditions = Condition::take_all(&mut query);
         OpenQuery {
             written_results: WrittenResults::of(&query, known_rows),
             conditions,
+            condition_height: numbering.condition_height(query.id),
+            source_room: room_of_parser(query.sources.len()),
             optional: OptionalRows::of(&query.sources),
             order_by,
             window: None,
@@ -116,16 +180,42 @@ impl OpenQuery {
         query: BoundQuery,
         order_by: Vec<ResultOrder>,
         surroundings: Surroundings,
-        known_rows: &KnownRows,
+        known: (&KnownRows, &Numbering),
     ) -> OpenQuery {
         let routines = query.sources.iter().map(|source| source.id).collect();
         let origins = SourceOrigins { routines, ..SourceOrigins::default() };
-        OpenQuery { origins, ..OpenQuery::of(query, order_by, surroundings, known_rows) }
+        OpenQuery { origins, ..OpenQuery::of(query, order_by, surroundings, known) }
     }
 
-    /// Whether it gathers its rows. `SF_Aggregate`.
-    pub(crate) fn is_aggregate(&self) -> bool {
-        self.query.is_aggregate || !self.query.group_by.is_empty()
+    /// Has room for so many sources more. SQLite counts them only where it has none left, so that 200 of them fit in at
+    /// times. `sqlite3SrcListEnlarge` in `build.c`.
+    pub(crate) fn make_room(&mut self, added: usize) -> Result<(), PlanError> {
+        let (present, maximum) = (self.query.sources.len(), MAXIMUM_SOURCES);
+        let needed = present.saturating_add(added);
+        if added == 0 || needed <= self.source_room {
+            return Ok(());
+        }
+        if needed >= maximum {
+            return Err(refusal(ParseErrorKind::TooManySources { maximum }));
+        }
+        self.source_room = needed.saturating_add(present).min(maximum);
+        Ok(())
+    }
+
+    /// Notes that conditions of this height stand in front of its own ones now, with an AND between the two. SQLite
+    /// takes no expression of more than `maximum` levels. `sqlite3PExpr` in `expr.c`.
+    pub(crate) fn raise_conditions(&mut self, height: Option<u32>, maximum: u32) -> Result<(), PlanError> {
+        self.condition_height = match (height, self.condition_height) {
+            (Some(raised), Some(own)) => {
+                let joined = raised.max(own).saturating_add(1);
+                if joined > maximum {
+                    return Err(refusal(ParseErrorKind::ExpressionTooDeep { maximum }));
+                }
+                Some(joined)
+            }
+            (raised, own) => raised.or(own),
+        };
+        Ok(())
     }
 
     /// Whether a LIMIT ends it, wherever that comes from.
@@ -179,13 +269,12 @@ impl OpenQuery {
         if named.is_empty() {
             return;
         }
-        for (part, _) in self.expressions().flat_map(|expression| expression.descent().expressions()) {
-            let BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), field }) = &part.kind
-            else {
+        for named_column in self.expressions().flat_map(columns_within) {
+            let (RowReference::Source(source), RowField::Column(column)) = (named_column.row, named_column.field) else {
                 continue;
             };
-            if let (RowField::Column(column), Some(columns)) = (field, named.get_mut(source)) {
-                columns.insert(*column);
+            if let Some(columns) = named.get_mut(&source) {
+                columns.insert(column);
             }
         }
         for source in &mut self.query.sources {

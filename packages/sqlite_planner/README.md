@@ -324,14 +324,25 @@ itself as often as `SchemaSettings::trigger_depth` of `sqlite_schema` allows, so
 With the 1,000 that the setting has by default it has 500,000 bytes at most. A smaller filter spares fewer searches. It
 changes neither a plan nor an answer.
 
-Seven more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
-but rows without ORDER BY can come in another order:
+Two limits of SQLite count once more for what goes up from behind FROM, with its messages: a FROM that would get 200
+sources is refused with `TooManySources`, and conditions that come together to more levels than `Limit::ExpressionDepth`
+with `ExpressionTooDeep`. As in SQLite, 200 sources fit where there is room for them already.
 
-- What goes up from behind FROM is copied for each place that reads it, so views over each other can double an
-  expression with each one. The copies of a statement have 1,000,000 expressions at most. A query that needs more stays
-  behind FROM, and so does one that would nest the expressions deeper than the 5,010 levels. Where a statement comes to
-  another limit of this package for what went up, it is planned a second time, once, with every query where it is
-  written.
+What goes up is copied for each place that reads it, so views over each other can double an expression with each one.
+The copies of a statement have 1,000,000 expressions at most. A query that needs more stays behind FROM, and so does one
+that would nest the expressions deeper than the 5,010 levels. Where a statement comes to another limit of this package
+for what went up, it is planned a second time, once, with every query where it is written. This bound ends no statement
+by itself, but past it the answer can be another one than that of SQLite, wherever that rests on a query going up:
+
+- A MATCH over a view of an fts5 table then has no table beside it that knows it, and the statement fails with `unable to
+  use function MATCH in the requested context`.
+- A result that nobody reads can be computed, and ends the statement if it fails.
+- A value that is another one each time, such as one of `random()`, is computed once for all places that read it, so
+  that `x = x` over it gives 1 in place of 0.
+
+Six more bounds end no statement either. Past them the plan can be another one than that of SQLite. The answer stays
+right, but rows without ORDER BY can come in another order:
+
 - A join of queries with UNION ALL is copied for each choice of one query from each of them. As in SQLite this ends once
   the statement has more than 500 queries. For a statement other than a SELECT the count can be a little higher here
   than there.
