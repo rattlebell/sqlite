@@ -12,9 +12,11 @@ use rattlebell__sqlite_schema::{
 
 use crate::choose::select::core::CoreQuestion;
 use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::calls_over_queries::CallsOverQueries;
 use crate::expression::computed_row::{places_of_operands, read_from, ExpressionPlace};
-use crate::expression::definition::{columns_within, has_query, is_call_of, is_deterministic, read_source};
+use crate::expression::definition::{columns_within, is_call_of, is_deterministic, read_source};
 use crate::expression::inner_query::{map_with_queries, moved_copy, QueryMap};
+use crate::expression::like_places::LikePlaces;
 use crate::expression::mapping::Mapped;
 use crate::expression::shared_row::{element_of_query, rows_of_several_values, SharedRows};
 
@@ -28,6 +30,10 @@ pub(crate) struct GatheredColumns {
     pub(crate) values: Vec<BoundExpression>,
     /// Where each column of the rows stands in it.
     places: BTreeMap<BoundColumn, ColumnIndex>,
+    /// Where each value over a row that can be lacking stands first.
+    optional: LikePlaces,
+    /// The columns whose value is a part of the last one before them that is none, and has its queries.
+    parts: BTreeSet<usize>,
 }
 
 /// The row that is left of gathered rows, while it becomes known what the query reads of it. `AggInfo` in
@@ -43,14 +49,16 @@ pub(crate) struct GatheredRow {
     pub(crate) first_calls: SourceId,
     /// The calls of the functions, each of them once.
     pub(crate) calls: Vec<GatheredCall>,
-    /// The calls that another term of ORDER BY adds when it names a result of this query or of one within it.
-    repeated_calls: BTreeMap<(QueryId, ColumnIndex), Vec<GatheredCall>>,
+    /// What another term of ORDER BY adds when it names a result of this query or of one within it.
+    repeated: BTreeMap<(QueryId, ColumnIndex), RepeatedReads>,
     /// The copy of a row that is read right now, if it is one.
     copy: Option<RowCopy>,
     /// Where in `calls` those stand that were met since a value of a row began, in the copy that several values share.
     met_calls: Vec<usize>,
     /// How many columns there may be, and how many calls, but for one more. `Limit::Columns`.
     maximum: usize,
+    /// Those of the queries around.
+    over_queries: CallsOverQueries,
 }
 
 /// The copies that SQLite has of a query which gives a row to the SET of a joined UPDATE.
@@ -73,10 +81,13 @@ pub(crate) struct GatheredCall {
     /// `r` in `HAVING r > 1` could have another value than the result of that name, since nobody knows here that a name
     /// stood there.
     pub(crate) needs_subtype: bool,
+    /// Whether the function takes the rows in an order of its own, by its only argument. SQLite then keeps no other
+    /// value of a row. `bOBPayload`.
+    pub(crate) is_ordered_by_argument: bool,
     /// The copy of a row that it stands in, if it does.
     pub(crate) copy: Option<RowCopy>,
     /// Whether SQLite holds a call that is written alike for another one. See `GatheredRow::read_within_calls`.
-    is_apart: bool,
+    pub(crate) is_apart: bool,
 }
 
 impl GatheredColumns {
@@ -92,21 +103,72 @@ impl GatheredColumns {
                 places.entry(column).or_insert(ColumnIndex::new(place));
             }
         }
-        GatheredColumns { source, rows: rows.collect(), values, places }
+        let optional = LikePlaces::default();
+        GatheredColumns { source, rows: rows.collect(), values, places, optional, parts: BTreeSet::new() }
+    }
+
+    /// The values from a place on, each with whether it is a part of one before it.
+    pub(crate) fn values_from(&self, place: usize) -> impl Iterator<Item = (&BoundExpression, bool)> {
+        self.values.iter().enumerate().skip(place).map(|(place, value)| (value, self.parts.contains(&place)))
+    }
+
+    /// What reads all values of another row here.
+    pub(crate) fn read_all(&mut self, other: &GatheredColumns) -> Vec<BoundExpression> {
+        let read = other.values_from(0).map(|(value, is_part)| match is_part {
+            true => self.read_part(value),
+            false => self.read(value),
+        });
+        read.collect()
+    }
+
+    fn read_part(&mut self, part: &BoundExpression) -> BoundExpression {
+        let next = self.values.len();
+        let read = self.read(part);
+        if self.values.len() > next {
+            self.parts.insert(next);
+        }
+        read
     }
 
     /// What reads a column of the rows here. `findOrCreateAggInfoColumn` in `expr.c`.
-    pub(crate) fn read(&mut self, column: &BoundExpression) -> BoundExpression {
+    fn read(&mut self, column: &BoundExpression) -> BoundExpression {
         let next = ColumnIndex::new(self.values.len());
         let place = match column.kind {
             BoundExpressionKind::Column(column) => *self.places.entry(column).or_insert(next),
-            // A value over a row that can be lacking stands here once for each place that reads it.
-            _ => next,
+            _ => self.first_like(column, next),
         };
-        if place == next {
+        // A value over a row that can be lacking stands here once for each place that reads it.
+        if place == next || !matches!(column.kind, BoundExpressionKind::Column(_)) {
             self.values.push(column.clone());
         }
         read_from(column, self.source, place)
+    }
+
+    /// Where the same value over a row that can be lacking stands first, or `next`. SQLite computes each one anew, and
+    /// still takes the expressions that read them for the same. `TK_IF_NULL_ROW` in `sqlite3ExprCompare`.
+    fn first_like(&mut self, value: &BoundExpression, next: ColumnIndex) -> ColumnIndex {
+        if !is_deterministic(value) {
+            return next;
+        }
+        if let Some(first) = self.optional.first_like(value, &self.values) {
+            return first;
+        }
+        self.optional.note(value, next);
+        next
+    }
+
+    /// The same for one that an expression reads. SQLite goes on into a value over a row that can be lacking, so that
+    /// whatever that one reads of the rows stands here too, though nobody reads it. `analyzeAggregate`.
+    fn read_with_parts(&mut self, column: &BoundExpression) -> BoundExpression {
+        let read = self.read(column);
+        if let BoundExpressionKind::IfMatched { value, .. } = &column.kind {
+            for (part, _) in value.descent().expressions() {
+                if self.finds(part) {
+                    self.read_part(part);
+                }
+            }
+        }
+        read
     }
 
     pub(crate) fn rows(&self) -> impl Iterator<Item = SourceId> + '_ {
@@ -127,7 +189,7 @@ impl GatheredColumns {
 impl QueryMap for GatheredColumns {
     fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
         if self.finds(part) {
-            Mapped::Replaced(self.read(part))
+            Mapped::Replaced(self.read_with_parts(part))
         } else {
             Mapped::Kept(vec![place; part.operands().len()])
         }
@@ -146,6 +208,7 @@ impl GatheredRow {
         columns: SourceId,
         [functions, first_calls]: [SourceId; 2],
         maximum: usize,
+        over_queries: CallsOverQueries,
     ) -> GatheredRow {
         let rows = query.sources.iter().map(|source| source.id);
         let columns = GatheredColumns::behind(columns, rows, Vec::new());
@@ -155,10 +218,11 @@ impl GatheredRow {
             functions,
             first_calls,
             calls: Vec::new(),
-            repeated_calls: BTreeMap::new(),
+            repeated: BTreeMap::new(),
             copy: None,
             met_calls: Vec::new(),
             maximum,
+            over_queries,
         }
     }
 
@@ -258,26 +322,36 @@ impl GatheredRow {
     }
 
     /// Takes in what a term of ORDER BY adds when it names a result of `query`, which is this one or one within it. The
-    /// term is a copy, in which each call over a query is another one, since SQLite takes no two queries for the same.
-    /// Nobody reads the values of those.
+    /// term is a copy, in which each call over a query is another one, since SQLite takes no two queries for the same,
+    /// and so is each value over a row that can be lacking. Nobody reads the values of those.
     fn read_again(
         &mut self,
         query: &BoundQuery,
         result: ColumnIndex,
         place: ExpressionPlace,
     ) -> Result<(), PlanError> {
-        let calls = match self.repeated_calls.entry((query.id, result)) {
+        let RepeatedReads { calls, columns } = match self.repeated.entry((query.id, result)) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => {
                 let result = query.results.get(result.position()).ok_or(PlanErrorKind::Inconsistent)?;
-                let mut found = CallsOverQueries { query: self.query, calls: Vec::new(), maximum: self.maximum };
-                map_with_queries((&moved_copy(result), place), &mut found)?;
-                unknown.insert(found.calls)
+                let mut search = SearchOfRepeated {
+                    query: self.query,
+                    columns: &self.columns,
+                    found: RepeatedReads::default(),
+                    maximum: self.maximum,
+                    over_queries: &self.over_queries,
+                };
+                map_with_queries((&moved_copy(result), place), &mut search)?;
+                unknown.insert(search.found)
             }
         };
         for call in calls.iter() {
             self.calls.push(call.clone());
             check_count(self.calls.len(), self.maximum)?;
+        }
+        for column in columns.iter() {
+            self.columns.read_with_parts(column);
+            check_count(self.columns.values.len(), self.maximum)?;
         }
         Ok(())
     }
@@ -298,7 +372,9 @@ impl GatheredRow {
         let is_deterministic = is_deterministic(expression);
         let is_same = |call: &GatheredCall| {
             let is_asked_alike = call.needs_subtype == needs_subtype || !is_deterministic;
-            !call.is_apart && is_asked_alike && call.expression.likeness(expression) == Likeness::Same
+            !call.is_apart
+                && is_asked_alike
+                && self.over_queries.likeness(&call.expression, expression) == Likeness::Same
         };
         let found = self.calls.iter().position(is_same);
         let place = found.unwrap_or(self.calls.len());
@@ -307,8 +383,8 @@ impl GatheredRow {
         }
         // Each one is compared with all others, so none comes behind the first one too many.
         if found.is_none() && self.check_count(self.calls.len()).is_ok() {
-            let expression = expression.clone();
-            self.calls.push(GatheredCall { expression, needs_subtype, copy: self.copy, is_apart: false });
+            let call = GatheredCall::of(expression, needs_subtype, &self.over_queries);
+            self.calls.push(GatheredCall { copy: self.copy, ..call });
         }
         if self.copy == Some(RowCopy::Shared) {
             self.met_calls.push(place);
@@ -327,7 +403,7 @@ impl GatheredRow {
 impl QueryMap for GatheredRow {
     fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
         if self.columns.finds(part) {
-            Mapped::Replaced(self.columns.read(part))
+            Mapped::Replaced(self.columns.read_with_parts(part))
         } else if is_call_of(part, self.query) {
             Mapped::Replaced(self.read_call(part, is_asked_for_subtype(part, place)))
         } else {
@@ -350,27 +426,42 @@ impl QueryMap for GatheredRow {
     }
 }
 
-/// Finds the calls over the rows of `query` whose arguments hold a query.
-struct CallsOverQueries {
-    query: QueryId,
+/// What a copy of a result reads again.
+#[derive(Default)]
+struct RepeatedReads {
+    /// The calls over the rows whose arguments hold a query.
     calls: Vec<GatheredCall>,
-    /// `GatheredRow::maximum`. Each level of queries can double the calls.
-    maximum: usize,
+    /// The values over a row that can be lacking that hold one.
+    columns: Vec<BoundExpression>,
 }
 
-impl QueryMap for CallsOverQueries {
+/// Finds what a copy of a result reads again of the rows that `query` gathers.
+struct SearchOfRepeated<'r> {
+    query: QueryId,
+    columns: &'r GatheredColumns,
+    found: RepeatedReads,
+    /// `GatheredRow::maximum`. Each level of queries can double what is found.
+    maximum: usize,
+    over_queries: &'r CallsOverQueries,
+}
+
+impl QueryMap for SearchOfRepeated<'_> {
     fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
-        if self.finds(part) {
-            let (expression, needs_subtype) = (part.clone(), is_asked_for_subtype(part, place));
-            self.calls.push(GatheredCall { expression, needs_subtype, copy: None, is_apart: false });
-            return Mapped::Replaced(part.clone());
+        if !self.finds(part) {
+            return Mapped::Kept(places_of_operands(part, place));
         }
-        Mapped::Kept(places_of_operands(part, place))
+        if is_call_of(part, self.query) {
+            let needs_subtype = is_asked_for_subtype(part, place);
+            self.found.calls.push(GatheredCall::of(part, needs_subtype, self.over_queries));
+        } else {
+            self.found.columns.push(part.clone());
+        }
+        Mapped::Replaced(part.clone())
     }
 
-    /// A query without such a call is passed over, so that the count of the calls bounds the work too.
+    /// A query without such a part is passed over, so that the count of what is found bounds the work too.
     fn finds(&self, part: &BoundExpression) -> bool {
-        is_call_of(part, self.query) && has_query(part)
+        (is_call_of(part, self.query) || self.columns.finds(part)) && self.over_queries.has_query(part)
     }
 
     fn pass_named_result(
@@ -379,7 +470,7 @@ impl QueryMap for CallsOverQueries {
         result: ColumnIndex,
         place: ExpressionPlace,
     ) -> Result<Option<BoundExpression>, PlanError> {
-        check_count(self.calls.len(), self.maximum)?;
+        check_count(self.found.calls.len().max(self.found.columns.len()), self.maximum)?;
         let result = query.results.get(result.position()).ok_or(PlanErrorKind::Inconsistent)?;
         map_with_queries((result, place), self)?;
         Ok(None)

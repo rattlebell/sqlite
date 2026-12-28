@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+//! What keeps a query behind FROM from going up into the one around it. The conditions have the numbers and the order
+//! that they have in `flattenSubquery` in `select.c`, which tells why each of them is there.
+
+use rattlebell__sqlite_schema::{
+    keeps_right, BoundCore, BoundExpression, BoundSelect, BoundSource, BoundSourceKind, OrderedValue, ResultOrder,
+    RowForm,
+};
+use rattlebell__sqlite_syntax::{CompoundOperator, JoinKind};
+
+use crate::expression::known_rows::KnownRows;
+use crate::expression::window::has_window;
+use crate::rewrite::join_strength::is_left_of_right;
+use crate::rewrite::open_query::{OpenQuery, QueryPart};
+
+/// The most queries of a statement with which SQLite still makes copies of a join for a query with UNION ALL in it.
+/// Each such query of a join multiplies the copies.
+const MOST_QUERIES: u32 = 500;
+
+/// Whether the source at a place can lack a row, so that what goes up from there counts only where it has one.
+/// `isOuterJoin`.
+pub(crate) fn is_optional(outer: &OpenQuery, place: usize) -> bool {
+    let sources = &outer.query.sources;
+    let is_outer = sources.get(place).is_some_and(|source| !matches!(source.join, JoinKind::Inner | JoinKind::Cross));
+    is_outer || is_left_of_right(sources, place)
+}
+
+/// Whether SQLite takes it that a query costs less where it runs on its own: the results of the one around it call a
+/// function or hold a query, which is then computed for the rows alone that ORDER BY and LIMIT let through.
+/// `tag-select-0230` in `select.c`.
+pub(crate) fn is_computed_less_apart(outer: &OpenQuery, place: usize, subquery: &BoundSelect) -> bool {
+    let is_outermost_loop = place == 0 && outer.query.sources.get(1).is_none_or(|next| next.join != JoinKind::Inner);
+    !subquery.order_by.is_empty() && is_outermost_loop && outer.written_results.are_complex
+}
+
+/// Whether the query of the source at a place can go up into the one around it. `query_count` is how many queries the
+/// statement has by now.
+pub(crate) fn can_go_up(
+    outer: &OpenQuery,
+    place: usize,
+    subquery: &BoundSelect,
+    known_rows: &KnownRows,
+    query_count: u32,
+) -> bool {
+    let is_distinct = outer.query.is_distinct;
+    let source_count = outer.query.sources.len();
+    // SQLite has a compound by its last query.
+    let last = subquery.last_core();
+    let has_limit = subquery.limit.is_some();
+    let is_optional = is_optional(outer, place);
+    let is_kept = outer.query.sources.get(place).is_some_and(|source| keeps_right(source.join));
+    let is_blocked = [
+        // (25), of which `rewrite` knows that the query around has no window.
+        is_window_query(last, &subquery.order_by),
+        // (13)
+        has_limit && outer.has_limit(),
+        // (14)
+        subquery.limit.as_ref().is_some_and(|limit| limit.offset.is_some()),
+        // (15)
+        has_limit && outer.surroundings.part != QueryPart::Alone,
+        // (7)
+        source_count_of(last) == 0,
+        // (4)
+        is_distinct_query(last),
+        // (8)
+        has_limit && source_count > 1,
+        // (9)
+        has_limit && outer.query.is_aggregate,
+        // (11)
+        !subquery.order_by.is_empty() && !outer.order_by.is_empty(),
+        // (16)
+        !subquery.order_by.is_empty() && outer.query.is_aggregate,
+        // (19)
+        has_limit && !outer.conditions.is_empty(),
+        // (21)
+        has_limit && is_distinct,
+        // (22)
+        subquery.recursion.is_some(),
+        // (3a)
+        is_optional && source_count_of(last) > 1,
+        // (3d)
+        is_optional && is_distinct,
+        // (26)
+        is_kept,
+        // (27a)
+        place > 0 && begins_left_of_right(last),
+        // (28) `is_materialized`, for which `rewrite` asks before all else.
+    ]
+    .contains(&true);
+    let is_compound = !subquery.compounds.is_empty();
+    !is_blocked && (!is_compound || can_split(outer, (place, is_optional), subquery, known_rows, query_count))
+}
+
+/// The same for what is asked of a compound alone, for each of whose queries the one around it gets a copy.
+fn can_split(
+    outer: &OpenQuery,
+    (place, is_optional): (usize, bool),
+    subquery: &BoundSelect,
+    known_rows: &KnownRows,
+    query_count: u32,
+) -> bool {
+    let has_order = !outer.order_by.is_empty();
+    let is_join = outer.query.sources.len() > 1;
+    let names_result = |value: &OrderedValue| matches!(value, OrderedValue::Result { .. });
+    let is_blocked = [
+        // (20)
+        !subquery.order_by.is_empty(),
+        // (17d1)
+        outer.query.is_aggregate,
+        // (17d2)
+        outer.query.is_distinct,
+        // (17f)
+        is_optional,
+        // (17b)
+        subquery.cores().any(|core| {
+            matches!(core, BoundCore::Query(query) if query.is_distinct || query.is_aggregate)
+        }),
+        // (17a)
+        subquery.compounds.iter().any(|compound| compound.operator != CompoundOperator::UnionAll),
+        // (17c)
+        subquery.cores().any(|core| source_count_of(core) == 0),
+        // (17e)
+        subquery.cores().any(|core| is_window_query(core, &[])),
+        // (17g) and (27b)
+        place > 0 && subquery.cores().any(begins_left_of_right),
+        // (18)
+        has_order && !outer.order_by.iter().all(|term| names_result(&term.value)),
+        // (23)
+        outer.surroundings.part == QueryPart::OfRecursion,
+        // (17h)
+        has_different_affinities(subquery, known_rows),
+        // Without a number, for a join: too many queries.
+        is_join && query_count > MOST_QUERIES,
+        // Without a number, for a join: the switch `-FlttnUnionAll`, which the comparisons leave as it is.
+        // Without a number, for a join: a routine cannot run for both halves of a merge.
+        is_join && has_order && has_routine_beside(outer, place),
+    ]
+    .contains(&true);
+    !is_blocked
+}
+
+/// How many sources a query reads. Rows of VALUES that come from a routine have that one, and a single row has none.
+fn source_count_of(core: &BoundCore) -> usize {
+    match core {
+        BoundCore::Query(query) => query.sources.len(),
+        BoundCore::Values { .. } => usize::from(is_routine(core)),
+    }
+}
+
+/// Whether the rows come from a routine that the parser of SQLite made of VALUES. `sqlite3MultiValues` in `insert.c`.
+pub(crate) fn is_routine(core: &BoundCore) -> bool {
+    matches!(core, BoundCore::Values { form: RowForm::Routine, rows, .. } if rows.len() > 1)
+}
+
+fn is_distinct_query(core: &BoundCore) -> bool {
+    matches!(core, BoundCore::Query(query) if query.is_distinct)
+}
+
+/// Whether a query computes a window, in its results or in an ORDER BY that it still has.
+fn is_window_query(core: &BoundCore, order_by: &[ResultOrder]) -> bool {
+    matches!(core, BoundCore::Query(query) if has_window(query, order_by))
+}
+
+/// Whether a RIGHT or a FULL JOIN stands behind the first source of a query.
+fn begins_left_of_right(core: &BoundCore) -> bool {
+    matches!(core, BoundCore::Query(query) if is_left_of_right(&query.sources, 0))
+}
+
+/// Whether the queries of a compound prefer different types for one column of it. A column without a type is not the
+/// same for SQLite as another expression without one. `compoundHasDifferentAffinities`.
+fn has_different_affinities(subquery: &BoundSelect, known_rows: &KnownRows) -> bool {
+    let affinity_of = |core: &BoundCore, column: usize| match core {
+        BoundCore::Query(query) => query.results.get(column).map_or((None, false), |result: &BoundExpression| {
+            (result.affinity, result.affinity.is_none() && known_rows.is_column_without_affinity(result))
+        }),
+        // The columns of the routine.
+        BoundCore::Values { .. } => (None, true),
+    };
+    let first = &subquery.first;
+    (0..subquery.columns.len()).any(|column| {
+        let own = affinity_of(first, column);
+        subquery.compounds.iter().any(|compound| affinity_of(&compound.core, column) != own)
+    })
+}
+
+/// Whether a routine that the parser of SQLite made of VALUES gives the rows of another source, or of one in the query
+/// of such a source. `srcListHasCoroutine`.
+fn has_routine_beside(outer: &OpenQuery, place: usize) -> bool {
+    let others = outer.query.sources.iter().enumerate().filter(|(other, _)| *other != place);
+    let mut open: Vec<&BoundSource> = others.map(|(_, source)| source).collect();
+    if open.iter().any(|source| outer.origins.routines.contains(&source.id)) {
+        return true;
+    }
+    while let Some(source) = open.pop() {
+        let BoundSourceKind::Query { query, .. } = &source.kind else { continue };
+        if query.cores().any(is_routine) {
+            return true;
+        }
+        open.extend(query.cores().flat_map(|core| match core {
+            BoundCore::Query(core) => &core.sources[..],
+            BoundCore::Values { .. } => &[],
+        }));
+    }
+    false
+}

@@ -321,6 +321,9 @@ const havings = [
   'SELECT k, count(*) FROM i GROUP BY k HAVING false AND k = 1',
   'SELECT k, count(*) FROM i WHERE 0 GROUP BY k HAVING k = 1',
   'SELECT k, count(*) FROM i WHERE 0 GROUP BY k HAVING k = abs(1)',
+  // An ON that never holds takes the conditions behind it, where a WHERE does not.
+  'SELECT r.v, count(*) FROM j JOIN j AS r ON 0 GROUP BY r.v HAVING r.v',
+  'SELECT r.v, count(*) FROM j JOIN j AS r WHERE 0 GROUP BY r.v HAVING r.v',
   'SELECT k, count(*) FROM i WHERE n > 7 GROUP BY k HAVING k = 1 AND x = 2',
   'SELECT k, count(*) FROM i GROUP BY k HAVING k = 1 OR count(*) > 14',
   'SELECT k, count(*) FROM i GROUP BY k HAVING random() IS NOT NULL AND k = 1',

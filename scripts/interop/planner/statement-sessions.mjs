@@ -99,6 +99,12 @@ const isAggregateMissedInCompound = (statement, { packageAnswer, differences: [d
     hasWindow(statement) && /\b(?:UNION|INTERSECT|EXCEPT)\b/u.test(statement);
 };
 
+// sqlite3 leaves out the ORDER BY of a query behind FROM that nobody sees before it looks for such a fault in it. The
+// README of the planner tells of it under "A fault in an order that nobody sees". The order can stand in a view, so this
+// goes by the message alone.
+const isUnseenFault = ({ isTaken, packageAnswer: { failure } }) =>
+  isTaken && failure?.stage === 'preparing' && isOfUnneededValue(failure.message);
+
 const compareQueryWith = (canHaveOtherSets) => async (session, statement) =>
 {
   const answer = await compareStatement(session, statement, {
@@ -106,9 +112,11 @@ const compareQueryWith = (canHaveOtherSets) => async (session, statement) =>
     toComparedPlan: (plan) => withFirstNumbers(canHaveOtherSets(statement) ? withReusedSets(plan) : plan),
   });
   const { failure } = answer.packageAnswer;
+  const isKnown = isFoundLate(failure, statement) || isUnseenFault(answer) || isTooLarge(failure) ||
+    isAggregateMissedInCompound(statement, answer);
 
   // A change that only one side takes, or that fails once it runs, leaves other rows and counters behind.
-  return isFoundLate(failure, statement) || isTooLarge(failure) || isAggregateMissedInCompound(statement, answer)
+  return isKnown
     ? { isTaken: false, differences: [], isLast: answer.differences.length > 0 && isChange(statement) }
     : answer;
 };

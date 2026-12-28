@@ -4,6 +4,20 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 ## 0.1.1
 
+### Features
+
+- put queries behind FROM into the one around them and drop orders nobody sees (#113)
+  - A query behind FROM, a view, or a common table is planned as a part of the query around it wherever SQLite does so,
+    each query of a UNION ALL too. So a condition on a view searches the indexes of its tables, and MATCH finds the rows
+    of an fts5 table through a view.
+  - A result that nobody reads is not computed then, and one that is read is computed at each place that names it, so
+    `SELECT x = x FROM (SELECT random() AS x FROM t)` gives 0, where it gave 1.
+  - A query without an ORDER BY of its own can give its rows in another order than before, as in SQLite.
+  - What goes up counts against two limits of SQLite: 200 sources in one FROM, else `TooManySources`, and
+    `Limit::ExpressionDepth` for the conditions together, else `ExpressionTooDeep`.
+  - An automatic index over a common table holds only the columns that the statement reads, as in SQLite, so that equal
+    keys can come in another order than before.
+
 ### Fixes
 
 - judge damaged records as SQLite does in the checks of a database (#111)
@@ -15,8 +29,7 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 ### Features
 
-- add the package rattlebell__sqlite_planner (#25, #30, #35, #36, #45, #54, #63, #64, #72, #73, #78, #82, #90, #101,
-  #102, #106, #110)
+- add the package rattlebell__sqlite_planner (#25, #30, #35, #36, #45, #54, #63, #64, #72, #73, #78, #82, #90, #101, #102, #106, #110)
 - plan by the samples of sqlite_stat4 (#68)
 - check the rows of a database against its schema (#72)
   - `plan_integrity_check` and `plan_foreign_key_check` choose how `PRAGMA integrity_check`, `quick_check`, and

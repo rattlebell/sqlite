@@ -14,7 +14,8 @@ use crate::access::terms::analysis::Analysis;
 use crate::access::terms::tree::{changed_form, computed_form};
 use crate::access::terms::{ConditionOrigin, Constraint, Operator, Term, TermContext};
 use crate::error::PlanError;
-use crate::expression::definition::{disjuncts, has_query, passed_collate, rule_between};
+use crate::expression::calls_over_queries::CallsOverQueries;
+use crate::expression::definition::{disjuncts, has_query, is_same_collation, passed_collate, rule_between};
 use crate::expression::inner_query::{with_own_queries, QueryCopies};
 use crate::expression::known_rows::KnownRows;
 use crate::expression::sources::SourceSet;
@@ -35,8 +36,8 @@ pub(crate) struct Alternatives {
     pub(crate) sides: Vec<Side>,
     /// The sources of which every side says something that an index could serve. `indexable`.
     pub(crate) searched: SourceSet,
-    /// The conditions of the sides where `searched` is empty. No search asks for them, but SQLite has made its copies
-    /// of what is in them by the time that it finds that out.
+    /// The terms of the sides where `searched` is empty. No search asks for them, but SQLite has made its copies of
+    /// what is in them by the time that it finds that out.
     left_out: Vec<Vec<Term>>,
 }
 
@@ -68,7 +69,8 @@ impl Analysis<'_> {
         let membership = if listed.is_empty() { None } else { membership_of(&terms, listed, context) };
         let (mut sides, mut left_out) = (Vec::new(), Vec::new());
         if searched.is_empty() {
-            left_out.extend(conditions.into_iter().flatten());
+            let sides = terms.into_iter().zip(conditions);
+            left_out.extend(sides.map(|(term, conditions)| conditions.unwrap_or_else(|| vec![term])));
         } else {
             for (term, conditions) in terms.into_iter().zip(conditions) {
                 sides.push(match conditions {
@@ -88,7 +90,7 @@ impl Analysis<'_> {
                 term.in_tree = Some(changed);
             });
         }
-        let combined = combined_comparisons(&sides);
+        let combined = combined_comparisons(&sides, &self.context.known_rows.calls_over_queries);
         self.change(place, |term| term.alternatives = Some(Alternatives { sides, searched, left_out }));
         for comparison in combined {
             let added = self.add(&comparison, origin, false);
@@ -114,19 +116,12 @@ pub(crate) fn number_copies(
     copies: &mut QueryCopies,
     numbering: &mut Numbering,
 ) -> Result<(), PlanError> {
-    let is_comparison_of = |term: &Term| {
-        let whole = term.parent.and_then(|parent| terms.get(parent));
-        whole.is_some_and(|whole| {
-            matches!(whole.expression.kind, BoundExpressionKind::Between(_) | BoundExpressionKind::Comparison(_))
-        })
-    };
-    let are_comparisons: Vec<bool> = terms.iter().map(is_comparison_of).collect();
-    for (term, is_comparison) in terms.iter_mut().zip(are_comparisons) {
+    for term in terms {
         let is_list = |membership: &BoundIn| matches!(membership.set, BoundInSet::List(_));
         let is_membership = matches!(&term.expression.kind, BoundExpressionKind::In(set) if is_list(set));
         // Of what a virtual table alone makes use of, SQLite copies only the value that a column is held against.
         let is_for_virtual = matches!(term.operator(), Some(Operator::ForVirtual(_)));
-        let is_copy = (is_comparison || term.is_pattern_bound || is_membership) && !is_for_virtual;
+        let is_copy = (term.is_of_comparison || term.is_pattern_bound || is_membership) && !is_for_virtual;
         if is_copy && !term.is_checked && has_query(&term.expression) {
             term.expression = with_own_queries(&term.expression, copies, numbering)?;
         }
@@ -243,14 +238,14 @@ fn constrained_by<'t>(terms: impl IntoIterator<Item = &'t Term>, context: TermCo
 }
 
 /// The comparisons that hold where one of two sides does: of `x > 1 OR (x = 1 AND y > 2)` that is `x >= 1`.
-fn combined_comparisons(sides: &[Side]) -> Vec<BoundExpression> {
+fn combined_comparisons(sides: &[Side], over_queries: &CallsOverQueries) -> Vec<BoundExpression> {
     let [one, two] = sides else { return Vec::new() };
     let pairs = one.terms.iter().flat_map(|one| two.terms.iter().map(move |two| (one, two)));
-    pairs.take(MOST_COMBINED_PAIRS).filter_map(|(one, two)| combined_comparison(one, two)).collect()
+    pairs.take(MOST_COMBINED_PAIRS).filter_map(|(one, two)| combined_comparison(one, two, over_queries)).collect()
 }
 
 /// `whereCombineDisjuncts`.
-fn combined_comparison(one: &Term, two: &Term) -> Option<BoundExpression> {
+fn combined_comparison(one: &Term, two: &Term, over_queries: &CallsOverQueries) -> Option<BoundExpression> {
     let is_equivalence = |term: &Term| term.constraint.is_some_and(|constraint| constraint.is_equivalence);
     let is_left_out = |term: &Term| term.is_not_null || term.is_pattern_bound || is_equivalence(term);
     if is_left_out(one) || is_left_out(two) {
@@ -258,8 +253,8 @@ fn combined_comparison(one: &Term, two: &Term) -> Option<BoundExpression> {
     }
     let operator = combined_operator(one.operator()?, two.operator()?)?;
     let (left, right) = (one.comparison()?, two.comparison()?);
-    let is_same = left.left.likeness(&right.left) == Likeness::Same
-        && left.right.likeness(&right.right) == Likeness::Same
+    let is_same = over_queries.likeness(&left.left, &right.left) == Likeness::Same
+        && over_queries.likeness(&left.right, &right.right) == Likeness::Same
         && left.rules.iter().zip(&right.rules).all(|(left, right)| {
             left.collation.name.eq_ignore_case(&right.collation.name)
         });
@@ -339,21 +334,17 @@ fn equalities_of<'t>(
 fn membership(equalities: &[&BoundComparison]) -> Option<BoundExpression> {
     let first = equalities.first()?;
     // `sqlite3ExprCompareCollSeq` in `expr.c`, which is none where neither side brings one.
-    let collation_of = |equality: &BoundComparison| {
+    fn collation_of(equality: &BoundComparison) -> Option<&Arc<BoundCollation>> {
         let has_collation = equality.left.collation.is_some() || equality.right.collation.is_some();
-        equality.rules.first().map(|rule| rule.collation.clone()).filter(|_| has_collation)
-    };
-    let is_same = |one: &Option<Arc<BoundCollation>>, two: &Option<Arc<BoundCollation>>| match (one, two) {
-        (Some(one), Some(two)) => one.name.eq_ignore_case(&two.name),
-        (one, two) => one.is_none() && two.is_none(),
-    };
+        equality.rules.first().map(|rule| &rule.collation).filter(|_| has_collation)
+    }
     let collation = collation_of(first);
-    if !equalities.iter().all(|equality| is_same(&collation_of(equality), &collation)) {
+    if !equalities.iter().all(|equality| is_same_collation(collation_of(equality), collation)) {
         return None;
     }
-    let own = first.left.collation.as_ref().map(|own| own.collation.clone());
-    let operand = match collation.filter(|collation| !is_same(&own, &Some(collation.clone()))) {
-        Some(collation) => first.left.clone().collated(collation),
+    let own = first.left.collation.as_ref().map(|own| &own.collation);
+    let operand = match collation.filter(|collation| !is_same_collation(own, Some(*collation))) {
+        Some(collation) => first.left.clone().collated(Arc::clone(collation)),
         None => first.left.clone(),
     };
     let (rules, collation) = (vec![rule_between(&operand, None)], passed_collate([&operand]));

@@ -1,0 +1,294 @@
+#![dialect(Rust)]
+
+//! What takes the place of the columns of a query that goes up. `substExpr` and `substSelect` in `select.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCollation, BoundColumn, BoundCore, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect,
+    ColumnIndex, CommonTableId, ExpressionCollation, Numbering, OnClause, OrderedValue, QueryId, RowField,
+    RowReference, SourceId, TreePartMut, ValueType, WalkStep,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::definition::{column_of, is_same_collation, read_source};
+use crate::expression::known_rows::KnownRows;
+use crate::rewrite::flatten::rules::follow_types;
+use crate::rewrite::open_query::{height_around, OpenQuery};
+
+/// The results of a query in place of the columns that the query around it reads. `SubstContext`.
+pub(crate) struct Substitution<'q> {
+    /// The source that the query was.
+    pub(crate) replaced: SourceId,
+    /// Its own first source, which stands for it now.
+    pub(crate) first: SourceId,
+    /// Whether an outer join can leave it without a row, so that each value counts only where it has one.
+    pub(crate) is_optional: bool,
+    /// The query itself, by which `Numbering::result_height` knows the results.
+    pub(crate) query: QueryId,
+    /// `RewriteLimits::expression_depth`.
+    pub(crate) maximum_height: u32,
+    pub(crate) results: &'q [BoundExpression],
+    /// What each column of it compares by, as its first query says where it is a compound.
+    pub(crate) collations: &'q [Option<Arc<BoundCollation>>],
+    pub(crate) known_rows: &'q KnownRows,
+}
+
+/// What takes the place of a column, with its height by the count of `Numbering::result_height`.
+struct RaisedValue {
+    expression: BoundExpression,
+    height: u32,
+}
+
+impl Substitution<'_> {
+    /// Puts the results into all of `open`, and adds to `copied` what the copies of them read. A lone condition that is
+    /// one column alone is as high as its value from then on. SQLite counts nothing anew above any other column.
+    pub(crate) fn put_in(
+        &self,
+        open: &mut OpenQuery,
+        numbering: &mut Numbering,
+        copied: &mut Vec<CommonTableId>,
+    ) -> Result<(), PlanError> {
+        for condition in &mut open.conditions {
+            if condition.join == Some(self.replaced) {
+                condition.join = Some(self.first);
+            }
+        }
+        let mut read_by_results = Vec::with_capacity(open.query.results.len());
+        for result in &mut open.query.results {
+            let start = copied.len();
+            self.put_in_expression(result, numbering, copied)?;
+            read_by_results.push(start..copied.len());
+        }
+        if let [only] = &mut open.conditions[..] {
+            let height = self.put_in_column(&mut only.expression, numbering, copied)?;
+            open.condition_height = height.or(open.condition_height);
+        }
+        // SQLite has a copy of its own in each term of ORDER BY that names a result.
+        for term in &open.order_by {
+            if let OrderedValue::Result { column, .. } = &term.value {
+                let read = read_by_results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+                let read = copied.get(read.clone()).unwrap_or_default().to_vec();
+                copied.extend(read);
+            }
+        }
+        open.expressions_mut().try_for_each(|expression| self.put_in_expression(expression, numbering, copied))
+    }
+
+    /// Puts a result in the place of an expression that is one column of the query alone, and gives its height.
+    fn put_in_column(
+        &self,
+        expression: &mut BoundExpression,
+        numbering: &mut Numbering,
+        copied: &mut Vec<CommonTableId>,
+    ) -> Result<Option<u32>, PlanError> {
+        if column_of(expression).is_none_or(|(source, _)| source != self.replaced) {
+            return Ok(None);
+        }
+        let RaisedValue { expression: value, height } = self.value_of(expression, numbering)?;
+        copied.extend(value.read_common_tables());
+        *expression = value;
+        Ok(Some(height))
+    }
+
+    /// The same for each result of the queries of `select`, and for the condition of one that has no other. `numbering`
+    /// knows the new heights from then on.
+    fn put_in_results_and_conditions(
+        &self,
+        select: &mut BoundSelect,
+        numbering: &mut Numbering,
+        copied: &mut Vec<CommonTableId>,
+    ) -> Result<(), PlanError> {
+        for core in select.cores_mut() {
+            let BoundCore::Query(query) = core else { continue };
+            let query = Arc::make_mut(query);
+            let id = query.id;
+            for (place, result) in query.results.iter_mut().enumerate() {
+                if let Some(height) = self.put_in_column(result, numbering, copied)? {
+                    numbering.note_result_height(id, ColumnIndex::new(place), height);
+                }
+            }
+            let Some(only) = lone_condition(query) else { continue };
+            if let Some(height) = self.put_in_column(only, numbering, copied)? {
+                numbering.note_condition_height(id, height);
+            }
+        }
+        Ok(())
+    }
+
+    fn put_in_expression(
+        &self,
+        expression: &mut BoundExpression,
+        numbering: &mut Numbering,
+        copied: &mut Vec<CommonTableId>,
+    ) -> Result<(), PlanError> {
+        let is_read = |part: &BoundExpression| read_source(part) == Some(self.replaced);
+        let replacing_type = |part: &BoundExpression| self.replacing_type(part);
+        let reads = || expression.descent().expressions().filter(|(part, _)| is_read(part));
+        // What has nothing to replace goes on sharing its parts with other expressions.
+        if reads().next().is_none() {
+            return Ok(());
+        }
+        let has_new_type = reads().any(|(part, _)| replacing_type(part).is_some());
+        expression.try_rewrite(|part| {
+            let part = match part {
+                TreePartMut::Expression(part) => part,
+                TreePartMut::Query(select) => {
+                    self.put_in_results_and_conditions(select, numbering, copied)?;
+                    return Ok(WalkStep::Into);
+                }
+            };
+            if !is_read(part) {
+                if has_new_type {
+                    follow_types(part, &replacing_type);
+                }
+                return Ok(WalkStep::Into);
+            }
+            if let BoundExpressionKind::IfMatched { source, .. } = &mut part.kind {
+                *source = self.first;
+                return Ok(WalkStep::Into);
+            }
+            self.put_in_column(part, numbering, copied)?;
+            Ok(WalkStep::Past)
+        })
+    }
+
+    /// What the value in the place of a column brings to a comparison, as `value_of` gives it, or `None` for another
+    /// expression and where the column brings the same.
+    fn replacing_type(&self, read: &BoundExpression) -> Option<ValueType> {
+        let BoundExpressionKind::Column(BoundColumn { row, field: RowField::Column(column) }) = &read.kind else {
+            return None;
+        };
+        if *row != RowReference::Source(self.replaced) {
+            return None;
+        }
+        let result = self.results.get(column.position())?;
+        let collation = self.collations.get(column.position())?;
+        let is_kept = |source: SourceId| !self.is_optional || source == self.first;
+        let rowid = column_of(result).filter(|(_, field)| *field == RowField::Rowid && self.is_plain_column(result));
+        let is_kept_rowid = collation.is_none() && rowid.is_some_and(|(source, _)| is_kept(source));
+        let own = (!is_kept_rowid).then(|| collation.clone().unwrap_or_else(BoundCollation::binary));
+        let before = read.collation.as_ref().map(|before| &before.collation);
+        if result.affinity == read.affinity && is_same_collation(own.as_ref(), before) {
+            return None;
+        }
+        let collation = own.map(|collation| ExpressionCollation { collation, is_explicit: false });
+        Some(ValueType { affinity: result.affinity, collation })
+    }
+
+    /// Whether a value is a column that SQLite reads from its table. That of a query around it which gathers its rows
+    /// is a value of the gathered row by then. `TK_AGG_COLUMN`.
+    fn is_plain_column(&self, value: &BoundExpression) -> bool {
+        match &value.kind {
+            BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
+                !self.known_rows.is_computed(*source)
+            }
+            BoundExpressionKind::Column(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The result that a column is, with the collation that it has as that column.
+    fn value_of(&self, read: &BoundExpression, numbering: &mut Numbering) -> Result<RaisedValue, PlanError> {
+        let BoundExpressionKind::Column(BoundColumn { field: RowField::Column(column), .. }) = &read.kind else {
+            return Err(PlanErrorKind::Inconsistent.into());
+        };
+        let result = self.results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        let mut value = numbering.renew_expression(result)?;
+        // A query that a rewrite made, such as the one that reads a routine, has columns alone as its results.
+        let mut height = numbering.result_height(self.query, *column).unwrap_or(1);
+        if self.is_optional && column_of(&value).is_none_or(|(source, _)| source != self.first) {
+            let kind = BoundExpressionKind::IfMatched { source: self.first, value: Arc::new(value) };
+            value = BoundExpression::plain(kind);
+            // SQLite makes the mark without a height.
+            height = 0;
+        } else if is_truth_word(&value) {
+            value.token = None;
+        }
+        let mut value = self.collated(RaisedValue { expression: value, height }, *column)?;
+        value.expression.affinity = result.affinity;
+        if let Some(on) = read.on {
+            put_in_on(&mut value.expression, on);
+        }
+        Ok(value)
+    }
+
+    /// The value with a COLLATE around it, unless it is a column or a COLLATE that compares as the column does. That
+    /// COLLATE counts no more than the collation of a column does, by which `is_raised_value` knows it. But it is one
+    /// more level, which SQLite holds to the limit at once.
+    fn collated(&self, raised: RaisedValue, column: ColumnIndex) -> Result<RaisedValue, PlanError> {
+        let RaisedValue { expression: mut value, height } = raised;
+        let wanted = self.collations.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        let is_kept = self.is_plain_column(&value) || matches!(value.kind, BoundExpressionKind::Collate(_));
+        if is_kept && is_same_collation(natural_collation(&value).as_ref(), wanted.as_ref()) {
+            if let Some(own) = &mut value.collation {
+                own.is_explicit = false;
+            }
+            return Ok(RaisedValue { expression: value, height });
+        }
+        let collation = wanted.clone().unwrap_or_else(BoundCollation::binary);
+        let expression = BoundExpression {
+            collation: Some(ExpressionCollation { collation, is_explicit: false }),
+            ..BoundExpression::plain(BoundExpressionKind::Collate(Arc::new(value)))
+        };
+        Ok(RaisedValue { expression, height: height_around(height, self.maximum_height)? })
+    }
+}
+
+/// WHERE or the condition of a join, where a query has no other condition beside it.
+fn lone_condition(query: &mut BoundQuery) -> Option<&mut BoundExpression> {
+    let of_joins = query.sources.iter_mut().flat_map(|source| source.conditions.iter_mut());
+    let mut conditions = query.filter.iter_mut().chain(of_joins);
+    let only = conditions.next()?;
+    conditions.next().is_none().then_some(only)
+}
+
+/// What an expression compares by for itself. A column without a collation has BINARY, and other expressions have none
+/// then, as a rowid has. `sqlite3ExprCollSeq` in `expr.c`.
+pub(crate) fn natural_collation(expression: &BoundExpression) -> Option<Arc<BoundCollation>> {
+    let own = expression.collation.as_ref().map(|own| Arc::clone(&own.collation));
+    match &expression.kind {
+        BoundExpressionKind::Column(BoundColumn { field: RowField::Rowid, .. }) => None,
+        BoundExpressionKind::Column(_) => Some(own.unwrap_or_else(BoundCollation::binary)),
+        BoundExpressionKind::IfMatched { .. } => None,
+        _ => own,
+    }
+}
+
+/// Makes an expression a part of an ON, but for its queries. `sqlite3SetJoinExpr` in `select.c`.
+pub(crate) fn put_in_on(expression: &mut BoundExpression, on: OnClause) {
+    expression.rewrite_outside_queries(|part| {
+        part.on = Some(on);
+        WalkStep::Into
+    });
+}
+
+/// Whether an expression is `true` or `false`, which is a plain number where it takes the place of a column.
+fn is_truth_word(expression: &BoundExpression) -> bool {
+    let is_word = |word: &[u8]| {
+        word.eq_ignore_ascii_case(b"true") || word.eq_ignore_ascii_case(b"false")
+    };
+    matches!(expression.kind, BoundExpressionKind::Literal(Value::Integer(_)))
+        && expression.token.as_ref().is_some_and(|token| is_word(token.as_bytes()))
+}
+
+/// How many expressions the copies of `results` have in all of `open` for each column of `replaced`, and how many
+/// `open` has itself.
+pub(crate) fn count_copies(
+    open: &OpenQuery,
+    replaced: SourceId,
+    size_of: impl Fn(ColumnIndex) -> usize,
+) -> (usize, usize) {
+    let (mut copied, mut own) = (0_usize, 0_usize);
+    for (part, _) in open.expressions().flat_map(|expression| expression.descent().expressions()) {
+        own = own.saturating_add(1);
+        let BoundExpressionKind::Column(BoundColumn { row, field: RowField::Column(column) }) = &part.kind else {
+            continue;
+        };
+        if *row == RowReference::Source(replaced) {
+            copied = copied.saturating_add(size_of(*column));
+        }
+    }
+    (copied, own)
+}

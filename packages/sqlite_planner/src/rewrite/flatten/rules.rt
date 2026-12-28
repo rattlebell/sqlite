@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+//! By what values compare once others take the place of the columns that they were. SQLite looks for the types of the
+//! two sides only where it writes the comparison: `sqlite3ExprAffinity` and `sqlite3ExprCollSeq` in `expr.c`. The value
+//! brings what the column did, but for two cases.
+//!
+//! Each column of a query behind FROM has a collation, if only BINARY, but a rowid leaves that to the other side.
+//! Nothing compares otherwise by that, since a rowid is a number, but an index can be of use that was of none.
+//!
+//! And a query behind FROM within an expression has columns without a type where they are those of another query behind
+//! FROM around that expression, since SQLite looks for the types of that one last. The value in the place of such a
+//! column has a type, so that other rows can come out than where the query stays behind FROM.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundCollation, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, ExpressionCollation, ValueType,
+};
+
+use crate::expression::comparison_rules::renew_rules;
+use crate::expression::definition::rule_of_types;
+
+/// Gives an expression the type and the rules that it has once the columns in it are replaced. `replacing_type` says of
+/// a column what the value in its place brings to a comparison, or `None` where that is what the column does.
+pub(crate) fn follow_types(
+    expression: &mut BoundExpression,
+    replacing_type: &impl Fn(&BoundExpression) -> Option<ValueType>,
+) {
+    let own = new_type(expression, replacing_type);
+    let types_of_set = |membership: &BoundIn| types_of_set(membership, replacing_type);
+    renew_rules(expression, |side| values_of(side, replacing_type), types_of_set, |_, left, right| {
+        (left.is_new || right.is_new).then(|| rule_of_types(&left.value_type, &right.value_type))
+    });
+    match &mut expression.kind {
+        BoundExpressionKind::In(membership) => {
+            let set = types_of_set(membership);
+            if set.iter().any(|value| value.is_new) {
+                Arc::make_mut(membership).set_types = set.into_iter().map(|value| value.value_type).collect();
+            }
+        }
+        BoundExpressionKind::Call(call) if call.collation.is_some() => {
+            let new = call.arguments.iter().map(|argument| new_type(argument, replacing_type));
+            let new: Vec<Option<ValueType>> = new.collect();
+            if new.iter().any(Option::is_some) {
+                let types = new.into_iter().zip(&call.arguments);
+                let mut types = types.map(|(new, argument)| new.unwrap_or_else(|| ValueType::of(argument)));
+                let first = types.find_map(|argument| argument.collation).map(|first| first.collation);
+                Arc::make_mut(call).collation = Some(first.unwrap_or_else(BoundCollation::binary));
+            }
+        }
+        _ => {}
+    }
+    if let Some(own) = own {
+        expression.affinity = own.affinity;
+        expression.collation = own.collation;
+    }
+}
+
+/// The type that an expression gets, or `None` where it keeps its own. It takes it from the column that it leaves as it
+/// is, or converts.
+fn new_type(
+    expression: &BoundExpression,
+    replacing_type: &impl Fn(&BoundExpression) -> Option<ValueType>,
+) -> Option<ValueType> {
+    let type_of = |operand: &BoundExpression| new_type(operand, replacing_type);
+    let is_explicit = expression.collation.as_ref().is_some_and(|own| own.is_explicit);
+    match &expression.kind {
+        BoundExpressionKind::Column(_) => replacing_type(expression),
+        BoundExpressionKind::Plus(operand) | BoundExpressionKind::Cast { operand, .. } => {
+            let operand = type_of(operand)?;
+            let collation = if is_explicit { expression.collation.clone() } else { operand.collation };
+            Some(ValueType { affinity: expression.affinity, collation })
+        }
+        BoundExpressionKind::Collate(operand) => {
+            Some(ValueType { affinity: type_of(operand)?.affinity, collation: expression.collation.clone() })
+        }
+        // A COLLATE in any of its values counts for the row, but what it compares by then is that of the first one.
+        BoundExpressionKind::Row(values) => {
+            let first = type_of(values.first()?)?;
+            let collation = match first.collation {
+                Some(first) => Some(ExpressionCollation { is_explicit, ..first }),
+                None => expression.collation.clone().filter(|_| is_explicit),
+            };
+            Some(ValueType { collation, ..first })
+        }
+        BoundExpressionKind::IfMatched { value: operand, .. } => {
+            Some(ValueType { affinity: type_of(operand)?.affinity, collation: None })
+        }
+        BoundExpressionKind::Subquery(subquery) => {
+            Some(ValueType { affinity: type_of(subquery.query.last_result(0)?)?.affinity, collation: None })
+        }
+        _ => None,
+    }
+}
+
+/// What one value of a side brings to a comparison.
+struct SideValue {
+    value_type: ValueType,
+    is_new: bool,
+}
+
+impl SideValue {
+    fn of(new: Option<ValueType>, own: impl FnOnce() -> ValueType) -> SideValue {
+        SideValue { is_new: new.is_some(), value_type: new.unwrap_or_else(own) }
+    }
+}
+
+/// `BoundExpression::value_types` as it is from now on.
+fn values_of(
+    side: &BoundExpression,
+    replacing_type: &impl Fn(&BoundExpression) -> Option<ValueType>,
+) -> Vec<SideValue> {
+    let new_type_at = |place: usize| match &side.kind {
+        BoundExpressionKind::Row(values) => new_type(values.get(place)?, replacing_type),
+        BoundExpressionKind::Subquery(subquery) => {
+            let result = new_type(subquery.query.last_result(place)?, replacing_type)?;
+            Some(ValueType { collation: None, ..result })
+        }
+        _ => new_type(side, replacing_type),
+    };
+    let types = side.value_types().into_iter().enumerate();
+    types.map(|(place, own)| SideValue::of(new_type_at(place), || own)).collect()
+}
+
+/// The same for the values of the set of an IN. Unlike those of a subquery in any other place, its results bring their
+/// collations.
+fn types_of_set(
+    membership: &BoundIn,
+    replacing_type: &impl Fn(&BoundExpression) -> Option<ValueType>,
+) -> Vec<SideValue> {
+    let new_type_at = |place: usize| match &membership.set {
+        BoundInSet::List(_) => None,
+        BoundInSet::Query(subquery) => new_type(subquery.query.last_result(place)?, replacing_type),
+    };
+    let types = membership.set_types.iter().enumerate();
+    types.map(|(place, own)| SideValue::of(new_type_at(place), || own.clone())).collect()
+}
