@@ -53,7 +53,7 @@ const damagedRecords = [
   { fault: 'a length of 2^31', statedLength: '8880808000', record: '0401010f050761' },
 ];
 
-const checks = ['PRAGMA integrity_check', 'PRAGMA quick_check'];
+const integrityChecks = ['PRAGMA integrity_check', 'PRAGMA quick_check'];
 
 const forms = [
   {
@@ -61,7 +61,7 @@ const forms = [
     setup: (columns) => [`CREATE TABLE t(${columns})`],
     tree: 't',
     source: 't',
-    checks: checks,
+    checks: integrityChecks,
   },
   {
     form: 'rows of a table WITHOUT ROWID',
@@ -77,7 +77,7 @@ const forms = [
     setup: (columns, names) => [`CREATE TABLE t(${columns})`, `CREATE INDEX i ON t(${names.join(', ')})`],
     tree: 'i',
     source: 't INDEXED BY i',
-    checks: checks,
+    checks: integrityChecks,
   },
 ];
 
