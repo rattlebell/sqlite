@@ -201,7 +201,8 @@ Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.htm
   form of a function, a `HostedFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
   `check_integrity` do nothing unless a table that keeps something in the database says what. `keeps_shadow` says which
   of the tables that `Module::is_shadow_name` takes for shadow tables `rename` takes along: all, unless a table says
-  otherwise.
+  otherwise. A module of SQLite calls `refuse_own_name` as `rename` begins, since the first statement there still finds
+  the old name of the table; any other one can go without it.
 - `TableWriter::update` is one change of a row under a `ConflictResolution`. The other methods are the points of the
   transaction and its savepoints, for a table that keeps rows in memory.
 - A module can stand around another one and change what passes between that and the machine, as a layer that turns texts

@@ -6,6 +6,10 @@ What changed for a user of `rattlebell__sqlite_rtree` in each release, the newes
 
 ### Fixes
 
+- take and refuse the same new names of a table as SQLite (#119)
+  - A table such as `a_rowid` can become `a`, which gives a shadow table its old name. It was `SQL logic error`. `a_node`
+    cannot, since `_node` is renamed first, and was renamed all the same. The package builds on `rattlebell__sqlite_vm`
+    0.3.1 for it.
 - check and write the shadow tables as SQLite does (#118)
   - `rtreecheck` counts the rows of `_rowid` and `_parent` by `count(*)`. It failed where one of the two has no key
     column, and tells now what is wrong with the tree.

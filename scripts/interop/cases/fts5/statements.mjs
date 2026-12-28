@@ -22,6 +22,25 @@ const plainTable = ['CREATE VIRTUAL TABLE ft USING fts5(a, b, c)', `INSERT INTO 
 // A pattern above the limit of SQLite, which fails with the first row that it is held against.
 const failingPattern = `a LIKE '${'x'.repeat(50001)}'`;
 
+const makeVirtual = (table) => [`DROP TABLE ${table}`, `CREATE VIRTUAL TABLE ${table} USING fts5(k, v)`];
+
+// The same rows in a table that stands last in the schema.
+const makeLast = (table) => [
+  ...[`ALTER TABLE ${table} RENAME TO aside`, `CREATE TABLE ${table}(id INTEGER PRIMARY KEY, block BLOB)`],
+  ...[`INSERT INTO ${table} SELECT * FROM aside`, 'DROP TABLE aside'],
+];
+
+// Tables that get the part of their name before the underscore, which gives a shadow table the name that they had.
+const shortenedTables = [
+  { table: 'a_content', damage: makeVirtual('a_content_content') },
+  { table: 'b_docsize', columns: "x, content=''", damage: makeVirtual('b_docsize_docsize') },
+  { table: 'c_idx', damage: makeVirtual('c_idx_idx') },
+  { table: 'd_data', damage: makeVirtual('d_data_data') },
+  { table: 'e_config', damage: makeVirtual('e_config_config') },
+  ...['f_idx', 'g_content', 'h_data'].map((table) => ({ table: table })),
+  { table: 'i_idx', damage: makeLast('i_idx_data') },
+];
+
 const topics = [
   {
     name: 'declarations and their faults',
@@ -49,6 +68,18 @@ const topics = [
       'SELECT name FROM sqlite_schema ORDER BY name',
     ],
     tables: ['ft'],
+  },
+  {
+    name: 'names that a rename frees for the shadow tables',
+    writesShadowTables: true,
+    setup: shortenedTables.flatMap(({ table, columns = 'x', damage = [] }) => [
+      `CREATE VIRTUAL TABLE ${table} USING fts5(${columns})`, ...damage,
+    ]),
+    statements: shortenedTables.flatMap(({ table }) => [
+      `ALTER TABLE ${table} RENAME TO ${table.slice(0, 1)}`,
+      `SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name GLOB '${table.slice(0, 1)}*'`,
+    ]),
+    tables: [],
   },
   {
     name: 'special commands and settings',
@@ -439,6 +470,8 @@ export const fts5StatementCases = createTopicCases({
   subject: 'fts5',
   firstSeed: 93000,
   topics: topics,
-  check: (bench, { tables, statements, setup }, { encoding }) =>
-    compareSearches(bench, { encoding: encoding, tables: tables, statements: statements, setup: setup }),
+  check: (bench, { tables, statements, setup, writesShadowTables }, { encoding }) =>
+    compareSearches(bench, {
+      encoding: encoding, tables: tables, statements: statements, setup: setup, writesShadowTables: writesShadowTables,
+    }),
 });

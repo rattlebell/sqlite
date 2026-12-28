@@ -10,6 +10,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Table::keeps_shadow` says whether a table keeps something under a suffix that `Module::is_shadow_name` takes, so
     that `ALTER TABLE` gives that one its new name too. It is true by default, so a module that is there already needs
     no change. `VirtualTable::keeps_shadow` asks the connected table.
+  - `refuse_own_name` is for a module of SQLite. It refuses the rename of a table whose first shadow table would get the
+    name that the table had, as SQLite does.
 
 ### Performance
 
