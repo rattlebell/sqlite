@@ -1,0 +1,272 @@
+#![dialect(Rust)]
+
+//! Columns that a condition says the value of, for all other conditions of the query: beside `a = 5`, `b = a` compares
+//! with 5. `propagateConstants` in `select.c`, `tag-select-0330`.
+
+use std::collections::BTreeMap;
+
+use rattlebell__sqlite_schema::{
+    BoundColumn, BoundExpression, BoundExpressionKind, RowReference, SourceId, TreePart, TreePartMut, WalkStep,
+};
+use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison};
+
+use crate::depth::deepest_levels;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::allowance::PASSED_PARTS;
+use crate::expression::definition::{columns_within, filter_parts, is_binary, sides_of};
+use crate::expression::fixed_rows::{FixedColumn, FixedRow};
+use crate::expression::known_rows::{KnownRows, ValueSize};
+use crate::rewrite::join_strength::is_left_of_right;
+use crate::rewrite::open_query::OpenQuery;
+use crate::rewrite::Rewriting;
+
+/// The operators whose operands may be columns without an affinity that a value takes the place of.
+const COMPARING: [Comparison; 6] = [
+    Comparison::Equal,
+    Comparison::Less,
+    Comparison::LessOrEqual,
+    Comparison::Greater,
+    Comparison::GreaterOrEqual,
+    Comparison::Is,
+];
+
+/// A condition `column = value`.
+struct Definition {
+    /// The place of the condition among all of the query.
+    condition: usize,
+    /// The affinity of the column.
+    affinity: Affinity,
+    value: BoundExpression,
+}
+
+/// Which parts of the conditions say nothing about the rows of the query, and are left as they are. `mExcludeOn`.
+#[derive(Clone, Copy)]
+struct Excluded {
+    /// Whether that is each ON, and not that of an outer join alone.
+    is_every_on: bool,
+}
+
+impl Excluded {
+    fn has(self, part: &BoundExpression) -> bool {
+        if self.is_every_on { part.on.is_some() } else { part.is_of_outer_join() }
+    }
+}
+
+/// Goes through the conditions until none says the value of a further column. Each time adds one at least, and is
+/// counted, so that it ends: where nothing is left, the columns that are left are read from their rows.
+pub(crate) fn propagate_constants(open: &mut OpenQuery, rewriting: &mut Rewriting<'_>) -> Result<(), PlanError> {
+    let excluded = Excluded { is_every_on: is_left_of_right(&open.query.sources, 0) };
+    let mut deepest = 0;
+    while propagate_once(open, excluded, rewriting, &mut deepest)? {}
+    // What a value takes the place of can stand as deep as the statement goes already.
+    let spare_levels = &mut rewriting.limits.spare_levels;
+    *spare_levels = spare_levels.saturating_sub(deepest);
+    Ok(())
+}
+
+/// Gives whether there was anything to replace. `deepest` is how many levels the values take by then.
+fn propagate_once(
+    open: &mut OpenQuery,
+    excluded: Excluded,
+    rewriting: &mut Rewriting<'_>,
+    deepest: &mut u32,
+) -> Result<bool, PlanError> {
+    let conditions: Vec<&BoundExpression> =
+        open.conditions.iter().flat_map(|condition| filter_parts(&condition.expression)).collect();
+    let part_count: usize = conditions.iter().map(|condition| condition.descent().count()).sum();
+    // One condition alone has none to say it to.
+    if conditions.len() < 2 || !rewriting.limits.copies.take_if_left(part_count / PASSED_PARTS + 1) {
+        return Ok(false);
+    }
+    let definitions = definitions_in(&conditions, excluded, rewriting.known_rows);
+    if definitions.is_empty() {
+        return Ok(false);
+    }
+    let is_changed = |(place, condition): (usize, &&BoundExpression)| {
+        columns_within(condition)
+            .any(|column| definitions.get(&column).is_some_and(|definition| definition.condition != place))
+    };
+    let is_changed: Vec<bool> = conditions.iter().enumerate().map(is_changed).collect();
+    let mut replacing = Replacing {
+        definitions: &definitions,
+        excluded,
+        fixed_rows: std::mem::take(&mut open.fixed_rows),
+        columns: BTreeMap::new(),
+        has_replaced: false,
+        rewriting,
+        deepest,
+    };
+    let conditions = open.conditions.iter_mut().flat_map(|condition| parts_mut(&mut condition.expression));
+    let replaced = conditions.zip(is_changed).filter(|(_, is_changed)| *is_changed);
+    let replaced = replaced.map(|(condition, _)| condition).try_for_each(|condition| replacing.replace_in(condition));
+    let Replacing { fixed_rows, has_replaced, .. } = replacing;
+    open.fixed_rows = fixed_rows;
+    replaced.map(|()| has_replaced)
+}
+
+/// The columns that a condition says the value of. Of several ones for a column the last one counts.
+/// `findConstInWhere`.
+fn definitions_in(
+    conditions: &[&BoundExpression],
+    excluded: Excluded,
+    known_rows: &KnownRows,
+) -> BTreeMap<BoundColumn, Definition> {
+    let mut definitions = BTreeMap::new();
+    for (condition, expression) in conditions.iter().enumerate().rev() {
+        let BoundExpressionKind::Comparison(comparison) = &expression.kind else { continue };
+        if excluded.has(expression) || comparison.operator != Comparison::Equal {
+            continue;
+        }
+        // The value could compare by a collation that another condition does not have.
+        let is_binary = comparison.rules.first().is_some_and(|rule| is_binary(&rule.collation.name));
+        if !is_binary {
+            continue;
+        }
+        for (column, value) in [(&comparison.right, &comparison.left), (&comparison.left, &comparison.right)] {
+            let Some(own) = column_with_row(column, known_rows).filter(|_| is_plain_value(value, known_rows)) else {
+                continue;
+            };
+            let affinity = column.affinity.unwrap_or(Affinity::Blob);
+            definitions.entry(own).or_insert_with(|| Definition { condition, affinity, value: value.clone() });
+        }
+    }
+    definitions
+}
+
+/// The column that an expression reads from a row of a source, which a value can take the place of.
+fn column_with_row(expression: &BoundExpression, known_rows: &KnownRows) -> Option<BoundColumn> {
+    let BoundExpressionKind::Column(column) = &expression.kind else { return None };
+    let RowReference::Source(source) = column.row else { return None };
+    (!known_rows.is_fixed(expression) && !known_rows.is_computed(source)).then_some(*column)
+}
+
+/// Whether a value may take the place of a column that it equals. `constInsert`.
+fn is_plain_value(value: &BoundExpression, known_rows: &KnownRows) -> bool {
+    known_rows.is_constant(value)
+        // One with an affinity compares another way than the column does.
+        && value.affinity.is_none()
+        && !known_rows.is_column_without_affinity(value)
+        // A column never has a subtype.
+        && !known_rows.can_give_subtype(value)
+}
+
+/// The parts of a condition that hold together, as `filter_parts` gives them, each to be changed where it stands.
+fn parts_mut(condition: &mut BoundExpression) -> Vec<&mut BoundExpression> {
+    let mut parts = Vec::new();
+    let mut open = vec![condition];
+    while let Some(part) = open.pop() {
+        if sides_of(part, BinaryOperator::And).is_none() {
+            parts.push(part);
+            continue;
+        }
+        open.extend(part.parts_mut().into_iter().rev().filter_map(|side| match side {
+            TreePartMut::Expression(side) => Some(side),
+            TreePartMut::Query(_) => None,
+        }));
+    }
+    parts
+}
+
+/// One way through the conditions, which puts the values in the place of their columns.
+struct Replacing<'r, 's> {
+    definitions: &'r BTreeMap<BoundColumn, Definition>,
+    excluded: Excluded,
+    fixed_rows: Vec<FixedRow>,
+    /// The columns that are replaced by now, each with the one in its place and the size of its value.
+    columns: BTreeMap<BoundColumn, (BoundColumn, ValueSize)>,
+    has_replaced: bool,
+    rewriting: &'r mut Rewriting<'s>,
+    deepest: &'r mut u32,
+}
+
+impl Replacing<'_, '_> {
+    /// Replaces the columns everywhere in a condition, also in its queries. A column without an affinity gives a number
+    /// where its value is a number, but the text of a number stays one there, so a value takes its place only right in
+    /// a comparison that converts none. `propagateConstantExprRewrite`.
+    fn replace_in(&mut self, condition: &mut BoundExpression) -> Result<(), PlanError> {
+        condition.try_rewrite(|part| {
+            let TreePartMut::Expression(part) = part else { return Ok(WalkStep::Into) };
+            if let BoundExpressionKind::Column(column) = &part.kind {
+                let is_converted = |definition: &Definition| definition.affinity > Affinity::Blob;
+                if self.definitions.get(column).is_some_and(is_converted) {
+                    self.replace(part)?;
+                }
+                return Ok(WalkStep::Into);
+            }
+            let BoundExpressionKind::Comparison(comparison) = &part.kind else { return Ok(WalkStep::Into) };
+            if !COMPARING.contains(&comparison.operator) {
+                return Ok(WalkStep::Into);
+            }
+            let is_text = |side: &BoundExpression| side.affinity == Some(Affinity::Text);
+            let is_replaced = [
+                self.is_listed(&comparison.left) && !is_text(&comparison.right),
+                self.is_listed(&comparison.right) && !is_text(&comparison.left),
+            ];
+            if is_replaced.contains(&true) {
+                for (side, is_replaced) in part.parts_mut().into_iter().zip(is_replaced) {
+                    if let (TreePartMut::Expression(side), true) = (side, is_replaced) {
+                        self.replace(side)?;
+                    }
+                }
+            }
+            Ok(WalkStep::Into)
+        })
+    }
+
+    fn is_listed(&self, expression: &BoundExpression) -> bool {
+        matches!(&expression.kind, BoundExpressionKind::Column(column) if self.definitions.contains_key(column))
+    }
+
+    /// Puts the column that has the value in the place of one that is defined. `propagateConstantExprRewriteOne`.
+    fn replace(&mut self, part: &mut BoundExpression) -> Result<(), PlanError> {
+        if self.excluded.has(part) {
+            return Ok(());
+        }
+        let BoundExpressionKind::Column(column) = &mut part.kind else { return Ok(()) };
+        let Some((fixed, size)) = self.fixed_column(*column)? else { return Ok(()) };
+        // Each one that reads it has the value written anew.
+        if self.rewriting.limits.copies.take_if_left(size.part_count) {
+            *self.deepest = size.levels.max(*self.deepest);
+            self.has_replaced = true;
+            *column = fixed;
+        }
+        Ok(())
+    }
+
+    /// The column that has the value of one, with the size of that, or `None` where the statement would nest too deep.
+    fn fixed_column(&mut self, column: BoundColumn) -> Result<Option<(BoundColumn, ValueSize)>, PlanError> {
+        let spare_levels = self.rewriting.limits.spare_levels;
+        let is_shallow = |(_, size): &(BoundColumn, ValueSize)| size.levels <= spare_levels;
+        if let Some(known) = self.columns.get(&column) {
+            return Ok(Some(*known).filter(is_shallow));
+        }
+        let Some(definition) = self.definitions.get(&column) else { return Ok(None) };
+        let RowReference::Source(source) = column.row else { return Ok(None) };
+        let place = self.row_of(source)?;
+        let known_rows = &mut *self.rewriting.known_rows;
+        let row = self.fixed_rows.get_mut(place).ok_or(PlanErrorKind::Inconsistent)?;
+        let fixed = BoundColumn { row: RowReference::Source(row.row), ..column };
+        let own = row.columns.iter().find(|known| known.field == column.field);
+        // Another condition can say another value later on. The first one stays, which holds as well.
+        let value = own.map_or(&definition.value, |own| &own.value);
+        let size = known_rows.size_of(value, deepest_levels([TreePart::Expression(value)])?);
+        if own.is_none() {
+            let Definition { affinity, value, .. } = definition;
+            row.columns.push(FixedColumn { field: column.field, value: value.clone(), affinity: *affinity });
+            known_rows.take_in_fixed_value(fixed, size);
+        }
+        self.columns.insert(column, (fixed, size));
+        Ok(Some((fixed, size)).filter(is_shallow))
+    }
+
+    /// The place of the row that has the values for the columns of a source.
+    fn row_of(&mut self, source: SourceId) -> Result<usize, PlanError> {
+        if let Some(place) = self.fixed_rows.iter().position(|row| row.original == source) {
+            return Ok(place);
+        }
+        let row = self.rewriting.numbering.next_source()?;
+        self.rewriting.known_rows.take_in_fixed(row, source);
+        self.fixed_rows.push(FixedRow { row, original: source, columns: Vec::new() });
+        Ok(self.fixed_rows.len() - 1)
+    }
+}

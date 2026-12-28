@@ -1,9 +1,10 @@
-import { createPlannerCases, withoutPlans } from './sessions.mjs';
+import { createPlannerCases } from './sessions.mjs';
 import { conflictActions, COUNTERS } from './sql-parts.mjs';
 
 // Topics of changes written by hand, each { name, setup, statements }, with the rows of the tables compared behind each
 // change. tables names them, t alone where it is left out. columns, or shown by the name of a table, says what is read
-// of one. isPlanLeftOut is whether the plans are not compared, for a topic that shows changes().
+// of one. isPlanLeftOut is whether the plans are not compared, for a topic that shows changes(), and toComparedPlan
+// gives what of them is, as compareStatement has it.
 
 // Each conflict clause of an INSERT or an UPDATE, and none.
 export const clauses = ['', ...conflictActions.map((action) => ` OR ${action}`)];
@@ -63,9 +64,11 @@ const showTables = (topic) =>
 
 export const createChangeCases = (topics) =>
 {
-  return createPlannerCases(topics.map((topic) => ({
-    name: topic.name,
-    setup: topic.setup,
-    statements: topic.isPlanLeftOut ? withoutPlans(showTables(topic)) : showTables(topic),
-  })));
+  return createPlannerCases(topics.map((topic) =>
+  {
+    const { name, setup, isPlanLeftOut, toComparedPlan } = topic;
+    const statements = showTables(topic).map((sql) => ({ sql, isPlanLeftOut, toComparedPlan }));
+
+    return { name, setup, statements };
+  }));
 };
