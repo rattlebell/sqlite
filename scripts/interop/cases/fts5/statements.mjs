@@ -1,4 +1,4 @@
-import { createCommandWriter } from '../../fts5/commands.mjs';
+import { createCommandWriter, putVirtualTable } from '../../fts5/commands.mjs';
 import { compareSearches } from '../../fts5/sessions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
@@ -22,8 +22,6 @@ const plainTable = ['CREATE VIRTUAL TABLE ft USING fts5(a, b, c)', `INSERT INTO 
 // A pattern above the limit of SQLite, which fails with the first row that it is held against.
 const failingPattern = `a LIKE '${'x'.repeat(50001)}'`;
 
-const makeVirtual = (table) => [`DROP TABLE ${table}`, `CREATE VIRTUAL TABLE ${table} USING fts5(k, v)`];
-
 // The same rows in a table that stands last in the schema.
 const makeLast = (table) => [
   ...[`ALTER TABLE ${table} RENAME TO aside`, `CREATE TABLE ${table}(id INTEGER PRIMARY KEY, block BLOB)`],
@@ -32,13 +30,14 @@ const makeLast = (table) => [
 
 // Tables that get the part of their name before the underscore, which gives a shadow table the name that they had.
 const shortenedTables = [
-  { table: 'a_content', damage: makeVirtual('a_content_content') },
-  { table: 'b_docsize', columns: "x, content=''", damage: makeVirtual('b_docsize_docsize') },
-  { table: 'c_idx', damage: makeVirtual('c_idx_idx') },
-  { table: 'd_data', damage: makeVirtual('d_data_data') },
-  { table: 'e_config', damage: makeVirtual('e_config_config') },
+  { table: 'a_content', damage: putVirtualTable('a_content_content', 'fts5(k, v)') },
+  { table: 'b_docsize', columns: "x, content=''", damage: putVirtualTable('b_docsize_docsize', 'fts5(k, v)') },
+  { table: 'c_idx', damage: putVirtualTable('c_idx_idx', 'fts5(k, v)') },
+  { table: 'd_data', damage: putVirtualTable('d_data_data', 'fts5(k, v)') },
+  { table: 'e_config', damage: putVirtualTable('e_config_config', 'fts5(k, v)') },
   ...['f_idx', 'g_content', 'h_data'].map((table) => ({ table: table })),
   { table: 'i_idx', damage: makeLast('i_idx_data') },
+  { table: 'j_content_content', damage: putVirtualTable('j_content_content_content', 'fts5(k, v)') },
 ];
 
 const topics = [
