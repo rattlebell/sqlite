@@ -10,8 +10,8 @@ import { createTopicCases } from '../../topics.mjs';
 // What the authorizer of a connection hears of while statements run one behind the other, in the order of sqlite3: of
 // each access once, whatever the engine reads for itself before, and of the statements that a virtual table runs. The
 // cases of statements.mjs hold the accesses of one statement alone, but for many more of them. What a topic names as
-// unasked sqlite3 alone hears, as the README of the package says, and what it names as ignored is the one access that
-// both authorizers ignore.
+// unasked sqlite3 alone hears, as the README of the package says, and what it names as ignored or denied is the one
+// access that both authorizers ignore or deny.
 
 // How SQLite loads the statistics that an ANALYZE wrote.
 const loadedStatisticsPattern = /^READ 'sqlite_stat1' '(?:idx|stat)' /u;
@@ -79,10 +79,71 @@ const buildIgnoredChangeTopics = (column, tablesByKeys, changes) =>
     ignored: `UPDATE 'p' '${column}' 'main' NULL`,
   }));
 
+// An INSERT with a fault asks for the parent columns of its keys, and for no column of a child.
+const deniedKeyTopics = Object.entries({
+  'the parent of a key': "READ 'p' 'a' 'main' NULL",
+  'the child of a key': "READ 'child' 'a' 'main' NULL",
+}).map(([column, denied]) => ({
+  name: `a denied read of ${column} behind a fault`,
+  setup: [
+    'CREATE TABLE p(a PRIMARY KEY)',
+    'CREATE TABLE t(a REFERENCES p, b UNIQUE, c DEFAULT (nosuch()))',
+    'CREATE TABLE child(a REFERENCES t(b))',
+  ],
+  statements: [
+    'PRAGMA foreign_keys = ON',
+    'INSERT INTO t VALUES (NULL, 1, 2), (NULL, 2, 3)',
+    'INSERT INTO t(a) VALUES (1)',
+    'INSERT OR REPLACE INTO t(a) VALUES (1)',
+    "INSERT INTO t VALUES (1, 2, ('x' COLLATE nosuch) = 'y')",
+    'INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (b) DO UPDATE SET c = nosuch',
+    'INSERT INTO t VALUES (1, 2, 3), (4, 5, 6) ON CONFLICT (b) DO UPDATE SET b = 7 WHERE nosuch',
+    'INSERT OR REPLACE INTO t VALUES (1, 2, 3) ON CONFLICT (b) DO UPDATE SET c = nosuch',
+    "UPDATE t SET a = 1, b = 2, c = ('x' COLLATE nosuch) = 'y'",
+  ],
+  denied: denied,
+}));
+
 const topics = [
   ...['id', 'ROWID'].flatMap((column) =>
     buildIgnoredChangeTopics(column, keysAroundRowid, [...changesOfPrimaryKey, ...changesOfRowid])),
   ...buildIgnoredChangeTopics('id', keysWithoutRowid, changesOfPrimaryKey),
+  ...deniedKeyTopics,
+  {
+    name: 'an ignored query of an INSERT',
+    setup: [
+      'CREATE TABLE t(a, b UNIQUE, c DEFAULT (nosuch()))',
+      'INSERT INTO t VALUES (1, 2, 3)',
+      'CREATE TABLE u(a, b, c)',
+      'INSERT INTO u VALUES (4, 5, 6)',
+      'CREATE TABLE child(a REFERENCES t(c), b NOT NULL ON CONFLICT REPLACE DEFAULT (nosuch()) REFERENCES missing)',
+      'CREATE VIEW v AS SELECT a FROM u',
+      'CREATE TRIGGER i INSTEAD OF INSERT ON v BEGIN INSERT INTO u(b) VALUES (new.a); END',
+    ],
+    statements: [
+      'PRAGMA foreign_keys = ON',
+      'INSERT INTO t SELECT 1, 2, 3',
+      'INSERT INTO t(rowid, a) SELECT 1, 2 WHERE 1 ON CONFLICT (rowid) DO UPDATE SET (b, c) = (SELECT 5, 6)',
+      'INSERT INTO t(a) SELECT 1 WHERE 1 ON CONFLICT (nosuch) DO UPDATE SET nosuch = 1',
+      'INSERT INTO t(a, b) SELECT 1',
+      'INSERT INTO t(a) SELECT 1 RETURNING nosuch',
+      'INSERT INTO t(nosuch) SELECT 1',
+      'REPLACE INTO t SELECT 1, 2, 3',
+      'INSERT INTO child SELECT 1, 2 UNION SELECT 3, 4',
+      'INSERT INTO v SELECT 1',
+    ],
+    ignored: 'SELECT NULL NULL NULL NULL',
+  },
+  {
+    name: 'an ignored query of an INSERT in a trigger',
+    setup: [
+      'CREATE TABLE t(a, b DEFAULT (nosuch()))',
+      'CREATE TABLE log(a, b)',
+      'CREATE TRIGGER r AFTER INSERT ON log BEGIN INSERT INTO t SELECT 1; UPDATE log SET b = changes(); END',
+    ],
+    statements: ['INSERT INTO log(a) VALUES (1)', 'INSERT INTO log(a) SELECT 1'],
+    ignored: "SELECT NULL NULL NULL 'r'",
+  },
   {
     name: 'an ignored query that gives columns their values',
     setup: [
@@ -272,12 +333,16 @@ const sortAccesses = (accesses, unasked) =>
 
 // The package can ask more for the tables that a module keeps for itself: SQLite prepares the statements over them once
 // for a connection, and reads the node of an R*Tree without one.
-const compareAccesses = async (session, statement, { unasked, ignored = '' }) =>
+const compareAccesses = async (session, statement, { unasked, ignored = '', denied = '' }) =>
 {
   const encoded = encodeStatement(statement);
-  const sqliteAnswer = await askSqlite(session, addAccesses(buildRunQuestion(encoded), ignored));
-  const operands = [encoded, encodeStatement(ignored)].map(statementToHex).join(' ');
-  const packageAnswer = await askForValue(session.packageProgram, `heard ${operands}`);
+  const question = addAccesses(buildRunQuestion(encoded), { ignored: ignored, denied: denied });
+  const sqliteAnswer = await askSqlite(session, question);
+  const answers = Object.entries({ ignore: ignored, deny: denied })
+    .filter(([, access]) => access !== '')
+    .map(([answer, access]) => ` ${answer}:${statementToHex(encodeStatement(access))}`);
+  const command = `heard ${statementToHex(encoded)}${answers.join('')}`;
+  const packageAnswer = await askForValue(session.packageProgram, command);
   const [accesses, ...ran] = packageAnswer.split(' ');
   const { failure } = parseRunAnswer(ran);
   const [heard, asked] = [

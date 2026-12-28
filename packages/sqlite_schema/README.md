@@ -345,8 +345,11 @@ and `ModuleCall` hold the handle of a virtual table, and so a module. `CheckedRe
   replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. So of two programs with a
   fault the first one counts, behind every fault of the statement itself. Only a fault in RETURNING or in the update of
   an upsert waits for the programs that are written before it.
-- **A step of a trigger can be nothing.** `BoundStep::Nothing` is an INSERT that the authorizer leaves out. It writes no
-  row, and `changes()` is 0 behind it, as behind any other statement of a trigger that changes nothing.
+- **An INSERT can be nothing.** `BoundStatement::Nothing` and, for the step of a trigger, `BoundStep::Nothing` stand for
+  one that the authorizer ignores, or whose query it ignores. It writes no row. Behind the step `changes()` is 0, as
+  behind any other statement of a trigger that changes nothing. Behind the statement it is 0 where SQLite had begun to
+  write, which is so for the ignored query and shows in `PreparedStatement::databases`: one of them is written then. An
+  INSERT that is ignored itself writes none and leaves the count as it was.
 - **Programs of rows can repeat.** A trigger that sets itself off is one entry of `PreparedStatement::row_programs`. The
   depth is counted when it runs, against `SchemaSettings::trigger_depth`. Only a chain of triggers that is too deep
   without any repeating is refused here.
@@ -462,14 +465,15 @@ limit. Beside them:
   A fault in what SQLite computes away, such as behind `0 AND`, can count here and not there, or the other way round.
   A statement that changes rows ends with a fault in its names or against its rules first, then with a foreign key that
   cannot be bound, then with what SQLite finds only as it writes the statement, and last with a fault of the programs that
-  its rows set off. In an UPDATE with a FROM clause, three things go before a fault in FROM, in a value, or in WHERE, as
-  in SQLite: `table.*` in RETURNING, a foreign key that cannot be bound, also one of a row that REPLACE removes, and a
-  DEFAULT that REPLACE needs and that cannot be computed. SQLite decides by the order in which it writes code, so it can
-  report the other one: it writes a constant row value last, as in `WHERE (1, 2)`, and of two faults that it finds as it
-  writes the query of an UPDATE with a FROM clause it reports the last one. Behind a fault in that query it also reports
-  what a CHECK, an index, or a generated column of the target gets wrong, which is left to the planner here. In constant
-  rows of VALUES the first wrong row goes before any other fault here, and in SQLite too where a value or a call in it is
-  wrong. A constant operand SQLite writes last there as well: `INSERT INTO absent VALUES (1), (1 + (1, 2))` is
+  its rows set off. Any fault in an ON CONFLICT clause gives way to a foreign key that cannot be bound, as in SQLite. In
+  an UPDATE with a FROM clause, three things go before a fault in FROM, in a value, or in WHERE, as in SQLite: `table.*`
+  in RETURNING, a foreign key that cannot be bound, also one of a row that REPLACE removes, and a DEFAULT that REPLACE
+  needs and that cannot be computed. SQLite decides by the order in which it writes code, so it can report the other
+  one: it writes a constant row value last, as in `WHERE (1, 2)`, and of two faults that it finds as it writes the query
+  of an UPDATE with a FROM clause it reports the last one. Behind a fault in that query it also reports what a CHECK, an
+  index, or a generated column of the target gets wrong, which is left to the planner here. In constant rows of VALUES
+  the first wrong row goes before any other fault here, and in SQLite too where a value or a call in it is wrong. A
+  constant operand SQLite writes last there as well: `INSERT INTO absent VALUES (1), (1 + (1, 2))` is
   `row value misused` here and `no such table: absent` there. In a statement of tens of thousands of sources with another
   fault, either side can say `too many CTEs` where the other one names that fault, since SQLite counts the sources, with
   those of the views, before it looks at any name. Behind a fault in the recursive part of a common table SQLite looks
@@ -546,20 +550,24 @@ limit. Beside them:
   as in `1 OR (SELECT …)` and in the ORDER BY of a single row, nor for the functions in a constant row of VALUES behind
   the first one. It also asks for the functions in the DEFAULT of a column that a statement reads, which reading never
   calls; here they are asked for where a statement computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check`
-  with the rest, and SQLite only as the statement runs. Behind a fault in an ON CONFLICT clause nobody is asked for more
-  than the programs that are written before it, where SQLite goes on asking for the foreign keys and the programs behind
-  it. For a column that the USING of a FULL JOIN shares, each table is asked for in its own database, where SQLite names
-  the database of the last one for all of them, and asks for none where that is a query. An alias in WHERE asks once
-  more for the column of a table that it stands for, as in SQLite, but not for that of a query beside a table, as in
+  with the rest, and SQLite only as the statement runs. Once an INSERT has a fault, nobody is asked here for what the
+  programs do that SQLite writes behind it. SQLite asks, but no answer changes the refusal or its message. For a column
+  that the USING of a FULL JOIN shares, each table is asked for in its own database, where SQLite names the database of
+  the last one for all of them, and asks for none where that is a query. An alias in WHERE asks once more for the column
+  of a table that it stands for, as in SQLite, but not for that of a query beside a table, as in
   `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
 - **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
   asks as well, and gives the value all the same.
 - **A query behind FROM that the authorizer ignores** gives no row. SQLite makes many of these one with the query around
   them and forgets the answer then, so `SELECT a FROM v` gives every row there where the query of the view `v` is
   ignored.
-- **A name that is not there, in a query that the authorizer ignores**, refuses the statement. SQLite looks at nothing
-  of a whole SELECT that is ignored, nor of the query that an UPDATE with a FROM clause has, so it takes
-  `SELECT nosuch FROM t` and `UPDATE t SET b = nosuch FROM u`. Neither has a row here or there.
+- **Several constant rows of an INSERT whose query the authorizer ignores** all stay out, like those of any other query
+  that is ignored. In SQLite only the first one does where it has a routine give the rows, so
+  `INSERT INTO t VALUES (1), (2)` inserts the 2 there.
+- **A name that is not there, in a query that the authorizer ignores**, refuses the statement, and the columns of the
+  query are asked for all the same. SQLite looks at nothing of a whole SELECT that is ignored, nor of the query that an
+  UPDATE with a FROM clause has, so it takes `SELECT nosuch FROM t` and `UPDATE t SET b = nosuch FROM u`. Neither has a
+  row here or there.
 - **The rowid of a virtual table whose UPDATE the authorizer ignores** stays as it is, like that of any other table.
   SQLite changes it all the same.
 - **A compound that a COLLATE orders, in a trigger, within ON, and behind WINDOW**, is ordered outside as anywhere else,
