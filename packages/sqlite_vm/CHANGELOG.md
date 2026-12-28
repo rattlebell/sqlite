@@ -179,6 +179,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `HostStatement::run_to_end` runs a statement to its end and answers its rows, and `HostStatement::column_count` and
     `Program::column_count` tell how many columns they have. `Row::to_values` copies one.
   - `VmError::LockedVirtualTable` is `SQLITE_LOCKED_VTAB`, for a virtual table that takes no change under a scan.
+- sort within the statement of a virtual table (#47)
 - store a real as an integer and fail by damage (#51)
   - `Instruction::StoreAsInteger` lets a record without affinities hold a real as the integer it stands for, as SQLite
     does with a column of the type REAL in RETURNING.
@@ -301,6 +302,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     an `UPDATE sqlite_schema`.
 - tell the attached databases from those that every connection has (#99)
   - `DatabaseId::is_attached` answers it.
+- tell a planner what functions over windows need (#109)
+  - `Instruction::ResetAccumulator` has an accumulator begin anew without asking for its value, for a frame that is
+    computed from its first row again.
 
 ### Fixes
 
@@ -318,6 +322,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::DropTree` and `Instruction::RequireNoOther` pass over a running statement that names no database and no
     virtual table and has no `Instruction::Transaction`, such as a `VALUES (1), (2)` that stands on its first row. It was
     `VmError::Locked`.
+- follow the jumps of a program to tell whether it changes one row (#62)
 - check the rows of a database against its schema (#72)
   - `Instruction::Column` reads a value that stands before a damaged overflow page. It was an error of the code
     `SQLITE_CORRUPT`.

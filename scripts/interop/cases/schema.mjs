@@ -27,6 +27,7 @@ const MOST_OTHER_FAULTS = 0.015;
 
 // The module of the test program does not look at the tables behind its own.
 const moduleFaultPattern = /vtable constructor failed: |invalid fts5 file format /u;
+const missingCollationPattern = /^no such collation sequence: /u;
 const moduleStatement = 'CREATE VIRTUAL TABLE f USING fts5(a, b)';
 // A row that no statement writes, since sqlite3 creates no table of a module it does not have. Its name is none of the
 // corpus, from which a mutated statement takes the names of its own tables.
@@ -139,14 +140,28 @@ const findAnswerDifferences = (subject, { sqliteAnswer, packageAnswer }, encodin
     : [[subject, ...formatAnswers(sqliteAnswer, packageAnswer)].join('\n')];
 };
 
-const sortRows = (answer) =>
+// Whether a view has a column whose collation is not there. sqlite3 has said so while table_list looked for the
+// columns, and remembers them from then on. The package says it to each pragma, as the README of sqlite_schema has it.
+const isViewLackingCollation = ({ sqliteAnswer, packageAnswer }) =>
 {
-  return answer.isTaken ? { ...answer, rows: answer.rows.toSorted() } : answer;
+  return sqliteAnswer.isTaken && !packageAnswer.isTaken && missingCollationPattern.test(packageAnswer.message);
 };
 
-const pickColumn = (answer, place) =>
+const pickName = (row) =>
 {
-  return answer.isTaken ? answer.rows.map((row) => row.split(',')[place]) : [];
+  return row.split(',')[1];
+};
+
+const sortRowsWithout = (answer, leftOutNames) =>
+{
+  return answer.isTaken
+    ? { ...answer, rows: answer.rows.filter((row) => !leftOutNames.has(pickName(row))).toSorted() }
+    : answer;
+};
+
+const pickNames = (answer) =>
+{
+  return answer.isTaken ? answer.rows.map(pickName) : [];
 };
 
 // Each pragma of each table and each index of a schema both programs read. sqlite3 has the rows of table_list in the
@@ -154,23 +169,32 @@ const pickColumn = (answer, place) =>
 const findPragmaDifferences = async (session, encoding) =>
 {
   const differences = [];
+  const viewsLackingCollation = new Set();
 
   const comparePragma = async (pragma, argument) =>
   {
     const answers = await askForPragma(session, pragma, argument);
-    differences.push(...findAnswerDifferences(`${pragma} ${decodeText(argument, encoding)}`, answers, encoding));
+
+    if (isViewLackingCollation(answers))
+    {
+      viewsLackingCollation.add(argument);
+    }
+    else
+    {
+      differences.push(...findAnswerDifferences(`${pragma} ${decodeText(argument, encoding)}`, answers, encoding));
+    }
 
     return answers.sqliteAnswer;
   };
 
   const listed = await askForPragma(session, 'table_list', 'null');
 
-  for (const table of pickColumn(listed.sqliteAnswer, 1))
+  for (const table of pickNames(listed.sqliteAnswer))
   {
     await comparePragma('table_xinfo', table);
     await comparePragma('foreign_key_list', table);
     await comparePragma('index_xinfo', table);
-    const indexes = pickColumn(await comparePragma('index_list', table), 1);
+    const indexes = pickNames(await comparePragma('index_list', table));
 
     for (const index of indexes)
     {
@@ -179,7 +203,10 @@ const findPragmaDifferences = async (session, encoding) =>
   }
 
   const { sqliteAnswer, packageAnswer } = await askForPragma(session, 'table_list', 'null');
-  const sorted = { sqliteAnswer: sortRows(sqliteAnswer), packageAnswer: sortRows(packageAnswer) };
+  const sorted = {
+    sqliteAnswer: sortRowsWithout(sqliteAnswer, viewsLackingCollation),
+    packageAnswer: sortRowsWithout(packageAnswer, viewsLackingCollation),
+  };
 
   return [...differences, ...findAnswerDifferences('table_list', sorted, encoding)];
 };

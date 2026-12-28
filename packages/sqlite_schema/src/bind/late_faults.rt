@@ -1,0 +1,270 @@
+#![dialect(Rust)]
+
+//! Which fault of a query counts among those that SQLite finds only once it writes the program: the order in which
+//! `sqlite3Select` goes through its clauses, and `multiSelect` through the queries of a compound. SQLite shows the last
+//! fault it comes by. Behind the first one it writes next to nothing, but it still asks for the collations that it
+//! compares rows by, so what it asks for last goes before everything else.
+
+use rattlebell__sqlite_syntax::CompoundOperator;
+use rattlebell__sqlite_vm::Comparison;
+
+use crate::bind::query::{BoundPart, ExpandedSelect, QueryReader, SelectPlace};
+use crate::binder::{Binder, LateFault, Scope};
+use crate::bound::expression::{BoundCollation, BoundExpression, BoundExpressionKind};
+use crate::bound::query::{
+    limit_to_one, merges_queries, BoundCore, BoundLimit, BoundSource, BoundSourceKind, OrderedValue, ResultOrder,
+};
+use crate::definition::table::ColumnIndex;
+use crate::error::SchemaError;
+use crate::walk::declared_collation;
+
+/// The late fault of each clause of one query, until it is known whether the query has windows.
+#[derive(Default)]
+pub(crate) struct ClauseFaults {
+    pub(crate) sources: Option<LateFault>,
+    pub(crate) results: Option<LateFault>,
+    pub(crate) having: Option<LateFault>,
+    /// Of WHERE, the conditions of the joins, and the arguments of the sources.
+    pub(crate) conditions: Option<LateFault>,
+    /// A collation that ORDER BY compares by.
+    pub(crate) order_keys: Option<LateFault>,
+    /// What is wrong with the values of ORDER BY.
+    pub(crate) order: Option<LateFault>,
+    /// A collation that GROUP BY compares by.
+    pub(crate) group_keys: Option<LateFault>,
+    /// What is wrong with the values of GROUP BY.
+    pub(crate) groups: Option<LateFault>,
+    /// A window function that GROUP BY takes from the results.
+    pub(crate) misused_window: Option<LateFault>,
+}
+
+/// What a query is made of, as far as the order of its faults depends on it.
+#[derive(Clone, Copy)]
+pub(crate) struct QueryForm<'q> {
+    pub(crate) sources: &'q [BoundSource],
+    /// The condition of WHERE.
+    pub(crate) filter: Option<&'q BoundExpression>,
+    pub(crate) is_distinct: bool,
+    pub(crate) is_aggregate: bool,
+}
+
+impl QueryForm<'_> {
+    /// Whether SQLite takes the queries behind FROM into this one, so that their conditions stand before its own. It
+    /// takes one with a LIMIT only where nothing here changes which rows there are. This goes by the clauses alone, and
+    /// not by all that `flattenSubquery` in `select.c` looks at.
+    fn takes_sources_in(&self) -> bool {
+        let takes_limit =
+            self.sources.len() == 1 && self.filter.is_none() && !self.is_distinct && !self.is_aggregate;
+        self.sources.iter().all(|source| match &source.kind {
+            BoundSourceKind::Query { query, .. } => match &query.first {
+                BoundCore::Query(first) => {
+                    let has_limit = query.limit.is_some();
+                    let is_plain = query.compounds.is_empty() && !first.is_distinct && !first.is_aggregate;
+                    is_plain && !first.sources.is_empty() && (takes_limit || !has_limit)
+                }
+                BoundCore::Values { .. } => false,
+            },
+            _ => true,
+        })
+    }
+
+    /// What is wrong with the collation of a condition that SQLite asks for as it looks for an index, and so before it
+    /// writes any condition: that of a comparison with a column on its right, which it turns around. It starts at the
+    /// last condition, so the first one that has a fault counts. Those of an `EXISTS (SELECT …)` that it makes a join
+    /// of stand behind all others. `exprAnalyze` in `whereexpr.c`.
+    fn find_turned_fault(&self) -> Option<SchemaError> {
+        let conditions = self.filter.into_iter().chain(self.sources.iter().flat_map(|source| &source.conditions));
+        let filters = self.filter.into_iter().flat_map(|filter| filter.conjuncts());
+        let joined = filters.filter_map(condition_of_joined);
+        conditions.chain(joined).flat_map(|condition| condition.conjuncts()).find_map(|conjunct| {
+            let BoundExpressionKind::Comparison(comparison) = &conjunct.without_marks().kind else { return None };
+            let is_turned = !matches!(comparison.operator, Comparison::NotEqual | Comparison::IsNot)
+                && matches!(comparison.right.without_marks().kind, BoundExpressionKind::Column(_));
+            comparison.rules.first().filter(|_| is_turned)?.collation.require().err()
+        })
+    }
+}
+
+/// The condition of the query behind EXISTS, where SQLite makes a join of it. `existsToJoin` in `select.c`.
+fn condition_of_joined(conjunct: &BoundExpression) -> Option<&BoundExpression> {
+    let BoundExpressionKind::Exists(subquery) = &conjunct.kind else { return None };
+    let BoundCore::Query(query) = &subquery.query.first else { return None };
+    let is_table = match &query.sources[..] {
+        [source] => !matches!(source.kind, BoundSourceKind::Query { .. }),
+        _ => false,
+    };
+    let is_plain = subquery.query.compounds.is_empty() && subquery.query.limit.is_none() && !query.is_aggregate;
+    query.filter.as_ref().filter(|_| is_table && is_plain)
+}
+
+impl<'a> Binder<'a> {
+    /// Notes the first fault among those of the clauses of the innermost query, whose names are all bound, takes them
+    /// out, and gives whether SQLite comes by it before it computes the LIMIT.
+    ///
+    /// Each fault goes behind those before it in one of two lists, which follow `sqlite3Select` in `select.c`. SQLite
+    /// computes the windows of a query over the rows of another one, which it makes of the operands of the calls, the
+    /// sources, WHERE, GROUP BY, and HAVING, and which it writes before anything that reads the windows.
+    /// `sqlite3WindowRewrite` in `window.c`.
+    #[inline(never)]
+    pub(crate) fn note_clause_faults(&mut self, faults: &mut ClauseFaults, form: QueryForm<'_>) -> bool {
+        let ClauseFaults {
+            sources,
+            results,
+            having,
+            conditions,
+            order_keys,
+            order,
+            group_keys,
+            groups,
+            misused_window,
+        } = std::mem::take(faults);
+        let ((), distinct) = self.bind_apart(|binder| {
+            if form.is_distinct {
+                binder.require_result_collations();
+            }
+        });
+        let turned = form.find_turned_fault().and_then(|fault| self.as_late_fault(fault));
+        let (taken_in, sources) = if form.takes_sources_in() { (sources, None) } else { (None, sources) };
+        if self.scopes.last().is_some_and(|scope| scope.has_window) {
+            let below = self.scopes.last_mut().and_then(Scope::take_fault_below_windows);
+            let operands = below.and_then(|fault| self.as_late_fault(*fault));
+            for fault in [misused_window, distinct, order_keys, operands] {
+                self.note_before_results(fault);
+            }
+            // What is in an operand of a call counts here, and all else only behind the query below the windows.
+            self.note_behind(results);
+            self.note_behind(order);
+            for fault in [taken_in, turned, group_keys, sources, conditions, groups, having] {
+                self.note_before_results(fault);
+            }
+            return self.fails_before_results();
+        }
+        for fault in [taken_in, turned, group_keys, distinct, order_keys, sources] {
+            self.note_before_results(fault);
+        }
+        let fails_before_limit = self.has_late_fault();
+        self.note_before_results(conditions);
+        self.note_before_results(groups);
+        // What is in an operand of an aggregate goes before HAVING, and all else behind it.
+        self.note_behind(results);
+        self.note_behind(order);
+        self.note_before_results(having);
+        fails_before_limit
+    }
+
+    /// DISTINCT compares each result by its collation, which has to be there.
+    fn require_result_collations(&mut self) {
+        let results = self.scopes.last().map_or(&[][..], |scope| &scope.results);
+        let collations: Vec<_> = results.iter().map(|result| result.expression.collation.clone()).collect();
+        for collation in &collations {
+            self.compared_collation(collation.as_ref());
+        }
+    }
+
+    /// Puts what is wrong with the clauses behind a whole query where it counts among the faults of its queries, which
+    /// are noted already. `keys` is a collation of the ORDER BY of a compound, and the fault beside the LIMIT is that
+    /// of LIMIT and OFFSET.
+    pub(crate) fn note_faults_behind_queries(
+        &mut self,
+        expanded: &ExpandedSelect<'a>,
+        place: SelectPlace,
+        (parts, order_by): (&[BoundPart], &[ResultOrder]),
+        keys: Option<LateFault>,
+        (limit, limit_fault): (Option<&BoundLimit>, Option<Box<SchemaError>>),
+    ) {
+        // Behind EXISTS nobody needs the order, and SQLite drops it.
+        let (order_by, keys) = if place.reader == QueryReader::Exists { (&[][..], None) } else { (order_by, keys) };
+        let is_recursive = expanded.recursion.is_some();
+        let operators: Vec<CompoundOperator> = expanded.operators().collect();
+        let one_row = place.reader.needs_one_row().then(|| limit_to_one(limit));
+        let is_merged = !is_recursive && merges_queries(&operators, !order_by.is_empty(), one_row.as_ref().or(limit));
+        if let Some(fault) = limit_fault {
+            // SQLite computes the limit before it writes a query that it merges, and within the first one otherwise.
+            let is_within_first = !is_merged && !is_recursive;
+            let is_behind = is_within_first && parts.first().is_some_and(|first| first.fails_before_limit);
+            if place.is_wrapped || is_behind {
+                self.note_late_fault(*fault);
+            } else {
+                self.note_fault_ahead(*fault);
+            }
+        }
+        let columns = (0..parts.first().map_or(0, |first| first.descriptions.len())).map(ColumnIndex::new);
+        if place.is_wrapped {
+            // The clauses belong to the query around it.
+            self.require_merged_columns(parts, columns);
+            self.note_ahead(keys);
+        } else if is_recursive {
+            self.require_merged_terms(expanded, parts, order_by);
+            // UNION keeps every row that it gave, and compares it by all columns.
+            if operators.last() == Some(&CompoundOperator::Union) {
+                self.require_merged_columns(parts, columns);
+            }
+        } else if is_merged {
+            self.require_merged_terms(expanded, parts, order_by);
+            if expanded.compares_rows() {
+                let is_named = |column: &ColumnIndex| {
+                    order_by.iter().any(|term| match &term.value {
+                        OrderedValue::Result { column: named, .. } => named == column,
+                        OrderedValue::Expression { .. } => false,
+                    })
+                };
+                self.require_merged_columns(parts, columns.filter(|column| !is_named(column)));
+            }
+        }
+    }
+
+    /// Notes the collations that are missing for the first queries of a common table that reads itself, which SQLite
+    /// writes as a compound of their own.
+    pub(crate) fn note_setup_faults(&mut self, expanded: &ExpandedSelect<'a>, parts: &[BoundPart]) {
+        let mut operators = expanded.operators().take(parts.len().saturating_sub(1));
+        if operators.any(|operator| operator != CompoundOperator::UnionAll) {
+            let column_count = parts.first().map_or(0, |first| first.descriptions.len());
+            self.require_merged_columns(parts, (0..column_count).map(ColumnIndex::new));
+        }
+    }
+
+    /// The collations of the terms that order a compound, each of which is a column of it.
+    /// `multiSelectByMergeKeyInfo` in `select.c`.
+    fn require_merged_terms(
+        &mut self,
+        expanded: &ExpandedSelect<'a>,
+        parts: &[BoundPart],
+        order_by: &[ResultOrder],
+    ) {
+        for (term, order) in expanded.order_by.iter().zip(order_by) {
+            match (declared_collation(&term.expression), &order.value) {
+                (Some(name), _) => {
+                    let collation = self.collation(name);
+                    self.require_merged(&collation);
+                }
+                (None, OrderedValue::Result { column, .. }) => {
+                    self.require_merged_columns(parts, [*column]);
+                }
+                (None, OrderedValue::Expression { .. }) => {}
+            }
+        }
+    }
+
+    /// The collations that the queries of a compound give these columns. SQLite looks from the leftmost query on for
+    /// one that is there. `multiSelectCollSeq` in `select.c`.
+    fn require_merged_columns(&mut self, parts: &[BoundPart], columns: impl IntoIterator<Item = ColumnIndex>) {
+        for column in columns {
+            for result in parts.iter().filter_map(|part| part.core.collated_result(column)) {
+                if result.collation.as_ref().is_some_and(|given| self.require_merged(&given.collation)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Notes a collation that is not there before every fault so far, and gives whether it is.
+    fn require_merged(&mut self, collation: &BoundCollation) -> bool {
+        match collation.require() {
+            Ok(_) => true,
+            Err(fault) => {
+                self.note_fault_ahead(fault);
+                false
+            }
+        }
+    }
+}

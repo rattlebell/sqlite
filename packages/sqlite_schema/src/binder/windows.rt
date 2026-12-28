@@ -5,10 +5,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rattlebell__sqlite_functions::FixedFrame;
 use rattlebell__sqlite_syntax::{Expression, Frame, NamedWindow, OrderingTerm, Text, Window};
 
-use crate::bound::expression::BoundWindow;
+use crate::binder::query_copies::CopiedList;
+use crate::bound::expression::BoundExpression;
 use crate::definition::names::{written_name, NameKey};
 use crate::error::query::{QueryFault, WindowPart};
 
@@ -19,15 +19,29 @@ pub(crate) struct NamedWindows<'a> {
     windows: Vec<WindowParts<'a>>,
     /// Of several with one name the last one.
     places: BTreeMap<NameKey, usize>,
-    /// Those that calls named already, by their place and by the frame that the function sets.
-    bound: BTreeMap<(usize, Option<FixedFrame>), Arc<BoundWindow>>,
+    /// Those of their lists that a window was bound with already, each with whether the aliases of the results were in
+    /// reach. A name in it can mean a result then, and a column where they are not.
+    lists: BTreeMap<(WindowListKey, bool), Arc<[BoundExpression]>>,
+    /// What each list keeps for the next call that names its window, wherever it was bound.
+    copied: BTreeMap<WindowListKey, CopiedList>,
+}
+
+/// A list of the window at a place behind WINDOW, also one that it takes from the window it builds on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WindowListKey {
+    PartitionBy(usize),
+    OrderBy(usize),
 }
 
 /// What a window consists of.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WindowParts<'a> {
     pub(crate) partition_by: &'a [Expression],
+    /// Whose PARTITION BY that is, if a window behind WINDOW has it.
+    pub(crate) named_partition: Option<WindowListKey>,
     pub(crate) order_by: &'a [OrderingTerm],
+    /// The same for ORDER BY.
+    pub(crate) named_order: Option<WindowListKey>,
     pub(crate) frame: Option<&'a Frame>,
 }
 
@@ -38,6 +52,7 @@ impl<'a> WindowParts<'a> {
             partition_by: &window.partition_by,
             order_by: &window.order_by,
             frame: window.frame.as_ref(),
+            ..WindowParts::default()
         }
     }
 
@@ -58,23 +73,28 @@ impl<'a> WindowParts<'a> {
         if let Some(part) = overridden {
             return Err(QueryFault::OverriddenWindow { part, window: name });
         }
-        let order_by = if base.order_by.is_empty() { self.order_by } else { base.order_by };
-        Ok(WindowParts { partition_by: base.partition_by, order_by, frame: self.frame })
+        let of_order = if base.order_by.is_empty() { self } else { base };
+        Ok(WindowParts { order_by: of_order.order_by, named_order: of_order.named_order, frame: self.frame, ..base })
     }
 }
 
 impl<'a> NamedWindows<'a> {
     /// Reads the windows from the first one on, which are written in `source`. Each can build on one before it. SQLite
     /// never looks at what the first one builds on.
-    pub(crate) fn read(written: &'a [NamedWindow], source: &[u8]) -> Result<NamedWindows<'a>, QueryFault> {
-        let mut windows = NamedWindows::default();
+    pub(crate) fn read(written: &'a [NamedWindow], source: &[u8]) -> Result<Box<NamedWindows<'a>>, QueryFault> {
+        let mut windows = Box::<NamedWindows>::default();
         for (place, window) in written.iter().enumerate() {
             let parts = WindowParts::of(&window.window);
             let parts = match &window.window.base {
                 Some(base) if place > 0 => parts.on_base(written_name(source, base), &windows)?,
                 _ => parts,
             };
-            windows.windows.push(parts);
+            // SQLite copies what it builds on while it parses, so the lists are its own from then on.
+            windows.windows.push(WindowParts {
+                named_partition: Some(WindowListKey::PartitionBy(place)),
+                named_order: Some(WindowListKey::OrderBy(place)),
+                ..parts
+            });
             windows.places.insert(NameKey::new(&written_name(source, &window.name)), place);
         }
         Ok(windows)
@@ -91,17 +111,32 @@ impl<'a> NamedWindows<'a> {
         self.windows[place]
     }
 
-    /// The window at a place for a function with this frame of its own, once a call named it.
-    pub(crate) fn bound(&self, place: usize, frame: Option<FixedFrame>) -> Option<&Arc<BoundWindow>> {
-        self.bound.get(&(place, frame))
+    /// The terms of a list, once a window with it was bound where the aliases of the results are in reach or are not.
+    pub(crate) fn bound_list(&self, list: WindowListKey, reaches_aliases: bool) -> Option<&Arc<[BoundExpression]>> {
+        self.lists.get(&(list, reaches_aliases))
     }
 
-    pub(crate) fn keep_bound(&mut self, place: usize, frame: Option<FixedFrame>, window: Arc<BoundWindow>) {
-        self.bound.insert((place, frame), window);
+    pub(crate) fn keep_bound_list(&mut self, list: WindowListKey, reaches_aliases: bool, terms: &[BoundExpression]) {
+        self.lists.insert((list, reaches_aliases), terms.into());
     }
 
-    /// Whether a call named the window at a place.
-    pub(crate) fn is_bound(&self, place: usize) -> bool {
-        self.bound.range((place, None)..).next().is_some_and(|((bound, _), _)| *bound == place)
+    /// Takes out what a list keeps for each call, for as long as it is bound.
+    pub(crate) fn take_copied_list(&mut self, list: WindowListKey) -> CopiedList {
+        self.copied.remove(&list).unwrap_or_default()
+    }
+
+    pub(crate) fn keep_copied_list(&mut self, list: WindowListKey, copied: CopiedList) {
+        self.copied.insert(list, copied);
+    }
+
+    /// The windows from the last one on, each only with the lists that no call was bound with.
+    pub(crate) fn unbound_parts(&self) -> Vec<WindowParts<'a>> {
+        let is_bound = |list: Option<WindowListKey>| list.is_some_and(|list| self.copied.contains_key(&list));
+        let unbound = |parts: &WindowParts<'a>| WindowParts {
+            partition_by: if is_bound(parts.named_partition) { &[] } else { parts.partition_by },
+            order_by: if is_bound(parts.named_order) { &[] } else { parts.order_by },
+            ..*parts
+        };
+        self.windows.iter().rev().map(unbound).collect()
     }
 }

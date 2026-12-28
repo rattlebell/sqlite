@@ -23,6 +23,7 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
 
 ### Features
 
+- give the source id and the overloaded function (#37)
 - follow SQLite in calls with OVER and odd names (#55)
   - `FunctionRegistry::find_any` gives the function of a name that SQLite comes to first, whatever numbers of arguments
     it takes, by which SQLite words the message for a call that no function of the name fits.

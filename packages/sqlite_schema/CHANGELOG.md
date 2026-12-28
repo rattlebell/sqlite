@@ -197,6 +197,21 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     statement gives it, and without those that give nothing a value. They held every value that was written. Only beside
     a FROM, for a stored table and for a view, they still do. Those of a virtual table stand in the order of its columns
     there, behind that of the key.
+- tell a planner what functions over windows need (#109)
+  - `BoundQuery` has the fields `ends_values`, whether it is the last row of rows of VALUES that are queries of their
+    own, and `is_copy`, whether SQLite copied it behind an alias. `Numbering::renew` sets that one.
+  - `BoundWindowCall` has the field `is_from_alias`, whether it came into a term of ORDER BY with the alias of a result.
+  - `BoundAggregate` has the field `keeps_asked_subtype` and `OrderedValue::Expression` the fields `expression` and
+    `copied`, for a planner that moves them. `prepare` gives `false` and `None`.
+  - `BoundIn` has the field `set_types`, what the set brings to the comparison for each value of the operand.
+  - The parts of a `BoundWindowCall` come in the order of SQLite: the arguments, the ORDER BY, the PARTITION BY, and the
+    FILTER. The FILTER came before the window, and the PARTITION BY before the ORDER BY.
+  - The queries in a window behind WINDOW keep the `original` of the first use for each call that names the window, also
+    where a name in it means a result in ORDER BY and a column elsewhere. So do its sources, and a common table that is
+    declared in the window has the same `CommonTableId` for each call, with all of their reads in its `use_count`.
+  - The `use_count` of a `BoundCommonTable` has the reads of each window behind WINDOW itself beside those of the calls
+    with it, also those in what the window takes from another one. SQLite looks for the tables in the window once, and
+    copies it for each call.
 
 ### Features
 
@@ -205,6 +220,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     expression is written in the ON of a LEFT, RIGHT, or FULL JOIN.
   - `keeps_left` and `keeps_right` say which rows without a match a join gives, and `last_right` and `may_lack_row`
     which sources of a FROM clause its joins may leave without a row.
+- prepare the SQL that a virtual table runs (#41)
 - list the pragmas that read the schema (#52)
   - `SchemaPragma::ALL` lists them, and each has its `name`.
 - answer what a planner asks of a change and of a folded number (#50)
@@ -257,9 +273,41 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     which gives what an assignment assigns, and `BoundCore::nothing`, a query without a row, are public.
 - tell the fields that find a row (#105)
   - `Table::key_fields` gives the rowid, or the columns of the key of a table WITHOUT ROWID.
+- tell a planner what functions over windows need (#109)
+  - `BoundWindow::is_same` answers whether calls over two windows go through the rows together, as in SQLite.
+  - `BoundExpression::rewrite_outside_queries` rewrites the parts of an expression, but none within its queries.
+  - `BoundFrame::try_map_distances` maps the distances of a frame, that of the start before that of the end.
+  - `BoundQuery::of_sources` builds a query over sources with nothing else in it.
+  - `merges_queries` answers whether SQLite merges the queries of a compound or writes one behind the other.
+    `limit_to_one` gives the LIMIT of a query that is read for one row, and `is_exactly_one` whether a LIMIT is 1.
+  - `BoundCore::collated_result` gives the result by which a query of a compound says how a column compares.
+  - `BoundExpression::literal_integer` gives the integer that an expression is, and `integer_with_literal` the literal
+    in it too.
 
 ### Fixes
 
+- tell a planner what functions over windows need (#109)
+  - Of the faults that SQLite finds only as it writes the queries of a compound, that of the first query is reported. It
+    was that of the last one. A compound that SQLite merges, as for UNION, asks for the collations of its columns before
+    that, and of several that are not there names the last. One behind LIMIT 1 is not merged, so it asks for none. The
+    ORDER BY of a compound behind EXISTS asks for none either, since nobody needs it.
+  - A call with OVER in GROUP BY goes before such a fault in the sources, the results, and the WHERE of its query:
+    `SELECT b = b COLLATE nope, row_number() OVER () FROM t GROUP BY 2` is `misuse of window function row_number()`.
+    An aggregate of a query further out keeps its fault, which goes before that.
+  - Of several faults in the clauses of one query, the one is reported that SQLite shows. A collation that is not there
+    and that rows are found, told apart, or ordered by goes before a fault in LIMIT, and that before those in the
+    aggregates, HAVING, and the results. In a query with windows, DISTINCT and ORDER BY go before the operands of the
+    calls, then WHERE, GROUP BY, the sources, and HAVING, and only then LIMIT.
+  - Of several collations in GROUP BY, in ORDER BY, in the terms of a window, or behind DISTINCT that are not there, the
+    last one is named.
+  - CREATE TABLE AS names a collation of its columns that is not there before one within its query, but behind one that
+    a query behind FROM lacks for its own columns.
+  - A common table that reads itself behind a UNION asks for the collation of every column, also of one that its ORDER
+    BY names. So `SELECT n COLLATE nope FROM k ORDER BY 1 COLLATE binary` is refused there. It was taken.
+  - A compound behind WINDOW that a COLLATE orders sorts its rows outside, as anywhere else. SQLite loses rows there.
+  - A column of a query behind the FROM of a query with windows compares by the type and the collation of the column that
+    it names in a query around it, as in `SELECT (SELECT max(s.b = 'A') OVER () FROM (SELECT o.y AS b) AS s) FROM
+    (SELECT 'a' COLLATE nocase AS y) AS o`. It compared by none, as SQLite does without the window.
 - hold the query of an UPDATE with a FROM clause to the limit on columns (#105)
   - SQLite computes such an UPDATE by a query with the key of the row and a value for each assigned column. Where these
     are more than `Limit::Columns` allows, 2000 by default, the statement is `too many columns in result set`. It was
