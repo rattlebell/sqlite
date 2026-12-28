@@ -14,8 +14,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
-- count a column or a literal alone in a common table of a view as one level against `Limit::ExpressionDepth`, as SQLite
-  does, and so in a window, a FILTER, or the ORDER BY of a call there (#112)
+- count a column, a literal, or a call without arguments alone as one level against `Limit::ExpressionDepth` wherever
+  SQLite does (#112)
+  - In a view or a trigger that holds in a common table, a window, a FILTER, and the ORDER BY of a call, for a SELECT
+    that is a step of a trigger, and behind ON CONFLICT there. `count(*) OVER ()` and `count(*) FILTER (…)` count so
+    everywhere, and so does all that ALTER TABLE reads. A text at the very edge of the limit can be refused by that.
 
 ## 0.2.0
 

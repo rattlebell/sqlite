@@ -167,9 +167,10 @@ What a planner does with a bound statement:
   first one. `read_common_tables` says which common tables the copy reads once more. `next_copy_of` numbers a copy of one
   query. `condition_height` says how many levels the conditions of a query have together, for a planner that puts those
   of two queries into one: that has one level more than the higher one of them. A condition that is one column alone is
-  as high as the result that takes its place, which `result_height` gives, and what SQLite puts around that, and so is
-  such a result; `note_condition_height` and `note_result_height` take the new one. They know the queries that `prepare`
-  bound from a text and their copies, but none with a number of `next_query`.
+  as high as the result that takes its place, which `result_height` gives, with the COLLATE that SQLite puts around it,
+  but behind an outer join the mark around a result has no height, whatever is in it. A result that is one column alone
+  goes by the same rule; `note_condition_height` and `note_result_height` take the new height. They know the queries that
+  `prepare` bound from a text and their copies, but none with a number of `next_query`.
 - `BoundQuery::original` is the number that EXPLAIN QUERY PLAN shows for a query. It is that of another one where SQLite
   makes a copy: of what stands behind an alias, of the lists of a window with a name, and of a common table for each
   time that it is read, but not within a view. `Numbering::renew` keeps it. Rows of VALUES have one too, and
