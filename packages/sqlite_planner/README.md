@@ -326,10 +326,10 @@ changes neither a plan nor an answer.
 
 Two limits of SQLite count once more for what goes up from behind FROM, with its messages: a FROM that would get 200
 sources is refused with `TooManySources`, and conditions that come together to more levels than `Limit::ExpressionDepth`
-with `ExpressionTooDeep`. As in SQLite, 200 sources fit where there is room for them already. Three things at the very edge
-count for less than there, so that a statement can run here that SQLite refuses: a list of sources that SQLite copied, as
-that of a view, has no room left there; a COLLATE around a value that goes up is one more level; and so is a term of
-HAVING that moves to WHERE.
+with `ExpressionTooDeep`, and so is a value that goes up and gets one level too many by the COLLATE around it. As in
+SQLite, 200 sources fit where there is room for them already. Two things at the very edge count for less than there, so
+that a statement can run here that SQLite refuses: a list of sources that SQLite copied, as that of a view, has no room
+left there, and a term of HAVING that moves to WHERE is one more level.
 
 What goes up is copied for each place that reads it, so views over each other can double an expression with each one.
 The copies of a statement have 1,000,000 expressions at most. A query that needs more stays behind FROM, and so does one
