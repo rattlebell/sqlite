@@ -560,6 +560,39 @@ const highConditionsSetup = [
       `CREATE VIEW ${name}${own} AS SELECT a FROM ${name}${below}${name === 'h' ? ' WHERE a < 9' : ''}`)]),
 ];
 
+// A condition that is one column alone is as high as the value that takes its place, also one with a COLLATE around it.
+// Below another source with a condition of 500 levels it has one more for the AND.
+const highValues = [
+  ['SELECT 1 FROM (SELECT ? AS x FROM t) AS s, h500 WHERE s.x', 498],
+  ['SELECT 1 FROM t AS o JOIN (SELECT ? AS x FROM t) AS s ON s.x JOIN h500', 498],
+  ['SELECT 1 FROM t AS o LEFT JOIN (SELECT ? AS x FROM t) AS s, h500 WHERE s.x', 997],
+  ['SELECT 1 FROM (SELECT a + 1 AS x FROM t UNION ALL SELECT ? FROM t) AS s, h500 WHERE s.x', 498],
+  ['SELECT 1 FROM (SELECT ? AS x FROM t UNION ALL SELECT a + 1 FROM t) AS s, h500 WHERE s.x', 498],
+  ['SELECT 1 FROM (SELECT y AS x FROM (SELECT ? AS y FROM t)) AS s, h500 WHERE s.x', 497],
+  ['SELECT 1 FROM (SELECT ? AS x FROM t WHERE x) AS s, h500', 499], ['SELECT x FROM (SELECT ? AS x FROM t)', 998],
+  // The same for a query within an expression, which names the row around it.
+  ['SELECT (SELECT 1 FROM h500 WHERE s.x) FROM (SELECT ? AS x FROM t) AS s', 498],
+  ['SELECT EXISTS (SELECT 1 FROM t AS o JOIN h500 ON s.x) FROM (SELECT ? AS x FROM t) AS s', 498],
+  ['SELECT (SELECT 1 FROM (SELECT 1 FROM h500 WHERE s.x)) FROM (SELECT ? AS x FROM t) AS s', 498],
+  ['SELECT (SELECT 1 FROM t WHERE 0 UNION ALL SELECT 1 FROM h500 WHERE s.x) FROM (SELECT ? AS x FROM t) AS s', 498],
+  ['SELECT (SELECT 1 FROM h500 WHERE s.x AND 1) FROM (SELECT ? AS x FROM t) AS s', 997],
+  // And for one that goes up there, whose result is such a column.
+  ...['SELECT s.x AS y FROM t', 'SELECT z AS y FROM (SELECT s.x AS z FROM t)',
+    'SELECT a + 1 AS y FROM t WHERE 0 UNION ALL SELECT s.x FROM t']
+    .map((query) => [`SELECT (SELECT 1 FROM (${query}) AS q, h500 WHERE q.y) FROM (SELECT ? AS x FROM t) AS s`, 498]),
+  ['SELECT (SELECT 1 FROM (SELECT s.x + 1 AS y FROM t) AS q, h500 WHERE q.y) FROM (SELECT ? AS x FROM t) AS s', 998],
+].flatMap(([query, most]) => [most, most + 1].map((count) => query.replace('?', `a${' + 1'.repeat(count)}`)))
+  .concat(['kept', 'dotted'].flatMap((view) => [498, 499, 500].map((height) =>
+    `SELECT 1 FROM ${view}, h500 AS x, h${height} AS y WHERE ${view}.a`)));
+const highValuesSetup = [
+  'CREATE TABLE t(a INT)',
+  'INSERT INTO t VALUES (1)',
+  'CREATE VIEW kept AS SELECT a FROM t',
+  'CREATE VIEW dotted AS SELECT t.a FROM t',
+  'CREATE VIEW h0 AS SELECT a FROM t',
+  ...above(500, (own, below) => `CREATE VIEW h${own} AS SELECT a FROM h${below} WHERE a`),
+];
+
 // An automatic index holds all columns of a view, by which its entries are ordered then, but of a common table only
 // those that somebody reads.
 const heldColumns = ['kept', '(SELECT DISTINCT a, b, c FROM s)', 'q', 'm', 'r'].flatMap((source) =>
@@ -693,7 +726,7 @@ const behindCompoundsSetup = [
   'CREATE VIEW y AS SELECT a, b FROM p UNION ALL SELECT a, b FROM q',
 ];
 
-export const plannerFlattenedQueryCases =[...createPlannerCases([
+export const plannerFlattenedQueryCases = [...createPlannerCases([
   { name: 'queries that go up', statements: goingUp, setup },
   { name: 'queries that stay behind FROM', statements: staying.map(([, statement]) => statement), setup },
   { name: 'queries that go up without a row', statements: optional, setup },
@@ -724,6 +757,7 @@ export const plannerFlattenedQueryCases =[...createPlannerCases([
   { name: 'compounds that go up into many copies', statements: manyCopies, setup: manySetup },
   { name: 'joins that go up into one of many sources', statements: manySources, setup: manySourcesSetup },
   { name: 'conditions that go up into a high one', statements: highConditions, setup: highConditionsSetup },
+  { name: 'high values in the place of a column alone', statements: highValues, setup: highValuesSetup },
   { name: 'columns of an automatic index over a query', statements: heldColumns, setup: heldColumnsSetup },
 ]), ...createStatementCases('fts5', [
   { name: 'a MATCH over a query that goes up', statements: matches, setup: matchSetup },
