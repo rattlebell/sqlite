@@ -129,10 +129,13 @@ answers.
    CONTRIBUTING.md). A new package already holds the version `0.1.0` with its section, so its first release starts at
    step 3.
 2. Merge the branch to `main` through a pull request titled `release(<name>): <version>`.
-3. Tag the merge on `main` with `<name>-v<version>`, such as `sqlite_vfs-v0.1.0`, and push the tag.
-4. `.github/workflows/publish.yml` runs the check of CI, then, in the environment `release`, checks the tag with
-   `scripts/check-tag.sh`, which refuses a version without its section in the changelog, and runs `bell publish` in
-   the package folder. No token is stored: bell publishes through the trusted publisher of the package.
+3. Wait for the run of CI on `main` for that merge to pass. Then tag the merge with `<name>-v<version>`, such as
+   `sqlite_vfs-v0.1.0`, and push the tag.
+4. `.github/workflows/publish.yml` takes the verdict of that run. For a tag on a commit whose run on `main` has not
+   passed, or is still at work, it runs the whole check of CI itself, about an hour. Then, in the environment
+   `release`, it checks the tag with `scripts/check-tag.sh`, which refuses a version without its section in the
+   changelog, and runs `bell publish` in the package folder. No token is stored: bell publishes through the trusted
+   publisher of the package.
 
 A package publishes after the siblings it depends on, since a publish refuses a dependency with no published version in
 its range: after each one its row in the table above builds on, whatever the order of the rows. Push one release tag at
@@ -145,11 +148,11 @@ each other package.
 
 ## What the owner sets up
 
-Neither exists yet, so a pushed tag publishes nothing.
-
 - On rattlebell.com, once per package: a trusted publisher of the package that names the repository
-  `rattlebell/sqlite`, the workflow `publish.yml`, and the environment `release`.
-- On GitHub, once for the repository: the environment `release`, guarded by a required reviewer.
+  `rattlebell/sqlite`, the workflow `publish.yml`, and the environment `release`, or no environment. Until it stands, a
+  release tag of the package fails at the publish.
+- On GitHub, once for the repository: the environment `release`, guarded by a required reviewer. Without the reviewer a
+  release tag publishes with nobody asked.
 
 ## License
 
