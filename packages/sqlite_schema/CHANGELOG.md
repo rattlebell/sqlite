@@ -27,6 +27,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     rename refused.
   - What a virtual table in the place of a shadow table keeps gets a new name too, so a view over it is in the way of
     the rename, as in SQLite. It was left behind broken.
+  - A new name that the same rename frees is in no way, so a table such as `a_rowid` of an R-tree can become `a`. Whether
+    the name is free in time is up to the module, whose statement fails as it runs.
   - `Modules::find_kept` gives the handle of such a table. By default it asks `declare`. A connection whose `declare`
     fails a statement over a table that it cannot connect answers it by itself.
 - count a column, a literal, or a call without arguments alone as one level against `Limit::ExpressionDepth` wherever
