@@ -1,5 +1,5 @@
 import { buildNumbers } from '../planner/sql-parts.mjs';
-import { createCommandWriter } from './commands.mjs';
+import { createCommandWriter, putVirtualTable } from './commands.mjs';
 
 // Damaged databases after those that SQL writes in fts5corrupt*.test in the sources of SQLite, some of them smaller
 // than there. The dumps of whole files and the random bytes of these tests are not here. A database has a table t that
@@ -87,8 +87,6 @@ const writeIndexLevels = (count) => `INSERT INTO t_data(id, block)
 const structureWith = (hex) => writeBlock(`x'${hex}'`, 'id = 10');
 
 const longWord = `printf('%.*c', 104, 'a')`;
-
-const putVirtualTable = (table, module) => [`DROP TABLE ${table}`, `CREATE VIRTUAL TABLE ${table} USING ${module}`];
 
 const putVirtualTables = (...shadowTables) => shadowTables.flatMap((name) =>
   ['fts5(x)', 'fts5(k, v)'].map((module) => putVirtualTable(`t_${name}`, module)));

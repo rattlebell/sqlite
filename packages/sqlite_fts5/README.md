@@ -94,7 +94,9 @@ derives, since it holds the statement of the machine that calls the function, bo
   emptied, and dropped with the table where SQLite does so. Where it is a table of FTS5 with another one in such a
   place, and so on, a statement goes down only as far as statements nest, at most 16 deep, and is `statements nested too
   deep` behind that. SQLite has no such bound: a file with 900 of these tables ended it by an overflow of a stack of
-  512 kB.
+  512 kB. A rename can also give a shadow table of such a virtual one the name that the outer table had, as that of
+  `a_data_data` to `a` does where `a_data_data_data` is a table of FTS5. It is taken here, since all names differ behind
+  it. SQLite refuses it, because it reads the schema anew only behind the first table that gets its new name.
 - **Damage in the index** is an error in a few places where SQLite reads on behind it: a column that the table does not
   have where a query over some columns reads it with `detail=column`, a segment that is named twice, one without a valid
   id or with a last leaf and no first one, pages of a doclist index out of order, a leaf that names a place in its
