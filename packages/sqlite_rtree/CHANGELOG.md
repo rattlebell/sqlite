@@ -11,8 +11,9 @@ What changed for a user of `rattlebell__sqlite_rtree` in each release, the newes
     column, and tells now what is wrong with the tree.
   - `PRAGMA integrity_check` takes the dimensions of a table from the columns of `_rowid`, as `rtreecheck` does. A table
     whose `_rowid` has a column too many was sound for it.
-  - A table whose shadow table has a column too many is refused as it is connected. For one with auxiliary columns that
-    holds for `_node` and `_parent`, where SQLite connects it and leaves the rows of `_parent` out.
+  - A table without auxiliary columns is refused as it is connected where a shadow table has a column too many. One with
+    auxiliary columns is refused for `_node` and `_parent` only, where SQLite connects it and leaves the rows of
+    `_parent` out.
 
 ## 0.1.0
 
