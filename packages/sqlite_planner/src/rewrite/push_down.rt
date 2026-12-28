@@ -1,0 +1,364 @@
+#![dialect(Rust)]
+
+//! Conditions that a query behind FROM asks of its own rows already: `SELECT * FROM (SELECT x AS a FROM t GROUP BY x)
+//! WHERE a = 5` groups the rows with `x = 5` alone. The query around it asks for them all the same, so that nothing
+//! changes but what the one behind FROM has to do. `pushDownWhereTerms` in `select.c`, `tag-select-0420`.
+
+use std::iter::zip;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::SortDirection;
+use rattlebell__sqlite_schema::{
+    keeps_left, keeps_right, BoundCollation, BoundCore, BoundExpression, BoundExpressionKind, BoundInSet, BoundQuery,
+    BoundResultColumn, BoundSelect, BoundSource, ColumnIndex, Likeness, Numbering, QueryId, ResultOrder, RowField,
+    RowReference, SortOrder, SortTerm, SourceId, TreePart,
+};
+use rattlebell__sqlite_syntax::CompoundOperator;
+use rattlebell__sqlite_vm::BinaryOperator;
+
+use crate::depth::deepest_levels;
+use crate::error::PlanError;
+use crate::expression::allowance::PASSED_PARTS;
+use crate::expression::condition::OptionalRows;
+use crate::expression::constant::{calls_function, is_false, join_by_and};
+use crate::expression::definition::{columns_within, filter_parts, is_binary, plain_field};
+use crate::expression::group::is_same_in_group;
+use crate::expression::known_rows::KnownRows;
+use crate::expression::window::own_calls;
+use crate::rewrite::around::{numbers_outside_views, read_routine};
+use crate::rewrite::flatten::collations_of;
+use crate::rewrite::flatten::conditions::{is_routine, is_window_query};
+use crate::rewrite::flatten::substitution::{natural_collation, Substitution};
+use crate::rewrite::join_strength::{is_left_of_right, take_out_of_on};
+use crate::rewrite::open_query::{height_around, OpenQuery};
+use crate::rewrite::term_heights::{counted_height, TermHeights};
+use crate::rewrite::Rewriting;
+
+/// The query of the source at a place with the conditions of `outer` that its rows alone decide, or `None` where it
+/// gets none.
+pub(crate) fn push_down(
+    outer: &OpenQuery,
+    place: usize,
+    subquery: &BoundSelect,
+    rewriting: &mut Rewriting<'_>,
+) -> Result<Option<BoundSelect>, PlanError> {
+    let sources = &outer.query.sources[..];
+    let Some(source) = sources.get(place) else { return Ok(None) };
+    if !takes_conditions(sources, place, subquery) {
+        return Ok(None);
+    }
+    let terms = outer.conditions.iter().flat_map(|condition| {
+        filter_parts(&condition.expression).into_iter().map(move |term| (term, condition.join))
+    });
+    // The last one goes first.
+    let terms: Vec<_> = terms.filter(|term| is_of_source(*term, sources, place, rewriting.known_rows)).collect();
+    // In the end all that stands in the query is looked at for its depth.
+    let passed_count = subquery.descent().count() / PASSED_PARTS;
+    if terms.is_empty() || !rewriting.limits.copies.take_if_left(passed_count) {
+        return Ok(None);
+    }
+    let columns = CollapsedColumns::of(source.id, subquery);
+    let collations = collations_of(&subquery.first, subquery.columns.len());
+    let mut pushed = subquery.clone();
+    for core in pushed.cores_mut() {
+        if is_routine(core) {
+            *core = BoundCore::Query(Arc::new(read_routine(core, rewriting.numbering)?));
+        }
+        if let BoundCore::Query(query) = core {
+            // As in `flatten`: a column of a source that nobody took in counts as computed.
+            rewriting.known_rows.take_in_sources(&query.sources, &OptionalRows::of(&query.sources).elsewhere);
+        }
+    }
+    let copies = CopiedParts::of(source.id, &pushed);
+    let term_heights = TermHeights::of(outer);
+    let mut heights: Vec<Option<u32>> =
+        pushed.cores().map(|core| condition_height(core, rewriting.numbering)).collect();
+    let mut taken = Vec::new();
+    let mut copied = Vec::new();
+    for (term, _) in terms.into_iter().rev() {
+        let compared = term.descent().count().saturating_mul(columns.as_ref().map_or(0, |columns| columns.0.len()));
+        let cost = copies.count(term).saturating_add(compared / PASSED_PARTS + 1);
+        if !rewriting.limits.copies.take_if_left(cost) {
+            break;
+        }
+        // (13)
+        if columns.as_ref().is_some_and(|columns| !columns.decide(term, rewriting.known_rows)) {
+            continue;
+        }
+        taken.push(term);
+        for (core, height) in pushed.cores_mut().zip(&mut heights) {
+            // SQLite never looks at a condition of rows that are no queries to it. `multiSelectValues`.
+            let BoundCore::Query(query) = core else { continue };
+            let mut own = rewriting.numbering.renew_expression(term)?;
+            copied.extend(term.read_common_tables());
+            take_out_of_on(&mut own);
+            let substitution = Substitution {
+                replaced: source.id,
+                first: source.id,
+                is_optional: false,
+                query: query.id,
+                maximum_height: rewriting.limits.expression_depth,
+                results: &query.results,
+                collations: &collations,
+                known_rows: rewriting.known_rows,
+            };
+            let mut own_height = substitution.put_in_column(&mut own, rewriting.numbering, &mut copied)?;
+            if own_height.is_none() {
+                substitution.put_in_expression(&mut own, rewriting.numbering, &mut copied)?;
+            }
+            if keeps_partitions(&own, query, subquery, rewriting.known_rows) {
+                let own_height = own_height.get_or_insert_with(|| term_heights.of_term(term));
+                let is_joined = add_condition(Arc::make_mut(query), own);
+                *height = Some(match *height {
+                    Some(before) if is_joined => {
+                        height_around(before.max(*own_height), rewriting.limits.expression_depth)?
+                    }
+                    // A plain `0` is left of both.
+                    Some(_) => 1,
+                    None => *own_height,
+                });
+            }
+        }
+    }
+    // SQLite takes the query for a changed one also where (6c) kept each term out.
+    if taken.is_empty() {
+        return Ok(None);
+    }
+    let growth = deepest_levels([TreePart::Query(&pushed)])?
+        .saturating_sub(deepest_levels([TreePart::Query(subquery)])?);
+    let Some(spare_levels) = rewriting.limits.spare_levels.checked_sub(growth) else { return Ok(None) };
+    rewriting.limits.spare_levels = spare_levels;
+    rewriting.copied_reads.extend(copied);
+    rewriting.known_rows.sets_asked_twice.extend(taken.iter().filter_map(|term| number_of_set(term)));
+    if outer.origins.is_of_view(source) && !rewriting.is_in_view {
+        rewriting.pushed_into_views.extend(taken.into_iter().flat_map(numbers_outside_views));
+    }
+    for (core, height) in zip(pushed.cores(), heights) {
+        // Nothing goes up to a HAVING or out of one, so that nobody asks for its height.
+        let (BoundCore::Query(query), Some(height)) = (core, height) else { continue };
+        if !query.is_aggregate {
+            rewriting.known_rows.pushed_heights.insert(query.id, height);
+        }
+    }
+    Ok(Some(pushed))
+}
+
+/// The height of what a query asks of its rows, or of its groups where it has some. That of HAVING is written down
+/// nowhere, so that the name of a table before a column does not count there.
+fn condition_height(core: &BoundCore, numbering: &Numbering) -> Option<u32> {
+    let BoundCore::Query(query) = core else { return None };
+    if query.is_aggregate {
+        query.having.as_ref().map(counted_height)
+    } else {
+        numbering.condition_height(query.id)
+    }
+}
+
+/// How many expressions a condition is once it stands in a query with the results of that in the place of its columns.
+struct CopiedParts {
+    source: SourceId,
+    /// For each query of a compound the size of each result.
+    sizes: Vec<Vec<usize>>,
+}
+
+impl CopiedParts {
+    fn of(source: SourceId, subquery: &BoundSelect) -> CopiedParts {
+        let size_of = |result: &BoundExpression| result.descent().count();
+        let sizes = subquery.cores().filter_map(|core| match core {
+            BoundCore::Query(query) => Some(query.results.iter().map(size_of).collect()),
+            BoundCore::Values { .. } => None,
+        });
+        CopiedParts { source, sizes: sizes.collect() }
+    }
+
+    /// All copies of a condition together.
+    fn count(&self, condition: &BoundExpression) -> usize {
+        let own = condition.descent().count().saturating_mul(self.sizes.len());
+        let read = columns_within(condition).filter(|column| column.row == RowReference::Source(self.source));
+        let read = read.flat_map(|column| {
+            self.sizes.iter().filter_map(move |sizes| match column.field {
+                RowField::Column(place) => sizes.get(place.position()),
+                _ => None,
+            })
+        });
+        read.fold(own, |sum, size| sum.saturating_add(*size))
+    }
+}
+
+/// The query that a condition looks for its value in, if it is an IN with one, by `BoundCore::original`.
+fn number_of_set(condition: &BoundExpression) -> Option<QueryId> {
+    let BoundExpressionKind::In(membership) = &condition.kind else { return None };
+    match &membership.set {
+        BoundInSet::Query(set) if !membership.is_negated => Some(set.query.first.original()),
+        _ => None,
+    }
+}
+
+/// Whether the query of a source can ask its rows for more, whatever that is. The numbers are those in the text before
+/// `pushDownWhereTerms`: (4), (5) and (9) are in `is_of_source`, `rewrite::narrow` looks at (7), and (12) is about a
+/// view with a rowid, which the package has not, as SQLite has none by default.
+fn takes_conditions(sources: &[BoundSource], place: usize, subquery: &BoundSelect) -> bool {
+    let is_kept = sources.get(place).is_some_and(|source| keeps_right(source.join));
+    let is_compound = !subquery.compounds.is_empty();
+    let compares_rows =
+        subquery.compounds.iter().any(|compound| compound.operator != CompoundOperator::UnionAll);
+    let is_blocked = [
+        // (2)
+        subquery.recursion.is_some(),
+        // (6a)
+        has_several_partitions(subquery),
+        // (10)
+        is_left_of_right(sources, place) || is_kept,
+        // (6b)
+        is_compound && subquery.cores().any(|core| is_window_query(core, &[])),
+        // (8)
+        compares_rows && !subquery.cores().all(compares_by_bytes),
+        // (6), a window that takes all rows for one partition.
+        !is_compound && has_whole_partition(subquery),
+        // (3)
+        subquery.limit.is_some(),
+        // (11)
+        !is_compound && matches!(subquery.first, BoundCore::Values { .. }),
+    ]
+    .contains(&true);
+    !is_blocked
+}
+
+/// Whether the rows of the source at a place alone decide a term of the ON of `join`, or of WHERE for `None`, and it
+/// may leave them out. The numbers are those of `sqlite3ExprIsSingleTableConstraint` in `expr.c`, of which (3) is (10)
+/// in `takes_conditions`.
+fn is_of_source(
+    (term, join): (&BoundExpression, Option<SourceId>),
+    sources: &[BoundSource],
+    place: usize,
+    known_rows: &KnownRows,
+) -> bool {
+    let Some(source) = sources.get(place) else { return false };
+    let is_of_outer_join = term.is_of_outer_join();
+    let is_of_match = if keeps_left(source.join) {
+        // (4a) and (4b)
+        is_of_outer_join && join == Some(source.id)
+    } else {
+        // (5)
+        !is_of_outer_join
+    };
+    // (6)
+    let is_before_right = term.on.is_some()
+        && sources.iter().take(place).position(|other| Some(other.id) == join)
+            .is_some_and(|joined| is_left_of_right(sources, joined));
+    // (1), (2a) and (2b)
+    is_of_match && !is_before_right && known_rows.is_constant_for_row(term, source.id, true)
+}
+
+/// Whether the calls over windows of a query go through partitions that are not the same. `SF_MultiPart` in
+/// `sqliteInt.h`.
+fn has_several_partitions(subquery: &BoundSelect) -> bool {
+    let BoundCore::Query(query) = subquery.last_core() else { return false };
+    let calls = own_calls(query, own_order(subquery));
+    let Some((first, others)) = calls.split_first() else { return false };
+    let first = &first.window.partition_by;
+    !others.iter().all(|call| {
+        let partition = &call.window.partition_by;
+        partition.len() == first.len() && zip(partition, first).all(|(one, other)| is_same_term(one, other))
+    })
+}
+
+fn is_same_term(one: &SortTerm, other: &SortTerm) -> bool {
+    one.expression.likeness(&other.expression) == Likeness::Same
+        && (one.order.direction, one.order.nulls) == (other.order.direction, other.order.nulls)
+}
+
+/// The ORDER BY that belongs to the last query of a compound itself, and not to all of it.
+fn own_order(subquery: &BoundSelect) -> &[ResultOrder] {
+    if subquery.compounds.is_empty() { &subquery.order_by } else { &[] }
+}
+
+/// Whether a query has a window without PARTITION BY.
+fn has_whole_partition(subquery: &BoundSelect) -> bool {
+    let BoundCore::Query(query) = subquery.last_core() else { return false };
+    let calls = own_calls(query, own_order(subquery));
+    calls.first().is_some_and(|call| call.window.partition_by.is_empty())
+}
+
+/// Whether the texts of all results compare by their bytes, so that rows which are equal for the compound are the same.
+fn compares_by_bytes(core: &BoundCore) -> bool {
+    let is_binary = |result: &BoundExpression| {
+        natural_collation(result).is_none_or(|collation| is_binary(&collation.name))
+    };
+    match core {
+        BoundCore::Query(query) => query.results.iter().all(is_binary),
+        BoundCore::Values { rows, .. } => rows.iter().flatten().all(is_binary),
+    }
+}
+
+/// (6c) Whether a condition of a query leaves out whole partitions alone. `pushDownWindowCheck`.
+fn keeps_partitions(
+    condition: &BoundExpression,
+    query: &BoundQuery,
+    subquery: &BoundSelect,
+    known_rows: &KnownRows,
+) -> bool {
+    let calls = own_calls(query, own_order(subquery));
+    calls.first().is_none_or(|call| {
+        let partition: Vec<&SortTerm> = call.window.partition_by.iter().collect();
+        is_same_in_group(condition, &partition, known_rows)
+    })
+}
+
+/// The columns of a query that gives one row of several equal ones. `pushDownIsEqualityInvariant`.
+struct CollapsedColumns(Vec<SortTerm>);
+
+impl CollapsedColumns {
+    /// Those of such a query, or `None` for any other one.
+    fn of(source: SourceId, subquery: &BoundSelect) -> Option<CollapsedColumns> {
+        let compares_rows =
+            subquery.compounds.iter().any(|compound| compound.operator != CompoundOperator::UnionAll);
+        let is_distinct = |core: &BoundCore| matches!(core, BoundCore::Query(query) if query.is_distinct);
+        if !compares_rows && !subquery.cores().any(is_distinct) {
+            return None;
+        }
+        let term_of = |(place, column): (usize, &BoundResultColumn)| {
+            let field = RowField::Column(ColumnIndex::new(place));
+            let expression = BoundExpression {
+                affinity: column.affinity,
+                collation: column.collation.clone(),
+                ..plain_field(RowReference::Source(source), field)
+            };
+            let own = column.collation.as_ref().map(|own| Arc::clone(&own.collation));
+            let collation = own.unwrap_or_else(BoundCollation::binary);
+            SortTerm { expression, order: SortOrder { collation, direction: SortDirection::Ascending, nulls: None } }
+        };
+        Some(CollapsedColumns(subquery.columns.iter().enumerate().map(term_of).collect()))
+    }
+
+    /// Whether a term holds for all rows that the query takes for equal, or for none of them. 1 and 1.0 are such ones.
+    fn decide(&self, term: &BoundExpression, known_rows: &KnownRows) -> bool {
+        is_same_in_group(term, &self.0.iter().collect::<Vec<_>>(), known_rows)
+    }
+}
+
+/// Adds a condition behind all that a query asks of its rows, or of its groups where it has some, and says whether an
+/// AND joins the two then. `sqlite3ExprAnd` in `expr.c`.
+fn add_condition(query: &mut BoundQuery, condition: BoundExpression) -> bool {
+    let is_plain = query.sources.iter().all(|source| source.conditions.is_empty());
+    if query.is_aggregate || is_plain {
+        let place = if query.is_aggregate { &mut query.having } else { &mut query.filter };
+        let mut kept: Vec<BoundExpression> = place.take().into_iter().collect();
+        join_by_and(&mut kept, condition, |part| part);
+        let is_joined = kept.len() > 1;
+        *place = BoundExpression::joined(BinaryOperator::And, kept);
+        return is_joined;
+    }
+    let mut own = query.filter.iter().chain(query.sources.iter().flat_map(|source| &source.conditions));
+    let has_several = own.clone().nth(1).is_some();
+    if is_false(&condition) && (has_several || !own.clone().any(|own| own.on.is_some())) && !own.any(calls_function) {
+        query.sources.iter_mut().for_each(|source| source.conditions.clear());
+        query.filter = Some(condition);
+        return false;
+    }
+    if let Some(source) = query.sources.last_mut() {
+        // It comes behind each ON, and says itself that it is of none: `Condition::take_all`.
+        source.conditions.push(condition);
+    }
+    true
+}

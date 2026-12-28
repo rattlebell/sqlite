@@ -1,6 +1,7 @@
 import {
   LOG, clauses, createChangeCases, noteBy, queriedTables, takeBack, withCounters,
 } from '../../planner/change-topics.mjs';
+import { withReusedSets } from '../../planner/plan-lines.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // UPDATE and DELETE of a view with INSTEAD OF triggers, on both sides: which rows of the view the triggers see, what
@@ -85,15 +86,18 @@ const views = [
   { name: 'over a join', view: 'SELECT t.a, y AS b, c FROM t LEFT JOIN u ON x = t.a' },
   { name: 'of two queries', view: 'SELECT a, b, c FROM t WHERE a > 2 UNION ALL SELECT a, b, c FROM t WHERE a < 3' },
   {
+    // SQLite gathers the set of a condition again for the constants. The README of the planner tells of it under "The
+    // set of an IN once more".
     name: 'of three queries',
     view: 'SELECT a, b, c FROM t WHERE a > 3 UNION ALL SELECT a, b, c FROM t WHERE a < 2 UNION ALL SELECT 3, 4, 5',
+    toComparedPlan: withReusedSets,
   },
   { name: 'of two queries without duplicates', view: 'SELECT a, b, c FROM t UNION SELECT a, c, b FROM t' },
   { name: 'with a common table', view: 'WITH w AS (SELECT * FROM t) SELECT a, b, (SELECT max(c) FROM w) AS c FROM w' },
   { name: 'over a query', view: 'SELECT * FROM (SELECT a, b + 0 AS b, c FROM t ORDER BY c LIMIT 3)' },
 ];
 
-const viewTopics = views.map(({ name, view }) => ({
+const viewTopics = views.map(({ name, view, toComparedPlan }) => ({
   name: `changes of a view ${name}`,
   setup: [
     'CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c TEXT)',
@@ -102,6 +106,7 @@ const viewTopics = views.map(({ name, view }) => ({
   ],
   tables: ['t', 'log'],
   statements: takeBack(listChanges()),
+  toComparedPlan,
 }));
 
 const topics = [
