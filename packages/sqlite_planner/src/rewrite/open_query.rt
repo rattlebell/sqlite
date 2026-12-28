@@ -12,6 +12,7 @@ use rattlebell__sqlite_syntax::ParseErrorKind;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::condition::{Condition, OptionalRows};
 use crate::expression::definition::columns_within;
+use crate::expression::fixed_rows::FixedRow;
 use crate::expression::known_rows::KnownRows;
 use crate::expression::sort_term::ordered_expressions;
 use crate::expression::window::WindowStep;
@@ -27,7 +28,7 @@ pub(crate) struct OpenQuery {
     /// The query without its conditions, which stand in `conditions`.
     pub(crate) query: BoundQuery,
     pub(crate) conditions: Vec<Condition>,
-    /// `Numbering::condition_height` of all its conditions, those that came up included.
+    /// `Numbering::condition_height` of all its conditions, those that came up or down to it included.
     pub(crate) condition_height: Option<u32>,
     /// How many sources SQLite has room for before it asks for more. `nAlloc` of `SrcList` in `sqliteInt.h`.
     pub(crate) source_room: usize,
@@ -44,8 +45,16 @@ pub(crate) struct OpenQuery {
     /// The results that somebody reads of joined sources in parentheses whose rows are kept in a table, or `None` where
     /// SQLite does not leave out the others. `bUsed` of `ExprList_item` in `sqliteInt.h`.
     pub(crate) read_results: Option<Vec<ColumnIndex>>,
-    /// Those that `leave_out_unread` put a NULL in the place of.
+    /// Those that a NULL stands in the place of, since nobody reads them, but for a column. SQLite keeps the parts of
+    /// such a one and changes them with all others.
     pub(crate) unread_results: Vec<BoundExpression>,
+    /// The rows of its conditions whose columns `propagate_constants` found the value of.
+    pub(crate) fixed_rows: Vec<FixedRow>,
+}
+
+/// Whether a result is one of `OpenQuery::unread_results` once nobody reads it.
+pub(crate) fn has_unread_parts(result: &BoundExpression) -> bool {
+    !result.parts().is_empty()
 }
 
 /// What stands around a query and says what may go up into it.
@@ -53,6 +62,8 @@ pub(crate) struct OpenQuery {
 pub(crate) struct Surroundings {
     /// Whether a LIMIT ends it.
     pub(crate) has_limit: bool,
+    /// Whether an OFFSET stands with that.
+    pub(crate) has_offset: bool,
     pub(crate) part: QueryPart,
     /// Whether it joins the rows of an UPDATE to what stands behind the FROM of that. `SF_UpdateFrom`.
     pub(crate) is_of_update: bool,
@@ -102,6 +113,9 @@ pub(crate) struct SourceOrigins {
     pub(crate) of_views: BTreeSet<SourceId>,
     /// The routines that give the rows of VALUES. `viaCoroutine` of a source before `sqlite3Select` looks at it.
     pub(crate) routines: BTreeSet<SourceId>,
+    /// Those that an EXISTS asks for, one row of which is enough for each of the others. They stand behind all others.
+    /// `fromExists`.
+    pub(crate) of_exists: BTreeSet<SourceId>,
     /// The columns of the joins in parentheses among them that were named where those are written. SQLite goes by that
     /// where it leaves out what nobody reads of such a join. `bUsed` of `ExprList_item` in `sqliteInt.h`.
     pub(crate) written_columns: BTreeMap<SourceId, Vec<ColumnIndex>>,
@@ -116,6 +130,7 @@ impl SourceOrigins {
             raised: renewed_all(&self.raised, renewed),
             of_views: renewed_all(&self.of_views, renewed),
             routines: renewed_all(&self.routines, renewed),
+            of_exists: renewed_all(&self.of_exists, renewed),
             written_columns: written.collect(),
         }
     }
@@ -165,10 +180,12 @@ impl OpenQuery {
         (known_rows, numbering): (&KnownRows, &Numbering),
     ) -> OpenQuery {
         let conditions = Condition::take_all(&mut query);
+        let unread_results = known_rows.cut_query(query.id).map(|cut| cut.unread.clone());
+        let pushed_height = known_rows.pushed_heights.get(&query.id).copied();
         OpenQuery {
             written_results: WrittenResults::of(&query, known_rows),
             conditions,
-            condition_height: numbering.condition_height(query.id),
+            condition_height: pushed_height.or_else(|| numbering.condition_height(query.id)),
             source_room: room_of_parser(query.sources.len()),
             optional: OptionalRows::of(&query.sources),
             order_by,
@@ -177,7 +194,8 @@ impl OpenQuery {
             surroundings,
             origins: SourceOrigins::default(),
             read_results: None,
-            unread_results: Vec::new(),
+            unread_results: unread_results.unwrap_or_default(),
+            fixed_rows: Vec::new(),
             query,
         }
     }
@@ -224,6 +242,12 @@ impl OpenQuery {
         self.surroundings.has_limit || self.raised_limit.is_some()
     }
 
+    /// Whether an OFFSET leaves out its first rows.
+    pub(crate) fn has_offset(&self) -> bool {
+        let raised = self.raised_limit.as_ref().map(|limit| limit.offset.is_some());
+        raised.unwrap_or(self.surroundings.has_offset)
+    }
+
     /// Each expression right in it, but for a LIMIT, which reads no row.
     pub(crate) fn expressions(&self) -> impl Iterator<Item = &BoundExpression> {
         let BoundQuery { sources, results, group_by, having, .. } = &self.query;
@@ -234,7 +258,8 @@ impl OpenQuery {
         });
         let conditions = self.conditions.iter().map(|condition| &condition.expression);
         let groups = group_by.iter().map(|group| &group.term.expression);
-        results.iter().chain(conditions).chain(groups).chain(having).chain(of_order).chain(of_sources)
+        let results = results.iter().chain(&self.unread_results);
+        results.chain(conditions).chain(groups).chain(having).chain(of_order).chain(of_sources)
     }
 
     /// The same with the queries behind its FROM.
@@ -259,14 +284,15 @@ impl OpenQuery {
         });
         let conditions = self.conditions.iter_mut().map(|condition| &mut condition.expression);
         let groups = group_by.iter_mut().map(|group| &mut group.term.expression);
-        results.iter_mut().chain(conditions).chain(groups).chain(having).chain(of_order).chain(of_sources)
+        let results = results.iter_mut().chain(&mut self.unread_results);
+        results.chain(conditions).chain(groups).chain(having).chain(of_order).chain(of_sources)
     }
 
-    /// Notes for each source that came up which of its columns the query names now. `recomputeColumnsUsed` in
-    /// `select.c`.
-    pub(crate) fn note_named_columns(&mut self) {
+    /// Notes for each of these sources, which came from another query, which of its columns this one names now.
+    /// `recomputeColumnsUsed` in `select.c`.
+    pub(crate) fn note_named_columns(&mut self, sources: &BTreeSet<SourceId>) {
         let mut named: BTreeMap<SourceId, BTreeSet<ColumnIndex>> =
-            self.origins.raised.iter().map(|source| (*source, BTreeSet::new())).collect();
+            sources.iter().map(|source| (*source, BTreeSet::new())).collect();
         if named.is_empty() {
             return;
         }
@@ -300,7 +326,7 @@ impl OpenQuery {
             let null = BoundExpression::plain(BoundExpressionKind::Literal(Value::Null));
             let unread = std::mem::replace(result, null);
             if place <= last_read {
-                self.unread_results.push(unread);
+                self.unread_results.extend(Some(unread).filter(has_unread_parts));
             }
         }
     }

@@ -7,15 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundColumn, BoundExpression, BoundIndex, BoundSelect, BoundTable, ColumnIndex, Index, Numbering, QueryId,
-    RowField, RowReference, SourceId, TreePart,
+    BoundColumn, BoundExpression, BoundIndex, BoundSelect, BoundTable, Index, Numbering, QueryId, RowField,
+    RowReference, SourceId, TreePart,
 };
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{
     places_of_operands, replace_computed, ComputedRow, ExpressionPlace, PlacedExpression,
 };
-use crate::expression::definition::{columns_of, computed_columns_in, computed_columns_of, reads_only};
+use crate::expression::definition::{columns_of, computed_columns_in, computed_columns_of};
+use crate::expression::fixed_rows::FixedRows;
 use crate::expression::indexed::{has_whole_value, held_expressions, is_only_tested, read_virtual};
 use crate::expression::mapping::{map_parts, Mapped};
 use crate::expression::shared_row::{with_rows_once, SharedRows};
@@ -35,14 +36,16 @@ pub(crate) fn computed_entry(
     Ok(Some(Arc::new(ComputedRow { source: numbering.next_source()?, columns })))
 }
 
-/// The expression with a column of `entry` for each part that the entry of a row of `source` holds.
+/// The expression with a column of `entry` for each part that the entry of a row of `source` holds, also where a column
+/// in that part is a constant for the expression.
 pub(crate) fn read_entry(
     expression: &BoundExpression,
     place: ExpressionPlace,
     (source, entry): (SourceId, &ComputedRow),
+    fixed_rows: &FixedRows,
 ) -> Result<BoundExpression, PlanError> {
     replace_computed(expression, place, (RowReference::Source(source), entry), |placed| {
-        !is_only_tested(placed) && has_whole_value(placed) && reads_only(placed.expression, source)
+        !is_only_tested(placed) && has_whole_value(placed) && fixed_rows.reads_only(placed.expression, source)
     })
 }
 
@@ -83,12 +86,14 @@ pub(crate) struct OpenLoops {
     /// The places of the levels whose entries stand in for the rows unless a column is read that they lack, which
     /// shows once each expression that they hold is read there. `WHERE_EXPRIDX`.
     open: Vec<usize>,
+    /// Those that the expressions of the statement can read.
+    pub(crate) fixed_rows: FixedRows,
 }
 
 impl OpenLoops {
     /// Loops of which none is open.
-    pub(crate) fn of(loops: LoopPlan<BoundSelect>) -> OpenLoops {
-        OpenLoops { loops, open: Vec::new() }
+    pub(crate) fn of(loops: LoopPlan<BoundSelect>, fixed_rows: &FixedRows) -> OpenLoops {
+        OpenLoops { loops, open: Vec::new(), fixed_rows: fixed_rows.clone() }
     }
 
     /// Puts a loop inside of the others.
@@ -133,7 +138,7 @@ impl OpenLoops {
         let mut read = expression.clone();
         for level in &self.loops.levels {
             if let Some(entry) = level.path.index_path().and_then(|path| path.entry.as_deref()) {
-                read = read_entry(&read, place, (level.source, entry))?;
+                read = read_entry(&read, place, (level.source, entry), &self.fixed_rows)?;
             }
         }
         Ok(read)
@@ -164,8 +169,9 @@ impl OpenLoops {
             .filter_map(|level| Some((level.source, level.path.index_path()?.entry.as_deref()?)))
             .collect();
         let map = |expression: &BoundExpression, place: ExpressionPlace| {
-            let mut read = entries.iter().filter_map(|(source, entry)| Some((*source, entry.reading_of(expression)?)));
-            let found = read.find(|(source, _)| reads_only(expression, *source)).map(|(_, reading)| reading);
+            let read = entries.iter().filter_map(|(source, entry)| Some((*source, entry.reading_of(expression)?)));
+            let mut read = read.filter(|(source, _)| self.fixed_rows.reads_only(expression, *source));
+            let found = read.next().map(|(_, reading)| reading);
             let found = found.filter(|_| has_whole_value(PlacedExpression { expression, place }));
             found.map_or_else(|| Mapped::Kept(places_of_operands(expression, place)), Mapped::Replaced)
         };
@@ -178,7 +184,7 @@ impl OpenLoops {
         self,
         computed: impl Iterator<Item = &'e BoundExpression>,
     ) -> Result<LoopPlan<BoundSelect>, PlanError> {
-        let OpenLoops { mut loops, open } = self;
+        let OpenLoops { mut loops, open, .. } = self;
         // Each with whether it stands in the ON of an outer join.
         let mut read: BTreeSet<(BoundColumn, bool)> = with_rows_once(computed).flat_map(computed_columns_of).collect();
         read.extend(loops.levels.iter().flat_map(LevelPlan::expressions_for_rows).flat_map(computed_columns_of));
@@ -192,7 +198,7 @@ impl OpenLoops {
                 table: &level.table,
                 index: &path.index.of(&level.table).ok_or(PlanErrorKind::Inconsistent)?.index,
                 entry: path.entry.as_deref(),
-                fixed_columns: path.fixed_columns.iter().map(|fixed| fixed.column).collect(),
+                fixed_columns: path.fixed_columns.iter().map(|fixed| fixed.field).collect(),
                 can_lack_row: level.can_lack_row,
             };
             fields.extend(knowledge.read_without_entry(&read));
@@ -212,7 +218,7 @@ pub(crate) struct EntryKnowledge<'e> {
     /// The expressions that are read in the entry, if any are.
     pub(crate) entry: Option<&'e ComputedRow>,
     /// The columns whose value the index tells without a look at the entry.
-    pub(crate) fixed_columns: Vec<ColumnIndex>,
+    pub(crate) fixed_columns: Vec<RowField>,
     /// Whether the loop can go on with a row of NULLs, for which the expressions are computed all the same.
     pub(crate) can_lack_row: bool,
 }
@@ -241,8 +247,7 @@ impl EntryKnowledge<'_> {
     fn lacks(&self, fields: Vec<RowField>, known: &mut BTreeSet<RowField>) -> Result<bool, PlanError> {
         let mut open = fields;
         while let Some(field) = open.pop() {
-            let is_fixed = matches!(field, RowField::Column(column) if self.fixed_columns.contains(&column));
-            if is_fixed || !known.insert(field) {
+            if self.fixed_columns.contains(&field) || !known.insert(field) {
                 continue;
             }
             match self.read_for_virtual(field)? {

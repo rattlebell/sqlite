@@ -5,10 +5,16 @@
 //! this file holds the order of `sqlite3Select` in `select.c`, in which they come. `tag-select-0200` and what follows.
 
 pub(crate) mod around;
+mod count_of_view;
+mod exists;
 pub(crate) mod flatten;
 mod join_strength;
 mod omit_order;
 pub(crate) mod open_query;
+mod propagate;
+mod push_down;
+mod term_heights;
+mod unused_columns;
 pub(crate) mod windows;
 
 use std::collections::BTreeSet;
@@ -23,11 +29,16 @@ use crate::expression::allowance::Allowance;
 use crate::expression::known_rows::KnownRows;
 use crate::expression::materialization::is_materialized;
 use crate::rewrite::around::{ordered_outside, NumbersOutside};
+use crate::rewrite::count_of_view::count_apart;
+use crate::rewrite::exists::join_exists;
 use crate::rewrite::flatten::conditions::is_computed_less_apart;
 use crate::rewrite::flatten::flatten;
 use crate::rewrite::join_strength::strengthen_join;
 use crate::rewrite::omit_order::is_order_unseen;
 use crate::rewrite::open_query::OpenQuery;
+use crate::rewrite::propagate::propagate_constants;
+use crate::rewrite::push_down::push_down;
+use crate::rewrite::unused_columns::leave_out_unused;
 
 /// What the rewrites of a query know of its statement, and what they add to that.
 pub(crate) struct Rewriting<'s> {
@@ -38,10 +49,13 @@ pub(crate) struct Rewriting<'s> {
     pub(crate) numbers_outside: &'s mut NumbersOutside,
     /// The queries within expressions that went up out of a view, by `BoundCore::original`.
     pub(crate) raised_from_views: &'s mut BTreeSet<QueryId>,
+    /// Those that went into a view from outside, and stand in the query around it too.
+    pub(crate) pushed_into_views: &'s mut BTreeSet<QueryId>,
     /// Whether the query stands in that of a view.
     pub(crate) is_in_view: bool,
-    /// Whether queries behind FROM may go up. Otherwise the joins alone are looked at.
-    pub(crate) raises_queries: bool,
+    /// Whether the statement may become larger by a rewrite, as it does where a query goes up. Otherwise only those
+    /// count that take something away.
+    pub(crate) may_grow: bool,
     pub(crate) limits: &'s mut RewriteLimits,
     /// The common tables that copies of the rewrites read, each as often as they do.
     pub(crate) copied_reads: Vec<CommonTableId>,
@@ -75,7 +89,7 @@ pub(crate) fn rewrite(mut open: OpenQuery, rewriting: &mut Rewriting<'_>) -> Res
     let mut place = 0;
     while place < open.query.sources.len() {
         strengthen_join(&mut open, place, rewriting.known_rows)?;
-        let raised = if rewriting.raises_queries { raise_query(&mut open, place, rewriting)? } else { None };
+        let raised = if rewriting.may_grow { raise_query(&mut open, place, rewriting)? } else { None };
         match raised.map(<[OpenQuery; 1]>::try_from) {
             None => place += 1,
             Some(Ok([raised])) => {
@@ -86,9 +100,33 @@ pub(crate) fn rewrite(mut open: OpenQuery, rewriting: &mut Rewriting<'_>) -> Res
             Some(Err(queries)) => return Ok(queries),
         }
     }
-    open.note_named_columns();
+    let raised = open.origins.raised.clone();
+    open.note_named_columns(&raised);
+    join_exists(&mut open, rewriting)?;
+    if rewriting.may_grow {
+        propagate_constants(&mut open, rewriting)?;
+        count_apart(&mut open, rewriting)?;
+    }
     open.leave_out_unread();
     Ok(vec![open])
+}
+
+/// What becomes of the query of the source at a place before it is planned, or `None` where it stays as it is. SQLite
+/// looks at each source once the queries of those before it are written, and these can read a common table once more:
+/// `takes_conditions` says whether none of `open` would go into that for others too.
+pub(crate) fn narrow(
+    open: &OpenQuery,
+    place: usize,
+    takes_conditions: bool,
+    rewriting: &mut Rewriting<'_>,
+) -> Result<Option<Arc<BoundSelect>>, PlanError> {
+    let Some(source) = open.query.sources.get(place) else { return Ok(None) };
+    let BoundSourceKind::Query { query, .. } = &source.kind else { return Ok(None) };
+    // (7) in `push_down`.
+    let is_open = rewriting.may_grow && takes_conditions;
+    let pushed = if is_open { push_down(open, place, query, rewriting)? } else { None };
+    let cut = leave_out_unused(source, pushed.as_ref().unwrap_or(query), rewriting.known_rows);
+    Ok(cut.or(pushed).map(Arc::new))
 }
 
 /// What the query of the source at a place makes of `open` where it goes up, or `None` where it stays, without its
@@ -110,7 +148,8 @@ fn raise_query(
     }
     let mut changed: Option<BoundSelect> = None;
     if query.is_ordered_outside() {
-        let is_in_view = rewriting.is_in_view || open.origins.is_of_view(source);
+        let is_from_outside = rewriting.pushed_into_views.contains(&query.last_core().original());
+        let is_in_view = (rewriting.is_in_view && !is_from_outside) || open.origins.is_of_view(source);
         let numbers_outside = is_in_view.then_some(&mut *rewriting.numbers_outside);
         changed = Some(ordered_outside(query, rewriting.numbering, numbers_outside)?);
     }

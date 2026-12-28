@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+
+//! Results of a query behind FROM that the query around it does not read, so that nobody computes them.
+//! `disableUnusedSubqueryResultColumns` in `select.c`, `tag-select-0440`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCore, BoundExpression, BoundExpressionKind, BoundSelect, BoundSource, BoundSourceKind, QueryOrigin, RowForm,
+};
+use rattlebell__sqlite_syntax::CompoundOperator;
+
+use crate::expression::known_rows::KnownRows;
+use crate::expression::sort_term::result_of_term;
+use crate::expression::written_results::{CutQuery, WrittenResults};
+use crate::rewrite::flatten::conditions::{is_distinct_query, is_window_query};
+use crate::rewrite::open_query::has_unread_parts;
+
+/// The place from which on SQLite tells no column from the others: where one is read, all are. `BMS` in `sqliteInt.h`.
+const FIRST_SHARED_COLUMN: usize = 63;
+
+/// The query of a source with a NULL for each result that nobody reads, or `None` where there is none to leave out.
+pub(crate) fn leave_out_unused(
+    source: &BoundSource,
+    subquery: &BoundSelect,
+    known_rows: &mut KnownRows,
+) -> Option<BoundSelect> {
+    if !can_lose_results(source, subquery) {
+        return None;
+    }
+    let of_order = subquery.order_by.iter().filter_map(result_of_term);
+    let used = source.named_columns.iter().copied().chain(of_order);
+    let used: BTreeSet<usize> = used.map(|column| column.position().min(FIRST_SHARED_COLUMN)).collect();
+    let is_unused = |(place, result): (usize, &BoundExpression)| {
+        !used.contains(&place.min(FIRST_SHARED_COLUMN)) && !is_null(result)
+    };
+    if !subquery.cores().flat_map(results_of).any(is_unused) {
+        return None;
+    }
+    let mut cut = subquery.clone();
+    for core in cut.cores_mut() {
+        match core {
+            BoundCore::Query(query) => {
+                let written = WrittenResults::of(query, known_rows);
+                let query = Arc::make_mut(query);
+                let unread = leave_out(&mut query.results, is_unused);
+                let unread = unread.into_iter().filter(has_unread_parts).collect();
+                known_rows.take_in_cut_query(query.id, CutQuery { written, unread });
+            }
+            BoundCore::Values { form: RowForm::Queries, rows, .. } => {
+                for row in rows {
+                    leave_out(row, is_unused);
+                }
+            }
+            BoundCore::Values { form: RowForm::Routine, .. } => {}
+        }
+    }
+    Some(cut)
+}
+
+/// Whether nobody but the one that names the columns of a query sees whether it has them.
+fn can_lose_results(source: &BoundSource, subquery: &BoundSelect) -> bool {
+    let BoundSourceKind::Query { is_correlated, origin, .. } = &source.kind else { return false };
+    let is_blocked = [
+        *is_correlated,
+        // Another read of it can name others.
+        matches!(origin, QueryOrigin::CommonTable(_)),
+        // Rows that differ in such a result are not the same.
+        subquery.cores().any(is_distinct_query),
+        subquery.compounds.iter().any(|compound| compound.operator != CompoundOperator::UnionAll),
+        subquery.cores().any(|core| matches!(core, BoundCore::Query(query) if query.is_aggregate)),
+        subquery.cores().any(|core| is_window_query(core, &subquery.order_by)),
+    ]
+    .contains(&true);
+    !is_blocked
+}
+
+/// The results that one query of a compound can lose, or each row of VALUES, each with its place. The rows of a routine
+/// are computed whole: SQLite has written it by then.
+fn results_of(core: &BoundCore) -> impl Iterator<Item = (usize, &BoundExpression)> {
+    let rows: Vec<&[BoundExpression]> = match core {
+        BoundCore::Query(query) => vec![&query.results],
+        BoundCore::Values { form: RowForm::Queries, rows, .. } => rows.iter().map(|row| &row[..]).collect(),
+        BoundCore::Values { form: RowForm::Routine, .. } => Vec::new(),
+    };
+    rows.into_iter().flat_map(|row| row.iter().enumerate())
+}
+
+/// Puts a NULL in the place of each result of which `is_unused` holds, and gives these.
+fn leave_out(
+    results: &mut [BoundExpression],
+    is_unused: impl Fn((usize, &BoundExpression)) -> bool,
+) -> Vec<BoundExpression> {
+    let unused = results.iter_mut().enumerate().filter(|(place, result)| is_unused((*place, &**result)));
+    let null = || BoundExpression::plain(BoundExpressionKind::Literal(Value::Null));
+    unused.map(|(_, result)| std::mem::replace(result, null())).collect()
+}
+
+fn is_null(result: &BoundExpression) -> bool {
+    matches!(result.kind, BoundExpressionKind::Literal(Value::Null))
+}
