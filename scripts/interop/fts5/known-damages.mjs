@@ -2,10 +2,11 @@ import { buildNumbers } from '../planner/sql-parts.mjs';
 import { createCommandWriter } from './commands.mjs';
 
 // Damaged databases after those that SQL writes in fts5corrupt*.test in the sources of SQLite, some of them smaller
-// than there. The dumps of whole files and the random bytes of these tests are not here. A database has a table t that
-// setup makes, one damage after the other, each to the table as setup leaves it, two words and a rowid for
-// buildDamageStatements, and in statements what the test asks beside them. strictCount and readOnCount are the
-// answers that differ for a reason, as expectStatedDifferences takes them.
+// than there. The dumps of whole files and the random bytes of these tests are not here, and an entry whose name begins
+// with "and beside them" is in none of them. A database has a table t that setup makes, one damage after the other, each
+// to the table as setup leaves it, two words and a rowid for buildDamageStatements, and in statements what the test asks
+// beside them. strictCount and readOnCount are the answers that differ for a reason, as expectStatedDifferences takes
+// them.
 
 const FIRST_LEAF = 137438953473;
 
@@ -362,5 +363,14 @@ export const knownDamages = [
       "x'0000002806306170706C65013605000105000105000105000105000105000105000105000105000104'",
     )],
     statements: ["SELECT rowid FROM t WHERE t MATCH '{a d} : apple'"],
+  },
+  {
+    name: 'and beside them a table of sizes without its key',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable(), ...insertTexts('one two', 'one')],
+    damages: [[], ["INSERT INTO t_docsize VALUES(1, x'00')"]].map((rows) => [
+      'DELETE FROM t', 'DROP TABLE t_docsize', 'CREATE TABLE t_docsize(k, sz)', ...rows,
+    ]),
   },
 ];
