@@ -124,7 +124,9 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
   auxiliary columns, and fails later. A `sqlite_stat1` without the columns of ANALYZE counts as none here, and keeps
   SQLite from connecting the table.
 - No statement of the module takes a shadow table that is a virtual table itself, whatever the settings of the
-  connection say.
+  connection say, so a file cannot have it run another module. SQLite refuses to connect such a table too. It lets
+  `rtreecheck` count the rows of one, though, and where the connection had the table open before, a DROP and a RENAME
+  take it along.
 - A node of more than 65,472 bytes is refused, which is the size for the largest page. The module makes no larger one.
 - `CREATE VIRTUAL TABLE` reads every argument before it looks at what they say, so a syntax error goes before another
   fault further ahead, such as a name that comes twice.

@@ -250,6 +250,12 @@ const topics = [
       "SELECT rtreecheck('nothing')",
       'SELECT rtreecheck(NULL)',
       "SELECT rtreecheck('p')",
+      // Tables with the names of a tree alone, of which two lack the key of theirs.
+      "CREATE TABLE p_node(nodeno INTEGER PRIMARY KEY, data); INSERT INTO p_node VALUES (1, x'00000000')",
+      'CREATE TABLE p_rowid(k PRIMARY KEY, nodeno) WITHOUT ROWID; CREATE TABLE p_parent(x)',
+      "SELECT rtreecheck('p')",
+      'INSERT INTO p_rowid VALUES (1, 2); INSERT INTO p_parent VALUES (3), (4)',
+      "SELECT rtreecheck('p')",
     ]),
     setup: [
       'CREATE VIRTUAL TABLE r USING rtree(id, a, b, +c)',
