@@ -521,6 +521,61 @@ const faults = [
   'CREATE INDEX bad ON t(sum(b) OVER ())',
 ];
 
+const wideSetup = [
+  'CREATE TABLE t(a TEXT, b INT, c INTEGER PRIMARY KEY)',
+  'CREATE TABLE o(x INT, y INT)',
+  'CREATE VIEW v AS SELECT x, (SELECT x) AS z FROM o',
+  'INSERT INTO t VALUES (1, 2, 3), (2, 2, 4), (3, 1, 2)',
+  'INSERT INTO o VALUES (1, 2), (2, 3), (2, 4)',
+];
+
+// From 31 columns on SQLite counts more for a sort (whereSortingCost in where.c), and reads t by its rowid. So the plan
+// tells how many columns the rows have that go through a window.
+const wideQueries = ({ results, order = '' }) =>
+  Array.from({ length: 9 }, (_, step) =>
+  {
+    const others = Array.from({ length: 21 + step }, (_unused, place) => `sum(q.c + ${place})`);
+    const columns = [...results, ...others];
+
+    return {
+      columnCount: columns.length,
+      query: `SELECT ${columns.join(', ')} FROM t AS q WHERE (q.c BETWEEN 1 AND 4 OR q.c IS x'b4') ` +
+        `AND q.c BETWEEN 2 AND q.c GROUP BY q.c ${order}`,
+    };
+  });
+
+const runningCount = 'count(*) OVER (ORDER BY q.a)';
+
+const wide = [
+  { results: [runningCount] },
+  { results: [runningCount, 'count(*)'], order: 'ORDER BY 2' },
+  { results: [runningCount, 'count(*) + 1', 'q.b'], order: 'ORDER BY count(*) + 1, max(q.a)' },
+  { results: ['count(*) OVER (ORDER BY count(*))', 'sum(1) OVER (ORDER BY count(*) + 1)'], order: 'ORDER BY count(*)' },
+  { results: ['sum(1) OVER (PARTITION BY +count(*) ORDER BY count(*))', 'sum(1) OVER (ORDER BY sum(q.c), count(*))'] },
+  { results: [runningCount, '(SELECT count(q.b) ORDER BY 1)'] },
+  { results: [runningCount, '(SELECT count(*) FROM (SELECT count(q.b) AS z ORDER BY 1))'] },
+  { results: [runningCount, '(SELECT q.b ORDER BY 1)'] },
+].flatMap(wideQueries).map(({ query }) => query);
+
+const wideWithin = [
+  { results: [runningCount, 'o.x', 'o.y', 'o.x'], around: 'o WHERE o.rowid = 1' },
+  { results: [runningCount, '(SELECT o.x + o.y)'], around: 'o WHERE o.rowid = 1' },
+  { results: ['count(*) OVER (ORDER BY o.x)', 'sum(o.y) OVER (ORDER BY q.a)'], around: 'o WHERE o.rowid = 1' },
+  { results: [runningCount, 'o.y', 'o.x'], around: 'o GROUP BY o.y' },
+  { results: [runningCount, 'count(o.x)', 'o.y'], order: 'ORDER BY 2, 3', around: 'o GROUP BY o.y' },
+  { results: [runningCount, '(SELECT count(o.x) ORDER BY 1)'], around: 'o GROUP BY o.y' },
+  { results: ['count(*) OVER (ORDER BY count(o.x))', 'sum(o.y) OVER (ORDER BY q.a)'], around: 'o GROUP BY o.y' },
+].flatMap(({ around, ...form }) =>
+  wideQueries(form).map(({ columnCount, query }) =>
+    `SELECT (${Array(columnCount).fill(1).join(', ')}) IN (${query}) FROM ${around}`));
+
+// A value of an outer join that holds a query goes through the window as a whole.
+const optional = ['LEFT', 'FULL'].flatMap((join) => [
+  `SELECT count(*) FROM v ${join} JOIN t ON substr(1, (SELECT 1 FROM (SELECT v.z, cume_dist() OVER ())))`,
+  `SELECT (SELECT count(*) OVER () + v.z) FROM o ${join} JOIN v ON v.x = o.y`,
+  `SELECT (SELECT sum(v.z) OVER (ORDER BY v.z) + (SELECT v.z)) FROM o ${join} JOIN v ON v.x = o.y`,
+]);
+
 // abs fails for the second row of u, which only a common table that is computed as a whole comes to.
 const commonTableSetup = [
   'CREATE TABLE t(a, b)',
@@ -558,6 +613,9 @@ export const plannerWindowCases = createPlannerCases([
   { name: 'windows in a trigger', statements: triggered, setup: setup },
   { name: 'faults of windows', statements: faults, setup: setup },
   { name: 'a common table within a window with a name', statements: overCommonTable, setup: commonTableSetup },
+  { name: 'the number of columns that go through a window', statements: wide, setup: wideSetup },
+  { name: 'the number of columns of the rows around windows', statements: wideWithin, setup: wideSetup },
+  { name: 'windows over values of an outer join', statements: optional, setup: wideSetup },
 ]);
 
 // What losesFilteredRows tells of.

@@ -487,6 +487,12 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   the queries behind the FROM around it go up. So over `(SELECT a AS v, a AS y FROM t)` the calls in `(SELECT sum(1)
   OVER (PARTITION BY v) - count(1) OVER (PARTITION BY y) FROM u)` go through the rows one after the other there. Here
   both windows read `a` by then, so the calls go through them together.
+- **A value with a query beside an OR.** In `SELECT (SELECT count(*) FROM (SELECT (SELECT p.c * 10) AS y FROM p WHERE
+  a = 1 OR b = 2) WHERE y = q.y) FROM q` the inner query goes up, and SQLite 3.55.0 does not see any more that the
+  condition on `y` holds one. So it checks it within the search for each side of the OR, and writes the query in it for
+  the first side alone. That one reads `c` from the index of the first side then, also where the other side searches
+  another index, and rows are lost if `c` has another place there. Here each side has the query for itself. Where it
+  reads nothing of `p`, the rows are the same, and only the plan of SQLite says `REUSE SUBQUERY`.
 - **A value of a LEFT JOIN that is a query or random.** Where `v` of `(SELECT a, (SELECT 7) AS v FROM t)` comes from the
   right side of a LEFT JOIN over which rows are gathered, a query within an expression can read it, as in
   `SELECT (SELECT sum(1) OVER w - count(v) OVER w FROM u WINDOW w AS (PARTITION BY v)) … GROUP BY p`. SQLite takes the
