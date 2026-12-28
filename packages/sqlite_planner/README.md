@@ -389,10 +389,10 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   number modulo 8, so in a statement with more than eight queries it can take another one for that set and still find
   the rows. A search by some values of a row in front of an IN counts as a query more. Its plan then says
   `REUSE LIST SUBQUERY` where that of this package has the lines of the query again. Where SQLite writes a set that
-  reads the row around it, or the first operand of a BETWEEN or a CASE, in several places, the queries that it makes
-  there for windows have new numbers at each, and here the same ones. Several rows of VALUES are gathered again where
-  two loops, or a loop and a condition behind it, ask for the same ones, also for the value that they are in
-  `x > (VALUES (1), (2))`, and by a search for each value of a row that it looks for, as in
+  reads the row around it, the first operand of a BETWEEN or a CASE, or a row in front of an IN in several places, the
+  queries that it makes there for windows have new numbers at each, and here the same ones. Several rows of VALUES are
+  gathered again where two loops, or a loop and a condition behind it, ask for the same ones, also for the value that
+  they are in `x > (VALUES (1), (2))`, and by a search for each value of a row that it looks for, as in
   `(a, b) = (VALUES (1, 2), (3, 4))`. The answer is the same.
 - **A row of values without a row.** Where OFFSET skips every row of a query for a row of values, all its values are
   NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the

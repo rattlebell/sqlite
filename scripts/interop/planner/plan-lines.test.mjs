@@ -69,6 +69,21 @@ describe('withFirstNumbers', () =>
   {
     assert.deepEqual(withFirstNumbers(planOf(3, 'u')), planOf(3, 'u'));
   });
+
+  it('takes no note of a set that is used again the second time', () =>
+  {
+    const planWithSet = (number) => [
+      { id: '1', parent: '0', detail: 'CORRELATED SCALAR SUBQUERY 1' },
+      { id: '2', parent: '1', detail: 'CO-ROUTINE (subquery-2)' },
+      { id: '3', parent: '2', detail: 'LIST SUBQUERY 3' },
+      { id: '4', parent: '3', detail: 'SCAN t' },
+      { id: '5', parent: '0', detail: 'CORRELATED SCALAR SUBQUERY 1' },
+      { id: '6', parent: '5', detail: `CO-ROUTINE (subquery-${number})` },
+      { id: '7', parent: '6', detail: 'REUSE LIST SUBQUERY 3' },
+    ];
+
+    assert.deepEqual(withFirstNumbers(planWithSet(4)), planWithSet(2));
+  });
 });
 
 describe('formatPlan', () =>
