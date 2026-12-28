@@ -9,27 +9,27 @@ mod copies;
 mod rules;
 pub(crate) mod substitution;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundCollation, BoundCore, BoundExpression, BoundQuery, BoundSelect, BoundSourceKind, ColumnIndex,
-    CommonTableId, Numbering, OnClause, OrderedValue, ResultOrder, SourceId, TreePart,
+    BoundCollation, BoundCore, BoundExpression, BoundQuery, BoundSelect, BoundSourceKind, CommonTableId, Numbering,
+    OnClause, OrderedValue, ResultOrder, SourceId, TreePart,
 };
 
 use crate::depth::deepest_levels;
 use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::allowance::PASSED_PARTS;
+use crate::expression::definition::columns_within;
 use crate::expression::known_rows::KnownRows;
 use crate::expression::sort_term::result_in_term;
 use crate::rewrite::around::{numbers_within, order_compounds_outside, read_routine};
 use crate::rewrite::flatten::conditions::{can_go_up, is_optional, is_routine};
 use crate::rewrite::flatten::copies::copy_of;
-use crate::rewrite::flatten::substitution::{count_copies, natural_collation, put_in_on, Substitution};
+use crate::rewrite::flatten::substitution::{natural_collation, put_in_on, ResultSizes, Substitution};
+use crate::rewrite::narrowed::NarrowedQueries;
 use crate::rewrite::open_query::{OpenQuery, Surroundings};
 use crate::rewrite::Rewriting;
-
-/// How many expressions a rewrite goes past in the time that it takes to copy one.
-const PASSED_EXPRESSIONS: usize = 100;
 
 /// What the query of the source at a place makes of the one around it: one query, or one for each query of a UNION ALL,
 /// of which the last one has the ORDER BY and the LIMIT of all of them. It is `None` where the query stays behind FROM.
@@ -59,7 +59,7 @@ pub(crate) fn flatten(
     let mut copied = Vec::new();
     let mut raised_results = Vec::with_capacity(subquery.compounds.len() + 1);
     let mut raised_from_views = BTreeSet::new();
-    let mut numbers_outside = raising.is_of_view.then(|| rewriting.numbers_outside.clone());
+    let mut numbers_outside = raising.is_of_view.then(|| rewriting.view_numbers.outside.clone());
 
     let mut raised = Vec::with_capacity(subquery.compounds.len() + 1);
     let numbering = &mut *rewriting.numbering;
@@ -67,7 +67,7 @@ pub(crate) fn flatten(
         let is_last = number == subquery.compounds.len();
         let around = if is_last { outer.clone() } else { copy_of(outer, place, numbering, &mut copied)? };
         let order_by = if is_last { subquery.order_by.clone() } else { Vec::new() };
-        let mut inner = opened(core, order_by, numbering, rewriting.known_rows)?;
+        let mut inner = opened(core, order_by, numbering, (rewriting.known_rows, rewriting.narrowed))?;
         // Before its columns go up: one of a source that nobody took in counts as computed.
         rewriting.known_rows.take_in_sources(&inner.query.sources, &inner.optional.elsewhere);
         let mut limit = subquery.limit.clone().filter(|_| is_last);
@@ -88,13 +88,14 @@ pub(crate) fn flatten(
     let split_levels = u32::from(raised.len() > 1);
     let after = raised.iter().map(levels_of).collect::<Result<Vec<_>, _>>()?.into_iter().max().unwrap_or(0);
     let growth = after.saturating_sub(levels_of(outer)?).saturating_add(split_levels);
-    let Some(spare_levels) = rewriting.limits.spare_levels.checked_sub(growth) else { return Ok(None) };
-    rewriting.limits.spare_levels = spare_levels;
+    if !rewriting.limits.take_levels_if_left(growth) {
+        return Ok(None);
+    }
     rewriting.limits.query_count = rewriting.limits.query_count.saturating_add(subquery.compounds.len() as u32);
     rewriting.copied_reads.extend(copied);
-    rewriting.raised_from_views.extend(raised_from_views);
+    rewriting.view_numbers.raised.extend(raised_from_views);
     if let Some(numbers_outside) = numbers_outside {
-        *rewriting.numbers_outside = numbers_outside;
+        rewriting.view_numbers.outside = numbers_outside;
     }
     for (row, results) in raised_results {
         rewriting.known_rows.take_in_raised(row, &results);
@@ -107,23 +108,17 @@ pub(crate) fn flatten(
 
 /// About how many expressions there are to copy and to go through where a query goes up.
 fn cost_of(outer: &OpenQuery, replaced: SourceId, subquery: &BoundSelect) -> usize {
-    let mut sizes: BTreeMap<ColumnIndex, usize> = BTreeMap::new();
-    for core in subquery.cores() {
-        let BoundCore::Query(query) = core else { continue };
-        for (place, result) in query.results.iter().enumerate() {
-            let size = sizes.entry(ColumnIndex::new(place)).or_insert(0);
-            *size = size.saturating_add(result.descent().count());
-        }
-    }
-    let size_of = |column: ColumnIndex| sizes.get(&column).copied().unwrap_or(1);
-    let (of_results, own) = count_copies(outer, replaced, size_of);
+    let sizes = ResultSizes::of(replaced, subquery);
+    let of_results = sizes.of_columns(outer.expressions().flat_map(columns_within));
+    let own = outer.expressions().map(|expression| expression.descent().expressions().count());
+    let own = own.fold(0_usize, usize::saturating_add);
     let of_order = subquery.order_by.iter().map(|term| match &term.value {
-        OrderedValue::Result { column, .. } => size_of(*column),
+        OrderedValue::Result { column, .. } => sizes.of_column(*column),
         OrderedValue::Expression { .. } => 0,
     });
     let of_order = of_order.fold(0_usize, usize::saturating_add);
     let of_copies = own.saturating_mul(subquery.compounds.len());
-    [of_results, of_order, of_copies, own / PASSED_EXPRESSIONS, 1].into_iter().fold(0, usize::saturating_add)
+    [of_results, of_order, of_copies, own / PASSED_PARTS, 1].into_iter().fold(0, usize::saturating_add)
 }
 
 /// What each column of a query behind FROM compares by. Of a compound the first query says it. `findLeftmostExprlist`.
@@ -140,17 +135,18 @@ fn opened(
     core: &BoundCore,
     order_by: Vec<ResultOrder>,
     numbering: &mut Numbering,
-    known_rows: &KnownRows,
+    (known_rows, narrowed): (&KnownRows, &NarrowedQueries),
 ) -> Result<OpenQuery, PlanError> {
     let surroundings = Surroundings::default();
     if let BoundCore::Query(query) = core {
-        return Ok(OpenQuery::of(BoundQuery::clone(query), order_by, surroundings, (known_rows, numbering)));
+        let query = BoundQuery::clone(query);
+        return Ok(OpenQuery::of(query, order_by, surroundings, (known_rows, narrowed, numbering)));
     }
     if !is_routine(core) {
         return Err(PlanErrorKind::Inconsistent.into());
     }
     let query = read_routine(core, numbering)?;
-    Ok(OpenQuery::over_routine(query, order_by, surroundings, (known_rows, numbering)))
+    Ok(OpenQuery::over_routine(query, order_by, surroundings, (known_rows, narrowed, numbering)))
 }
 
 /// What is the same for all queries of a compound that goes up.
@@ -185,13 +181,6 @@ impl Raising {
         let replaced = outer.query.sources.remove(self.place);
         first.join = replaced.join;
         let first = first.id;
-        // One that reads the rows around it does so through the query that goes. `read_through` says it of each.
-        let was_correlated = matches!(replaced.kind, BoundSourceKind::Query { is_correlated: true, .. });
-        for source in &mut sources {
-            if let BoundSourceKind::Query { is_correlated, .. } = &mut source.kind {
-                *is_correlated &= was_correlated;
-            }
-        }
         let ids = sources.iter().map(|source| source.id);
         outer.origins.raised.extend(ids.clone());
         outer.origins.routines.extend(inner.origins.routines);

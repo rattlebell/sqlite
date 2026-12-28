@@ -54,6 +54,31 @@ const joined = [
   ...['UNION ALL', 'UNION'].flatMap((operator) => ['', 'LIMIT 9 OFFSET 1', 'ORDER BY 1 LIMIT 9 OFFSET 1']
     .map((rest) => `SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE z = c)
       ${operator} SELECT q FROM t3 WHERE EXISTS (SELECT 1 FROM t2 WHERE x = q) ${rest}`)),
+  // A UNION ALL that goes up: SQLite takes the LIMIT away from the halves of a merge, but from no query of a sequence.
+  ...['', 'LIMIT 5', 'LIMIT 5 OFFSET 1', 'ORDER BY 1 LIMIT 5', 'ORDER BY 1 LIMIT 5 OFFSET 1'].flatMap((rest) => [
+    `SELECT f FROM (SELECT a AS f FROM t1 WHERE ${hasX} UNION ALL SELECT x FROM t2) ${rest}`,
+    `SELECT f FROM (SELECT a AS f FROM t1 WHERE ${hasX} UNION ALL SELECT x FROM t2 UNION ALL
+      SELECT q FROM t3 WHERE EXISTS (SELECT 1 FROM t2 WHERE x = q)) ${rest}`,
+    `SELECT f FROM (SELECT a AS f FROM t1 UNION ALL SELECT x FROM t2)
+      WHERE EXISTS (SELECT 1 FROM t3 WHERE q = f) ${rest}`,
+    `SELECT p FROM t3 WHERE q IN (SELECT f FROM (SELECT a AS f FROM t1 WHERE ${hasX}
+      UNION ALL SELECT x FROM t2) ${rest})`,
+  ]),
+  // Neither do the queries that read their own common table have its LIMIT, nor those that give its first rows.
+  ...['', 'LIMIT 5', 'LIMIT 5 OFFSET 1', 'ORDER BY 1 LIMIT 5', 'ORDER BY 1 LIMIT 5 OFFSET 1'].flatMap((rest) => [
+    `WITH c(n) AS (SELECT 4 UNION ALL SELECT n + 1 FROM c WHERE n < 9 AND EXISTS (SELECT 1 FROM t2 WHERE x > n)
+      ${rest}) SELECT * FROM c`,
+    `WITH c(n) AS (SELECT 5 UNION SELECT n + 1 FROM c WHERE EXISTS (SELECT 1 FROM t2 WHERE x = n)
+      UNION SELECT n + 34 FROM c WHERE EXISTS (SELECT 1 FROM t3 WHERE q = n) ${rest}) SELECT * FROM c`,
+    `WITH c(n) AS (SELECT a FROM t1 WHERE ${hasX} UNION ALL SELECT q FROM t3
+      WHERE EXISTS (SELECT 1 FROM t2 WHERE x = q) UNION ALL SELECT n + 1 FROM c WHERE n < 9 ${rest}) SELECT * FROM c`,
+    `WITH c(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM c, known WHERE a = n ${rest}) SELECT * FROM c`,
+  ]),
+  // Behind FROM, where the condition that stands for the EXISTS goes in with the others.
+  `SELECT * FROM (SELECT DISTINCT a FROM (SELECT * FROM t1 LIMIT 9)) WHERE a = 5 AND ${hasX}`,
+  `SELECT * FROM (SELECT DISTINCT a FROM (SELECT * FROM t1 LIMIT 9)) WHERE ${hasX}`,
+  'SELECT * FROM (SELECT DISTINCT a FROM (SELECT * FROM t1 LIMIT 9)) WHERE a = 5 AND true',
+  `SELECT * FROM (SELECT a, count(*) FROM (SELECT * FROM t1 LIMIT 9) GROUP BY a) WHERE a = 5 AND ${hasX}`,
   // Views and queries around.
   'SELECT * FROM known',
   'SELECT * FROM known WHERE a = 5',

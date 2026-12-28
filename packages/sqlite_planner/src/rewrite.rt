@@ -9,6 +9,7 @@ mod count_of_view;
 mod exists;
 pub(crate) mod flatten;
 mod join_strength;
+pub(crate) mod narrowed;
 mod omit_order;
 pub(crate) mod open_query;
 mod propagate;
@@ -17,27 +18,27 @@ mod term_heights;
 mod unused_columns;
 pub(crate) mod windows;
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundCommonTable, BoundCore, BoundSelect, BoundSourceKind, CommonTableId, Numbering, QueryId,
+    BoundCommonTable, BoundCore, BoundSelect, BoundSourceKind, CommonTableId, Numbering,
 };
 
 use crate::error::PlanError;
 use crate::expression::allowance::Allowance;
 use crate::expression::known_rows::KnownRows;
 use crate::expression::materialization::is_materialized;
-use crate::rewrite::around::{ordered_outside, NumbersOutside};
+use crate::rewrite::around::{ordered_outside, ViewNumbers};
 use crate::rewrite::count_of_view::count_apart;
 use crate::rewrite::exists::join_exists;
 use crate::rewrite::flatten::conditions::is_computed_less_apart;
 use crate::rewrite::flatten::flatten;
 use crate::rewrite::join_strength::strengthen_join;
+use crate::rewrite::narrowed::NarrowedQueries;
 use crate::rewrite::omit_order::is_order_unseen;
 use crate::rewrite::open_query::OpenQuery;
 use crate::rewrite::propagate::propagate_constants;
-use crate::rewrite::push_down::push_down;
+use crate::rewrite::push_down::{has_several_partitions, push_down};
 use crate::rewrite::unused_columns::leave_out_unused;
 
 /// What the rewrites of a query know of its statement, and what they add to that.
@@ -46,13 +47,8 @@ pub(crate) struct Rewriting<'s> {
     pub(crate) known_rows: &'s mut KnownRows,
     /// Those of the statement.
     pub(crate) common_tables: &'s [BoundCommonTable],
-    pub(crate) numbers_outside: &'s mut NumbersOutside,
-    /// The queries within expressions that went up out of a view, by `BoundCore::original`.
-    pub(crate) raised_from_views: &'s mut BTreeSet<QueryId>,
-    /// Those that went into a view from outside, and stand in the query around it too.
-    pub(crate) pushed_into_views: &'s mut BTreeSet<QueryId>,
-    /// Whether the query stands in that of a view.
-    pub(crate) is_in_view: bool,
+    pub(crate) view_numbers: &'s mut ViewNumbers,
+    pub(crate) narrowed: &'s mut NarrowedQueries,
     /// Whether the statement may become larger by a rewrite, as it does where a query goes up. Otherwise only those
     /// count that take something away.
     pub(crate) may_grow: bool,
@@ -72,6 +68,15 @@ pub(crate) struct RewriteLimits {
     pub(crate) spare_levels: u32,
     /// `Limit::ExpressionDepth`, which the conditions of a query keep to also where others come to them.
     pub(crate) expression_depth: u32,
+}
+
+impl RewriteLimits {
+    /// Takes the levels by which the expressions of the query grow where there are as many left, and says whether.
+    pub(crate) fn take_levels_if_left(&mut self, growth: u32) -> bool {
+        let left = self.spare_levels.checked_sub(growth);
+        self.spare_levels = left.unwrap_or(self.spare_levels);
+        left.is_some()
+    }
 }
 
 /// Rewrites a query. It becomes one other query, or several ones that are a compound with UNION ALL between them, each
@@ -125,7 +130,7 @@ pub(crate) fn narrow(
     // (7) in `push_down`.
     let is_open = rewriting.may_grow && takes_conditions;
     let pushed = if is_open { push_down(open, place, query, rewriting)? } else { None };
-    let cut = leave_out_unused(source, pushed.as_ref().unwrap_or(query), rewriting.known_rows);
+    let cut = leave_out_unused(source, pushed.as_ref().unwrap_or(query), rewriting);
     Ok(cut.or(pushed).map(Arc::new))
 }
 
@@ -148,13 +153,18 @@ fn raise_query(
     }
     let mut changed: Option<BoundSelect> = None;
     if query.is_ordered_outside() {
-        let is_from_outside = rewriting.pushed_into_views.contains(&query.last_core().original());
-        let is_in_view = (rewriting.is_in_view && !is_from_outside) || open.origins.is_of_view(source);
-        let numbers_outside = is_in_view.then_some(&mut *rewriting.numbers_outside);
-        changed = Some(ordered_outside(query, rewriting.numbering, numbers_outside)?);
+        let view_numbers = &mut *rewriting.view_numbers;
+        let is_of_view = view_numbers.is_of_view(query.last_core().original()) || open.origins.is_of_view(source);
+        let numbers_outside = is_of_view.then_some(&mut view_numbers.outside);
+        changed = Some(ordered_outside(query, *is_correlated, rewriting.numbering, numbers_outside)?);
     }
     if !query.order_by.is_empty() && is_order_unseen(open, changed.as_ref().unwrap_or(query)) {
-        changed.get_or_insert_with(|| BoundSelect::clone(query)).order_by.clear();
+        let query = changed.get_or_insert_with(|| BoundSelect::clone(query));
+        // SQLite has compared the windows of the order with the others by then, and keeps what it found.
+        if has_several_partitions(query) {
+            rewriting.narrowed.with_several_partitions.insert(query.last_core().original());
+        }
+        query.order_by.clear();
     }
     let query = changed.map_or_else(|| Arc::clone(query), Arc::new);
     let kind =

@@ -10,6 +10,10 @@ const setup = [
   ...rewrittenTables,
   'CREATE VIEW grouped AS SELECT a, b, c FROM t1 GROUP BY a, b',
   'CREATE VIEW summed AS SELECT q, r, sum(p) OVER (PARTITION BY q) AS s FROM t3',
+  `CREATE VIEW ordered AS SELECT q, sum(p) OVER (PARTITION BY q) AS s FROM t3 ORDER BY max(p) OVER (PARTITION BY r)`,
+  'CREATE VIEW collated AS SELECT q FROM t3 UNION SELECT 1 ORDER BY 1 COLLATE rtrim',
+  'CREATE VIEW counting AS SELECT a, (SELECT count(*) FROM collated WHERE q = 5) AS n FROM t1',
+  'CREATE VIEW distinct_x AS WITH c AS (SELECT DISTINCT x FROM t2) SELECT x FROM c',
   'CREATE VIEW rows3 AS VALUES (1), (2), (3)',
   'CREATE VIEW rows3q AS VALUES (1), (2), ((SELECT max(x) FROM t2))',
 ];
@@ -109,7 +113,9 @@ const kept = [
   ['(10)', `SELECT * FROM t1 RIGHT JOIN ${counted} ON x = a WHERE x = 5 AND a IS NULL`],
   ['(10)', `SELECT * FROM t1 FULL JOIN ${counted} ON x = a WHERE n > 1`],
   ['a RIGHT JOIN that is a plain one', `SELECT * FROM ${counted} RIGHT JOIN t1 ON x = a WHERE x = 5`],
-  ['(11)', 'SELECT * FROM t1 LEFT JOIN (VALUES (1), (2)) ON column1 IN (SELECT x FROM t2)'],
+  // The text has this one, but nothing in SQLite checks it.
+  ['past (11)', 'SELECT * FROM t1 LEFT JOIN (VALUES (1), (2)) ON column1 IN (SELECT x FROM t2)'],
+  ['past (11)', 'SELECT DISTINCT 1 FROM t1 LEFT JOIN (VALUES (1), (2)) ON column1 IN (SELECT x FROM t2)'],
   ['(13)', "SELECT * FROM (SELECT DISTINCT x, z FROM t2) WHERE typeof(z) = 'integer'"],
   ['(13)', "SELECT * FROM (SELECT DISTINCT x, z FROM t2) WHERE x = 5 AND typeof(z) = 'integer' AND z < 9"],
   ['(13)', "SELECT * FROM (SELECT DISTINCT x, w FROM t2) WHERE w = 'a' COLLATE BINARY"],
@@ -122,6 +128,44 @@ const kept = [
   ['past (13)', "SELECT * FROM (SELECT DISTINCT x, w FROM t2) WHERE w = 'a'"],
   ['past (13)', 'SELECT * FROM (SELECT x, y FROM t2 EXCEPT SELECT a, b FROM t1) WHERE x + 0 = 5'],
   ['a value that can change', `SELECT * FROM ${counted} WHERE random() IS NOT NULL AND x = 5`],
+];
+
+const ofQ = 'sum(p) OVER (PARTITION BY q)';
+const ofR = 'max(p) OVER (PARTITION BY r)';
+
+// (6a) counts the windows of an ORDER BY that nobody sees too, and (6) and (6c) those alone that are left.
+const omittedOrders = [
+  `SELECT s FROM (SELECT q, ${ofQ} AS s FROM t3 ORDER BY ${ofR}) WHERE q = 5 ORDER BY s`,
+  `SELECT v.s FROM (SELECT q, ${ofQ} AS s FROM t3 ORDER BY ${ofR}) AS v, t2 WHERE v.q = 5 AND x = q`,
+  `SELECT s FROM (SELECT q, ${ofQ} AS s FROM t3 ORDER BY max(p) OVER ()) WHERE q = 5 ORDER BY s`,
+  `SELECT * FROM (SELECT DISTINCT q, r FROM t3 ORDER BY max(p) OVER (PARTITION BY q), max(p) OVER ())
+    WHERE q = 5 ORDER BY r`,
+  // A view has the windows that are written in it at each place that reads it.
+  'SELECT v.s FROM ordered AS v, t2 WHERE v.q = 5 AND x = q',
+  'SELECT v.s, w.s FROM ordered AS v, ordered AS w WHERE v.q = 5 AND w.q = 6',
+  'SELECT u.x, v.s FROM ordered AS v, (SELECT x FROM t2 UNION ALL SELECT a FROM t1) AS u WHERE v.q = 5',
+  // The same partitions, or one ORDER BY that stays.
+  `SELECT s FROM (SELECT q, ${ofQ} AS s FROM t3 ORDER BY max(p) OVER (PARTITION BY q ORDER BY r))
+    WHERE q = 5 ORDER BY s`,
+  `SELECT s FROM (SELECT q, ${ofQ} AS s FROM t3 ORDER BY ${ofR}) WHERE q = 5`,
+  'SELECT * FROM (SELECT DISTINCT q, r FROM t3 ORDER BY max(p) OVER ()) WHERE q = 5 ORDER BY r',
+];
+
+// The query around a compound that orders it outside asks for the condition as well. Where a loop runs it many times it
+// can search the rows of the compound, unless these are others each time.
+const orderedOutside = [
+  'SELECT a FROM t1 WHERE 1 IS (SELECT count(*) FROM collated WHERE q = 5)',
+  'SELECT a, (SELECT 1 FROM collated WHERE q = 5 GROUP BY 1) FROM t1',
+  'SELECT a, (SELECT count(*) FROM (SELECT q FROM t3 EXCEPT SELECT 1 ORDER BY 1 COLLATE rtrim) WHERE q = 5) FROM t1',
+  `SELECT a, (SELECT count(*) FROM (SELECT q FROM t3 WHERE p < a UNION SELECT 1 ORDER BY 1 COLLATE rtrim) WHERE q = 5)
+    FROM t1`,
+  'SELECT a, (SELECT count(*) FROM collated AS s WHERE s.q = a) FROM t1',
+  // The expression goes up out of a view.
+  'SELECT n FROM counting',
+  'SELECT max(n) FROM counting',
+  // Rows of VALUES are the same each time.
+  'SELECT a, (SELECT count(*) FROM (VALUES (1), (2), (3) UNION SELECT q FROM t3) WHERE column1 = 1) FROM t1',
+  'SELECT a, (SELECT count(*) FROM (SELECT q FROM t3 UNION ALL VALUES (1), (2), (3)) WHERE q = 1) FROM t1',
 ];
 
 const isIn = 'column1 IN (SELECT q FROM t3)';
@@ -144,6 +188,29 @@ const overValues = [
   `SELECT max(column1) FROM rows3q WHERE ${isIn}`,
 ];
 
+// Rows that are queries of their own never ask for a condition, but each of them has a copy of it. A common table that
+// the copies read is filled once for all its reads then, and a view that got a condition shares its rows with no other
+// read of it.
+const uncheckedCopies = [
+  'SELECT 1 FROM (VALUES (1, 1 COLLATE rtrim), (2, 2)) WHERE (SELECT max(p) FROM t3 JOIN distinct_x)',
+  'SELECT column2 FROM (VALUES (1, 1), (2, 2 COLLATE rtrim)) WHERE column1 = (SELECT max(p) FROM t3 JOIN distinct_x)',
+  `SELECT 1 FROM (VALUES (1, 1 COLLATE rtrim), (2, 2)) WHERE column1 = 1 AND EXISTS (SELECT 1 FROM distinct_x)
+    AND column2 = 1`,
+  'SELECT 1 FROM rows3q WHERE (SELECT max(p) FROM t3 JOIN distinct_x)',
+  // Each row of its own reads one too, in the place of its column.
+  `WITH c AS (SELECT DISTINCT x FROM t2) SELECT 1 FROM (VALUES (1, (SELECT max(x) FROM c)), (2, 2 COLLATE rtrim))
+    WHERE column2 = 1`,
+  `WITH c AS (SELECT DISTINCT x FROM t2) SELECT 1 FROM (VALUES (1, (SELECT max(x) FROM c)), (2, 2 COLLATE rtrim))
+    WHERE column1 = 1`,
+  'SELECT count(*) FROM rows3q AS u, rows3q AS v, rows3q AS w WHERE v.column1 = 2',
+  'SELECT count(*) FROM rows3q AS u, rows3q AS v, rows3q AS w',
+  // Rows from a routine ask for it once, and so does a single one.
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (VALUES (1), (2)) ON (SELECT max(p) FROM t3 JOIN distinct_x)',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (VALUES (1), (2)) AS v ON v.column1 = (SELECT max(p) FROM t3 JOIN distinct_x)',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (VALUES (1)) AS v ON v.column1 = (SELECT max(p) FROM t3 JOIN distinct_x)',
+  'SELECT 1 FROM (VALUES (1, 1 COLLATE rtrim), (2, 2) LIMIT 5) WHERE (SELECT max(p) FROM t3 JOIN distinct_x)',
+];
+
 // The copy of an IN has the number of the first one, so that its rows are used again, also where the view that it goes
 // into gets new numbers for its own queries at each place that writes the statement. A look among the rows comes behind
 // a loop over them here, so that the loop fills the Bloom filter.
@@ -160,6 +227,24 @@ const copiedSets = [
     LIMIT 9)) AS n ORDER BY n`,
   `SELECT (SELECT count(*) FROM (SELECT a FROM grouped WHERE
     (SELECT m FROM (SELECT 5 AS m UNION SELECT 6 ORDER BY 1 COLLATE nocase LIMIT 5), t3) LIMIT 9)) AS n ORDER BY n`,
+];
+
+// A loop over a set takes those of its columns alone that a key has, in the order of the key. Such a cut set is asked
+// as often as the whole one.
+const cutSets = [
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT p FROM t3) AS s ON (1, s.p) IN (SELECT 1, 1)',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT p FROM t3) AS s ON (s.p, 1) IN (SELECT 1, 1)',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT p FROM t3) AS s ON (1, s.p) IN (VALUES (1, 1), (5, 5))',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT p FROM t3) AS s ON (1, s.p) IN (SELECT a, b FROM t1 WHERE a > 0)',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT x, y FROM t2) AS s ON (s.x, s.y) IN (SELECT 5, 5)',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT x, y FROM t2) AS s ON (s.x, 1, s.y) IN (SELECT 5, 1, 5)',
+  'SELECT * FROM (SELECT DISTINCT q, r FROM t3) WHERE (r, 1, q) IN (SELECT a, 1, c FROM t1 WHERE d > 0)',
+  'SELECT * FROM grouped WHERE (1, a) IN (SELECT 1, q FROM t3 WHERE r > 0)',
+  // Only the whole set is asked twice where the condition stays up, or where it is no key.
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT p FROM t3) AS s ON (1, s.p) NOT IN (SELECT 1, 1)',
+  'SELECT DISTINCT 1 FROM t1 LEFT JOIN (SELECT p FROM t3) AS s ON (1, s.p) IN (SELECT 1, 1 UNION SELECT 5, 5)',
+  'SELECT * FROM t3 WHERE (1, p) IN (SELECT 1, 1)',
+  'SELECT * FROM (SELECT DISTINCT q, r FROM t3) WHERE q IN (SELECT a FROM t1 WHERE (1, a) IN (SELECT 1, 1))',
 ];
 const changesWithSets = [
   `INSERT INTO t3(p, q) VALUES (200, 5) RETURNING (SELECT max(b) FROM grouped WHERE a IN (SELECT q FROM summed))`,
@@ -253,8 +338,12 @@ export const plannerNarrowedQueryCases = [
   ...createPlannerCases([
     { name: 'conditions that go into a query behind FROM', statements: pushed, setup },
     { name: 'conditions that stay outside', statements: kept.map(([, statement]) => statement), setup },
+    { name: 'conditions on a query that lost its ORDER BY', statements: omittedOrders, setup },
+    { name: 'conditions on a compound that is ordered outside', statements: orderedOutside, setup },
     { name: 'conditions over rows of VALUES', statements: overValues, setup },
+    { name: 'conditions that rows of VALUES never ask for', statements: uncheckedCopies, setup },
     { name: 'sets that a query and one behind its FROM ask for', statements: copiedSets, setup },
+    { name: 'sets that a query and one behind its FROM ask for by some columns', statements: cutSets, setup },
     { name: 'results that nobody reads', statements: [...unread, ...ofWide], setup },
     { name: 'results that nobody reads and that are computed', statements: read, setup },
     { name: 'conditions that go down to high ones', statements: highConditions, setup },

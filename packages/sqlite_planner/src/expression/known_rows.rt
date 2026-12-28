@@ -15,7 +15,7 @@ use crate::expression::constant::can_change_alone;
 use crate::expression::definition::{column_of, columns_within, is_deterministic_but_for, is_same_place};
 use crate::expression::fixed_rows::FixedRows;
 use crate::expression::indexed::can_give_subtype;
-use crate::expression::written_results::{CutQuery, WrittenResults};
+use crate::expression::written_results::WrittenResults;
 
 /// What is known of the rows that a query reads, right where it is planned: those of its sources and of the sources
 /// around it, whose values SQLite takes for columns, and computed ones. `TK_COLUMN` against `TK_AGG_COLUMN` and
@@ -42,15 +42,9 @@ pub(crate) struct KnownRows {
     pub(crate) over_changing_values: BTreeSet<BoundColumn>,
     /// The rows that hold the values of functions.
     pub(crate) functions: BTreeSet<SourceId>,
-    /// The queries of which a loop or a query around them reads some results alone, by `BoundQuery::id`.
-    cut_queries: BTreeMap<QueryId, CutQuery>,
-    /// The queries behind an IN that a query and one behind its FROM both ask for, by `BoundCore::original` of the
-    /// first one. `SF_ClonedRhsIn` in `sqliteInt.h`.
-    pub(crate) sets_asked_twice: BTreeSet<QueryId>,
-    /// How high the conditions of a query are with those that went into it from the query around, by `BoundQuery::id`.
-    /// `Numbering::condition_height` stays the height without them, since a query that stands in several places of a
-    /// plan takes them anew at each.
-    pub(crate) pushed_heights: BTreeMap<QueryId, u32>,
+    /// What all results say of the queries of which a loop or a query around them reads some alone, by
+    /// `BoundQuery::id`.
+    cut_queries: BTreeMap<QueryId, WrittenResults>,
     /// For the queries in the results of a query that went up, by `BoundCore::original`, a column that stands for the
     /// result. Its row has a number from when the query went up.
     raised_columns: BTreeMap<QueryId, BoundColumn>,
@@ -100,8 +94,6 @@ impl KnownRows {
             over_changing_values: BTreeSet::new(),
             functions: BTreeSet::new(),
             cut_queries: BTreeMap::new(),
-            sets_asked_twice: BTreeSet::new(),
-            pushed_heights: BTreeMap::new(),
             raised_columns: BTreeMap::new(),
             raised_calls: BTreeSet::new(),
             fixed_rows: FixedRows::default(),
@@ -161,21 +153,20 @@ impl KnownRows {
         matches!(column.row, RowReference::Source(row) if self.functions.contains(&row))
     }
 
-    /// Takes in the queries that `LoopNotes::cut_queries` has. What a loop does not read is gone for SQLite, and no NULL
+    /// Takes in the queries that `CutQueries::written` has. What a loop does not read is gone for SQLite, and no NULL
     /// is there for it.
     pub(crate) fn take_in_cut_queries(&mut self, cut_queries: &BTreeMap<QueryId, WrittenResults>) {
-        let cut_of = |written: &WrittenResults| CutQuery { written: *written, unread: Vec::new() };
-        self.cut_queries.extend(cut_queries.iter().map(|(query, written)| (*query, cut_of(written))));
+        self.cut_queries.extend(cut_queries);
     }
 
-    /// Takes in a query whose results the query around it does not all read.
-    pub(crate) fn take_in_cut_query(&mut self, query: QueryId, cut: CutQuery) {
-        self.cut_queries.insert(query, cut);
+    /// Takes in a query whose results the query around it does not all read, with what all of them say.
+    pub(crate) fn take_in_cut_query(&mut self, query: QueryId, written: WrittenResults) {
+        self.cut_queries.insert(query, written);
     }
 
-    /// What is known of a query of which somebody reads some results alone, or `None` for any other query.
-    pub(crate) fn cut_query(&self, query: QueryId) -> Option<&CutQuery> {
-        self.cut_queries.get(&query)
+    /// What all results say of a query of which somebody reads some alone, or `None` for any other query.
+    pub(crate) fn results_of_cut_query(&self, query: QueryId) -> Option<WrittenResults> {
+        self.cut_queries.get(&query).copied()
     }
 
     /// Whether a value of a function came up with a query. A function that stands first does so in one place, so each
@@ -200,6 +191,11 @@ impl KnownRows {
         self.fixed_values.insert(column, size);
     }
 
+    /// The size of the value that a column of such a row has, or `None` where it has none yet.
+    pub(crate) fn size_of_fixed_value(&self, column: &BoundColumn) -> Option<ValueSize> {
+        self.fixed_values.get(column).copied()
+    }
+
     /// Whether an expression is a column that is a constant for whoever reads it.
     pub(crate) fn is_fixed(&self, expression: &BoundExpression) -> bool {
         column_of(expression).is_some_and(|(source, _)| self.fixed_rows.contains(source))
@@ -210,7 +206,7 @@ impl KnownRows {
     pub(crate) fn size_of(&self, expression: &BoundExpression, levels: u32) -> ValueSize {
         let mut size = ValueSize { part_count: expression.descent().count(), levels };
         let mut of_values = 0;
-        for value in columns_within(expression).filter_map(|column| self.fixed_values.get(&column)) {
+        for value in columns_within(expression).filter_map(|column| self.size_of_fixed_value(&column)) {
             size.part_count = size.part_count.saturating_add(value.part_count);
             of_values = value.levels.max(of_values);
         }
@@ -330,14 +326,8 @@ impl KnownRows {
     }
 
     /// Whether the value of an expression stays the same for a row of `source`, whatever the rows of the others are.
-    /// `takes_queries` says whether it may hold queries that read none of the rows around them.
-    /// `sqlite3ExprIsTableConstant` in `expr.c`.
-    pub(crate) fn is_constant_for_row(
-        &self,
-        expression: &BoundExpression,
-        source: SourceId,
-        takes_queries: bool,
-    ) -> bool {
+    /// So does that of a query which reads none of the rows around it. `sqlite3ExprIsTableConstant` in `expr.c`.
+    pub(crate) fn is_constant_for_row(&self, expression: &BoundExpression, source: SourceId) -> bool {
         let is_known = |(part, _): (&BoundExpression, _)| match &part.kind {
             BoundExpressionKind::Column(column) => match column.row {
                 RowReference::Source(read) => read == source || self.is_fixed(part),
@@ -346,11 +336,9 @@ impl KnownRows {
             },
             BoundExpressionKind::IfMatched { .. } | BoundExpressionKind::Raise(_) => false,
             BoundExpressionKind::Call(_) => !self.can_change_alone(part),
-            BoundExpressionKind::Exists(query) | BoundExpressionKind::Subquery(query) => {
-                takes_queries && !query.is_correlated
-            }
+            BoundExpressionKind::Exists(query) | BoundExpressionKind::Subquery(query) => !query.is_correlated,
             BoundExpressionKind::In(membership) => match &membership.set {
-                BoundInSet::Query(query) => takes_queries && !query.is_correlated,
+                BoundInSet::Query(query) => !query.is_correlated,
                 BoundInSet::List(_) => true,
             },
             _ => true,
