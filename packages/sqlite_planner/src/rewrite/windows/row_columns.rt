@@ -21,7 +21,6 @@ use crate::expression::like_places::{is_like, LikePlaces};
 use crate::expression::mapping::Mapped;
 use crate::expression::window::window_calls;
 use crate::rewrite::windows::collations::{as_column, compare_anew};
-use crate::rewrite::windows::reads_calls_over_queries;
 
 /// A call over a window with what becomes of it.
 pub(crate) struct PlacedCall {
@@ -61,6 +60,8 @@ pub(crate) struct RowColumns<'q> {
     affordable: usize,
     /// Whether there were more, so that a column stands where none was looked for and `read` refuses the statement.
     has_too_many: bool,
+    /// How many queries in the expression at hand are around the part that `map` gets.
+    queries_around: usize,
 }
 
 impl<'q> RowColumns<'q> {
@@ -88,6 +89,7 @@ impl<'q> RowColumns<'q> {
             compared: 0,
             affordable: 0,
             has_too_many: false,
+            queries_around: 0,
         }
     }
 
@@ -221,10 +223,17 @@ impl<'q> RowColumns<'q> {
         found.find(|place| is_like(&self.values, *place, value))
     }
 
-    /// Whether it is a function over the rows that the query or one around it gathers.
     fn is_gathered(&self, value: &BoundExpression) -> bool {
-        let is_known = |source: SourceId| self.calls_around.known_rows.functions.contains(&source);
-        is_call_of(value, self.query.id) || read_source(value).is_some_and(is_known)
+        self.calls_around.is_gathered(value, self.query.id)
+    }
+
+    /// Whether it is a value of a row around the query that gets a column too where no query in the expression is around
+    /// it: `TK_COLUMN`, `TK_AGG_FUNCTION`, and `TK_IF_NULL_ROW`, but no `TK_AGG_COLUMN`.
+    fn is_read_around(&self, value: &BoundExpression) -> bool {
+        read_source(value).is_some_and(|source| {
+            let is_column = matches!(value.kind, BoundExpressionKind::Column(_));
+            !is_column || !self.calls_around.known_rows.is_computed(source) || self.is_gathered(value)
+        })
     }
 
     /// What reads a call over a window, or `None` for one of a query within the expression at hand.
@@ -257,7 +266,7 @@ impl QueryMap for RowColumns<'_> {
     fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
         let read = match &part.kind {
             BoundExpressionKind::Window(call) => self.read_call(part, call),
-            _ if self.finds(part) => {
+            _ if self.finds(part) || self.queries_around == 0 && self.is_read_around(part) => {
                 self.reads_aggregate |= is_call_of(part, self.query.id);
                 Some(self.read_value(part))
             }
@@ -266,18 +275,26 @@ impl QueryMap for RowColumns<'_> {
         read.map_or_else(|| Mapped::Kept(vec![place; part.operands().len()]), Mapped::Replaced)
     }
 
-    /// Whether it is a value of a row of the query, or of one that it gathers. A function over the rows that a query
-    /// around gathers counts too: it is `TK_AGG_FUNCTION`, whichever query it belongs to.
+    /// Whether it is a value of a row of the query, or of one that it gathers.
     fn finds(&self, part: &BoundExpression) -> bool {
-        self.is_gathered(part) || read_source(part).is_some_and(|source| self.sources.contains(&source))
+        is_call_of(part, self.query.id) || read_source(part).is_some_and(|source| self.sources.contains(&source))
     }
 
     fn settle(&self, part: &mut BoundExpression) {
         compare_anew(part);
     }
 
+    fn enter_query(&mut self) {
+        self.queries_around = self.queries_around.saturating_add(1);
+    }
+
+    fn leave_query(&mut self) {
+        self.queries_around = self.queries_around.saturating_sub(1);
+    }
+
     /// A function over gathered rows has another column in the copy, so that SQLite no longer sees that DISTINCT and
-    /// ORDER BY ask for the same, or that two windows are. DISTINCT alone never sees it of a result with a query.
+    /// ORDER BY ask for the same, or that two windows are. DISTINCT alone never sees it of a result with a query. The
+    /// query within has the column of the copy whether or not anybody reads that.
     fn pass_named_result(
         &mut self,
         query: &BoundQuery,
@@ -285,14 +302,13 @@ impl QueryMap for RowColumns<'_> {
         _place: ExpressionPlace,
     ) -> Result<Option<BoundExpression>, PlanError> {
         let result = query.results.get(result.position()).ok_or(PlanErrorKind::Inconsistent)?;
-        let has_gathered = result.expressions_outside_queries().any(|(part, _)| self.is_gathered(part));
-        let is_compared = !window_calls(result).is_empty() || query.is_distinct && !has_query(result);
-        let is_apart = has_gathered && is_compared;
-        // The query within gathers a function over a query once more for the copy, whoever asks for that.
-        if !is_apart && !reads_calls_over_queries(result, self.query) {
+        let is_gathered = |part: &BoundExpression| is_call_of(part, self.query.id);
+        if !result.descent().expressions().any(|(part, _)| is_gathered(part)) {
             return Ok(None);
         }
+        let has_gathered = result.expressions_outside_queries().any(|(part, _)| is_gathered(part));
+        let is_compared = !window_calls(result).is_empty() || query.is_distinct && !has_query(result);
         let copy = map_with_queries((result, ExpressionPlace::VALUE), self)?;
-        Ok(is_apart.then_some(copy))
+        Ok((has_gathered && is_compared).then_some(copy))
     }
 }
