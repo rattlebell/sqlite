@@ -83,8 +83,8 @@ const buildIgnoredChangeTopics = (column, tablesByKeys, changes) =>
 const deniedKeyTopics = Object.entries({
   'the parent of a key': "READ 'p' 'a' 'main' NULL",
   'the child of a key': "READ 'child' 'a' 'main' NULL",
-}).map(([column, denied]) => ({
-  name: `a denied read of ${column} behind a fault`,
+}).map(([side, denied]) => ({
+  name: `a denied read of ${side} behind a fault`,
   setup: [
     'CREATE TABLE p(a PRIMARY KEY)',
     'CREATE TABLE t(a REFERENCES p, b UNIQUE, c DEFAULT (nosuch()))',
