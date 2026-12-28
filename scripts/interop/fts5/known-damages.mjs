@@ -170,62 +170,6 @@ export const knownDamages = [
     statements: ["SELECT * FROM t('one two') ORDER BY rank", 'SELECT * FROM t', 'DROP TABLE t'],
   },
   {
-    name: 'a virtual table in the place of a shadow table',
-    words: ['one', 'two'],
-    rowid: 1,
-    setup: [createTable(), ...insertTexts('one two', 'two')],
-    damages: [
-      ...putVirtualTables('data', 'idx', 'content', 'docsize', 'config'),
-      // Without a row nothing but the count and what empties a shadow table comes to these.
-      ...putVirtualTables('idx', 'docsize').map((damage) => ['DELETE FROM t', ...damage]),
-    ],
-    statements: moveAndDrop,
-  },
-  {
-    name: 'a virtual table in the place of a shadow table without the text',
-    words: ['one', 'two'],
-    rowid: 1,
-    setup: [createTable("x, content=''"), ...insertTexts('one two', 'two')],
-    damages: putVirtualTables('data', 'idx', 'docsize'),
-    statements: [command('delete-all'), ...moveAndDrop],
-  },
-  {
-    name: 'names in the way of what a virtual table in the place of a shadow table keeps',
-    words: ['one', 'two'],
-    rowid: 1,
-    setup: [createTable(), ...insertTexts('one two', 'two')],
-    damages: [
-      [...virtualIndex, 'CREATE VIEW v AS SELECT * FROM t_idx_data'],
-      [...virtualIndex, 'CREATE TABLE moved_idx_data(x)'],
-      [...virtualIndexBelow, 'CREATE VIEW v AS SELECT * FROM t_idx_idx_data'],
-      [...virtualIndexBelow, 'CREATE TABLE moved_idx_idx_data(x)'],
-    ],
-    statements: moveAndDrop,
-  },
-  {
-    name: 'a content table of the user under the name of a shadow table',
-    words: ['one', 'two'],
-    rowid: 1,
-    setup: [
-      'CREATE TABLE t_content(id INTEGER PRIMARY KEY, x)', "INSERT INTO t_content VALUES(1, 'one two'), (2, 'two')",
-      createTable("x, content='t_content', content_rowid='id'"), command('rebuild'),
-      'CREATE VIEW v AS SELECT x FROM t_content',
-    ],
-    damages: ['UPDATE t_content SET x = NULL WHERE id = 2', 'CREATE TABLE moved_content(x)'],
-    statements: ['SELECT * FROM v', ...moveAndDrop, 'SELECT * FROM v'],
-  },
-  {
-    name: 'a table of the user under the name of the sizes that a table does not keep',
-    words: ['one', 'two'],
-    rowid: 1,
-    setup: [
-      'CREATE TABLE t_docsize(x)', "INSERT INTO t_docsize VALUES('one')", createTable('x, columnsize=0'),
-      ...insertTexts('one two', 'two'), 'CREATE VIEW v AS SELECT x FROM t_docsize',
-    ],
-    damages: ['UPDATE t_docsize SET x = NULL', 'CREATE TABLE moved_docsize(x)'],
-    statements: ['SELECT * FROM v', ...moveAndDrop, 'SELECT * FROM v'],
-  },
-  {
     name: 'a doclist index of 32 levels',
     words: ['a', 'x'],
     rowid: 100,
@@ -443,5 +387,61 @@ export const knownDamages = [
     damages: [[], ["INSERT INTO t_docsize VALUES(1, x'00')"]].map((rows) => [
       'DELETE FROM t', 'DROP TABLE t_docsize', 'CREATE TABLE t_docsize(k, sz)', ...rows,
     ]),
+  },
+  {
+    name: 'a virtual table in the place of a shadow table',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable(), ...insertTexts('one two', 'two')],
+    damages: [
+      ...putVirtualTables('data', 'idx', 'content', 'docsize', 'config'),
+      // Without a row nothing but the count and what empties a shadow table comes to these.
+      ...putVirtualTables('idx', 'docsize').map((damage) => ['DELETE FROM t', ...damage]),
+    ],
+    statements: moveAndDrop,
+  },
+  {
+    name: 'a virtual table in the place of a shadow table without the text',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable("x, content=''"), ...insertTexts('one two', 'two')],
+    damages: putVirtualTables('data', 'idx', 'docsize'),
+    statements: [command('delete-all'), ...moveAndDrop],
+  },
+  {
+    name: 'names in the way of what a virtual table in the place of a shadow table keeps',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable(), ...insertTexts('one two', 'two')],
+    damages: [
+      [...virtualIndex, 'CREATE VIEW v AS SELECT * FROM t_idx_data'],
+      [...virtualIndex, 'CREATE TABLE moved_idx_data(x)'],
+      [...virtualIndexBelow, 'CREATE VIEW v AS SELECT * FROM t_idx_idx_data'],
+      [...virtualIndexBelow, 'CREATE TABLE moved_idx_idx_data(x)'],
+    ],
+    statements: moveAndDrop,
+  },
+  {
+    name: 'a content table of the user under the name of a shadow table',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [
+      'CREATE TABLE t_content(id INTEGER PRIMARY KEY, x)', "INSERT INTO t_content VALUES(1, 'one two'), (2, 'two')",
+      createTable("x, content='t_content', content_rowid='id'"), command('rebuild'),
+      'CREATE VIEW v AS SELECT x FROM t_content',
+    ],
+    damages: ['UPDATE t_content SET x = NULL WHERE id = 2', 'CREATE TABLE moved_content(x)'],
+    statements: ['SELECT * FROM v', ...moveAndDrop, 'SELECT * FROM v'],
+  },
+  {
+    name: 'a table of the user under the name of the sizes that a table does not keep',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [
+      'CREATE TABLE t_docsize(x)', "INSERT INTO t_docsize VALUES('one')", createTable('x, columnsize=0'),
+      ...insertTexts('one two', 'two'), 'CREATE VIEW v AS SELECT x FROM t_docsize',
+    ],
+    damages: ['UPDATE t_docsize SET x = NULL', 'CREATE TABLE moved_docsize(x)'],
+    statements: ['SELECT * FROM v', ...moveAndDrop, 'SELECT * FROM v'],
   },
 ];

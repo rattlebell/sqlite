@@ -4,6 +4,13 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 ## 0.3.1
 
+### Features
+
+- let a virtual table say which shadow tables it keeps (#119)
+  - `Table::keeps_shadow` says whether a table keeps something under a suffix that `Module::is_shadow_name` takes, so
+    that `ALTER TABLE` gives that one its new name too. It is true by default, so a module that is there already needs
+    no change. `VirtualTable::keeps_shadow` asks the connected table.
+
 ### Performance
 
 - read a record only up to the column that is asked for (#111)
