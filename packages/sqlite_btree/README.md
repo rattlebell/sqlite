@@ -122,6 +122,10 @@ Cursors:
   `AtLarger` on an entry beside the place, or `EmptyTree`.
 - `rowid(cursor)`, `payload_length(cursor)`, `payload(cursor)`, and `read_payload(cursor, offset, buffer)` read the
   entry.
+- `payload_start(cursor) -> PayloadStart` gives the first bytes of the payload, as many as stand beside the entry, and
+  the length of the whole. `extend_payload(cursor, start: &mut PayloadStart, end)` reads on until there are `end` of
+  them, always to the end of an overflow page. So a caller that finds in the first bytes how far it has to read, such as
+  one that wants a column of a record, reads none of the pages behind that.
 - `insert_row(cursor, rowid, payload)` and `insert_key(cursor, record)` replace the entry with the same key and leave
   the cursor on the new one. `delete(cursor)` leaves it in the gap, from where `next` and `previous` go to the entries
   beside it.
@@ -129,7 +133,7 @@ Cursors:
   Every other entry takes its overflow pages before those of the old one become free, as in SQLite.
 - `overwrite_payload(cursor: RowCursorId, offset, bytes)` writes over a part of a row where it stands. The row keeps its
   length, so bytes past its end are `BtreeError::PastPayload`, and a page that holds them already is not written.
-- Both calls for a part read the overflow pages that hold it, and before them those that the cursor did not come by yet,
+- Each call for a part reads the overflow pages that hold it, and before them those that the cursor did not come by yet,
   since each names the next. It knows them until it goes to another entry or its tree changes otherwise.
 - `expect_ascending_keys(cursor)` says that the keys a `KeyCursorId` puts in come in the order of the index, as where
   `CREATE INDEX` fills it. Then the pages are left full. In any other order the index is sound all the same.
@@ -142,16 +146,17 @@ Errors: `BtreeError`, with `Display`. `Corrupt { page, fault: TreeFault }` names
 change that failed halfway each further change, a savepoint, and a commit are `RollbackDue`, until a `rollback` or a
 `rollback_to_savepoint` to one opened before the failure.
 
-`BtreeError`, `TreeFault`, `IntegrityFault`, `FaultPlace`, `FaultKind`, `PageMove`, `SecureDelete`, `SeekPosition`, and
-the ids of cursors have the lawful `Eq`, `Ord`, and `Hash`. `Btree` holds an open file, so it has no comparison.
-`TreeKind` is that of `sqlite_format`.
+`BtreeError`, `TreeFault`, `IntegrityFault`, `FaultPlace`, `FaultKind`, `PageMove`, `PayloadStart`, `SecureDelete`,
+`SeekPosition`, and the ids of cursors have the lawful `Eq`, `Ord`, and `Hash`. `Btree` holds an open file, so it has no
+comparison. `TreeKind` is that of `sqlite_format`.
 
 ## Assumptions and limits
 
 - Nothing checks that an index stands in the order its cursor names. With another order a seek misses entries, and an
   insert puts its key in the wrong place.
 - The trees do not relate a table to its indexes: the caller changes both.
-- `payload_length` is what the entry states. `payload` compares it with the size of the database before it allocates.
+- `payload_length` and `PayloadStart::length` are what the entry states. `payload`, `read_payload`, and `extend_payload`
+  compare that with the size of the database, before they allocate where they do.
 - A payload has at most 2147483647 bytes, as a value of SQLite.
 - The files are not equal byte for byte to those of SQLite: a vacuum moves pages to other places, and a page that is
   written anew has zeros between its cells, where SQLite can leave old bytes with `secure_delete` off. The same changes

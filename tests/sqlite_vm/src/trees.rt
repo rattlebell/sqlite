@@ -17,10 +17,11 @@ use rattlebell__sqlite_vm::{
 use sqlite_test_support::files::{overwrite_bytes, read_file};
 use sqlite_test_support::pages::{page, record};
 use sqlite_test_support::random::below;
+use sqlite_test_support::watched_vfs::{Refusal, WatchedVfs};
 
 use super::support::{
-    blob, build_calling_program, build_program, connect, connect_with, create_tree, failure_of, index_at,
-    index_source, integer, integers, integers_of_rows, load, load_all, load_one, open_machine, open_trees,
+    blob, build_calling_program, build_program, connect, connect_watched, connect_with, create_tree, failure_of,
+    index_at, index_source, integer, integers, integers_of_rows, load, load_all, load_one, open_machine, open_trees,
     push_delete, push_delete_key, push_emit_entry, push_insert_key, push_insert_registers, push_insert_row,
     push_invoke, push_seek_and_emit, push_step_and_emit, push_walk, run_program, run_writing, start, stored_rowids,
     table_at, text, try_run, Rows, DATABASE, MAIN, READING, WRITING,
@@ -45,6 +46,7 @@ pub fn run() {
     choose_random_rowids();
     read_short_records();
     read_long_records();
+    read_columns_beside_long_values();
     delete_keys();
     delete_keys_that_may_be_missing();
     delete_keys_without_a_rowid();
@@ -813,6 +815,34 @@ fn read_long_records() {
     }
 }
 
+/// A column costs the pages up to its end, those of a long value in front of it among them, and none of them twice.
+fn read_columns_beside_long_values() {
+    let (vfs, mut machine) = open_machine();
+    let root = create_tree(&mut machine, TreeKind::Table);
+    let values = [integer(1), blob(&[7; 100_000]), text("end"), blob(&[8; 100_000])];
+    run_writing(&mut machine, |routine| {
+        let cursor = table_at(routine, root, 4);
+        push_insert_row(routine, cursor, 1, &values);
+    });
+    drop(machine);
+    let watched = WatchedVfs::new((*vfs).clone());
+    let mut machine = connect_watched(&watched);
+    // A page holds 508 bytes of a value.
+    for (columns, pages) in [(&[0][..], 0), (&[0, 1], 197), (&[2], 197), (&[2, 1, 0, 2], 197), (&[3, 0], 394)] {
+        watched.refuse(Refusal::Nothing);
+        let rows = try_run(&mut machine, |routine| {
+            let cursor = table_at(routine, root, 4);
+            push_walk(routine, cursor, Direction::Forwards, |routine| {
+                push_emit_entry(routine, cursor.into(), columns);
+            });
+        });
+        let expected = [integer(1)].into_iter().chain(columns.iter().map(|column| values[*column].clone()));
+        assert_eq!(rows, Ok(vec![expected.collect()]));
+        let calls = watched.calls();
+        assert!((pages..pages + 20).contains(&calls), "{:?} {}", columns, calls);
+    }
+}
+
 /// `DeleteKey` takes out the entry its values name, in whatever form they come.
 fn delete_keys() {
     let (_, mut machine) = open_machine();
@@ -1350,28 +1380,32 @@ fn open_written(write: impl FnOnce(&mut Btree)) -> Machine {
     connect(&vfs)
 }
 
-/// A fault of a record is an error for each column behind it, and none for those before it.
+/// A fault of a record is an error for each column behind it, and none for those before it, as in SQLite: only the last
+/// column shows that the record does not end with it, and a type that the format reserves is one of its column alone.
 fn read_damaged_records() {
-    // Each record with the columns that can be read, and the fault behind them.
-    let cases: [(&[u8], &[Value], RecordError); 7] = [
-        (&[], &[], RecordError::HeaderLength),
-        (&[0], &[], RecordError::HeaderLength),
-        (&[9, 1], &[], RecordError::HeaderLength),
-        (&[3, 9, 0x81], &[integer(1)], RecordError::CutType),
-        (&[3, 9, 10], &[integer(1)], RecordError::ReservedType),
-        (&[3, 1, 6, 5, 0], &[integer(5)], RecordError::ContentLength),
-        (&[2, 1, 5, 6], &[integer(5)], RecordError::LeftOver),
+    use RecordError::{ContentLength, CutType, HeaderLength, LeftOver, ReservedType};
+
+    // Each record with the integers of the first four columns, `None` for NULL.
+    let cases: [(&[u8], [Result<Option<i64>, RecordError>; 4]); 8] = [
+        (&[], [Err(HeaderLength); 4]),
+        (&[0], [Err(HeaderLength); 4]),
+        (&[9, 1], [Err(HeaderLength); 4]),
+        (&[3, 9, 0x81], [Ok(Some(1)), Err(CutType), Err(CutType), Err(CutType)]),
+        (&[4, 9, 10, 9], [Ok(Some(1)), Err(ReservedType), Ok(Some(1)), Ok(None)]),
+        (&[3, 1, 6, 5, 0], [Ok(Some(5)), Err(ContentLength), Err(ContentLength), Err(ContentLength)]),
+        (&[2, 1, 5, 6], [Err(LeftOver); 4]),
+        (&[3, 1, 1, 5, 6, 7], [Ok(Some(5)), Err(LeftOver), Err(LeftOver), Err(LeftOver)]),
     ];
     let root = page(2);
     let mut machine = open_written(|btree| {
         assert_eq!(btree.create_tree(TreeKind::Table), Ok(root));
         let cursor = btree.open_row_cursor(root);
-        for (rowid, (bytes, _, _)) in cases.iter().enumerate() {
+        for (rowid, (bytes, _)) in cases.iter().enumerate() {
             btree.insert_row(cursor, rowid as i64, bytes).unwrap();
         }
     });
-    for (rowid, (bytes, values, fault)) in cases.iter().enumerate() {
-        for column in 0..4 {
+    for (rowid, (bytes, answers)) in cases.iter().enumerate() {
+        for (column, answer) in answers.iter().enumerate() {
             let read = try_run(&mut machine, |routine| {
                 let cursor = table_at(routine, root, 4);
                 push_seek_integer(routine, cursor.into(), rowid as i64);
@@ -1379,10 +1413,7 @@ fn read_damaged_records() {
                 routine.push(Instruction::Column { cursor: cursor.into(), column, missing: Value::Null, into });
                 routine.push(Instruction::EmitRow { values: into.into() });
             });
-            let expected = match values.get(column) {
-                Some(value) => Ok(vec![vec![value.clone()]]),
-                None => Err(VmError::DamagedRecord(*fault)),
-            };
+            let expected = answer.map(|value| vec![vec![Value::from(value)]]).map_err(VmError::DamagedRecord);
             assert_eq!(read, expected, "{:?} {}", bytes, column);
         }
     }

@@ -623,10 +623,13 @@ argument itself.
 - Calls of routines take no stack, and statements that nest do, up to 16 kB each. So 16 go within one, by no setting.
   SQLite has no such bound: tables of FTS5 of which each has the one before for its content take one statement each, and
   1000 of them ended it by an overflow of a stack of 512 kB.
+- `Instruction::Column` reads a record up to the end of its value, and a further column of the row goes on from there.
+  So a small column in front of a large one costs none of the pages of that, and one behind it all of them: a table
+  whose large values stand last is read the fastest, as in SQLite.
 - A stored record can be longer than `length_limit`, or say so in a damaged file. The machine asks for its length before
-  it reads it: a value of it that is short enough is read alone, and all that needs the whole record is
-  `VmError::TooLong`. A seek in an index and the integrity check compare keys within `sqlite_btree`, which holds them
-  against the pages of the file and not against `length_limit`.
+  it reads it: a value that is short enough is read alone where it ends behind the limit, and all that needs the whole
+  record is `VmError::TooLong`. A seek in an index and the integrity check compare keys within `sqlite_btree`, which
+  holds them against the pages of the file and not against `length_limit`.
 - A sorter that failed on its temporary file has given up its records: each call answers the same error until `clear`.
 - Of the opcodes of SQLite these have no instruction, since the program can do without: `OP_OpenPseudo` (the columns of
   a sorter are read directly), the subtype `MEM_Cleared`, `OP_Expire`, `OP_MaxPgcnt`, the notes of EXPLAIN QUERY PLAN,

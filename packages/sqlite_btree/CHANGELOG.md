@@ -2,6 +2,14 @@
 
 What changed for a user of `rattlebell__sqlite_btree` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- read a payload from its start as far as it is needed (#111)
+  - `Btree::payload_start` gives a `PayloadStart`: the bytes that stand beside the entry, and the length of the whole.
+    `Btree::extend_payload` reads on, page by page.
+
 ## 0.2.0
 
 ### Breaking changes

@@ -2,6 +2,20 @@
 
 What changed for a user of `rattlebell__sqlite_vm` in each release, the newest first.
 
+## 0.3.1
+
+### Performance
+
+- read a record only up to the column that is asked for (#111)
+  - `Instruction::Column` read every overflow page of a row for its first column too. Now a column in front of a large
+    value costs none of the pages of that. The package builds on `rattlebell__sqlite_btree` 0.2.1 for it.
+
+### Fixes
+
+- judge a damaged record as SQLite does, column by column (#111)
+  - The last column of a record that does not end with it is an error of the code `SQLITE_CORRUPT`, where it gave a
+    value, and a column behind one of a type that the format reserves gives its value, where it was an error.
+
 ## 0.3.0
 
 ### Breaking changes
