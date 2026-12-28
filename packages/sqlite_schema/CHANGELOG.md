@@ -21,6 +21,14 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- rename with a virtual table what it keeps, and nothing else (#119)
+  - `ALTER TABLE … RENAME TO` goes by `keeps_shadow` of `rattlebell__sqlite_vm` 0.3.1. It took every table with the name
+    of a shadow table for one that gets a new name, so a table of the user under such a name, or a view over it, had the
+    rename refused.
+  - What a virtual table in the place of a shadow table keeps gets a new name too, so a view over it is in the way of
+    the rename, as in SQLite. It was left behind broken.
+  - `Modules::find_kept` gives the handle of such a table. By default it asks `declare`. A connection whose `declare`
+    fails a statement over a table that it cannot connect answers it by itself.
 - count a column, a literal, or a call without arguments alone as one level against `Limit::ExpressionDepth` wherever
   SQLite does (#112)
   - In a view or a trigger that holds in a common table, a window, a FILTER, and the ORDER BY of a call, for a SELECT
