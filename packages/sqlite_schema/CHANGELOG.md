@@ -12,6 +12,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `Numbering::next_copy_of` numbers a copy of a query, which has the same, and `Numbering::note_condition_height` and
     `Numbering::note_result_height` take a new height where a value took the place of a column alone.
 
+### Performance
+
+- find what counts of a long condition in one pass (#114)
+  - `BoundExpression::computed_part` looked at the operands of ANDs and ORs in one another once more for each of them. A
+    planner asks for it at every one, so a condition with 990 times `AND 1` behind it took seconds to plan.
+
 ### Fixes
 
 - count a column, a literal, or a call without arguments alone as one level against `Limit::ExpressionDepth` wherever
