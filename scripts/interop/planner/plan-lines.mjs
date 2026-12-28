@@ -1,36 +1,54 @@
 // A plan is a list of the rows of EXPLAIN QUERY PLAN, each { id, parent, detail }.
 
 const numberPattern = /\b(SUBQUERY |subquery-|join-)(\d+)/gu;
+const setPattern = /^(REUSE )?(?:CORRELATED )?LIST SUBQUERY (\d+)$/u;
+
+// The plan without the lines below each one that `replaceDetail` gives another text for, which it has then. It gives
+// null for a line that stays with all below it.
+const cutBelow = (plan, replaceDetail) =>
+{
+  const leftOut = new Set();
+
+  return plan.flatMap((line) =>
+  {
+    const { id, parent, detail } = line;
+    const isBelow = leftOut.has(parent);
+    const replaced = isBelow ? null : replaceDetail(detail);
+
+    if (isBelow || replaced !== null)
+    {
+      leftOut.add(id);
+    }
+
+    return isBelow ? [] : [{ ...line, detail: replaced ?? detail }];
+  });
+};
 
 // The plan where each query behind an IN that has its lines a second time is said to be used again. SQLite writes one
 // that reads the row at hand from a copy each time, so the queries that it makes for the windows there have new numbers.
 export const withReusedSets = (plan) =>
 {
   const seenNumbers = new Set();
-  const leftOut = new Set();
 
-  return plan.flatMap((line) =>
+  return cutBelow(plan, (detail) =>
   {
-    const { id, parent, detail } = line;
-    const number = /^(?:CORRELATED )?LIST SUBQUERY (\d+)$/u.exec(detail)?.[1];
+    const [, reuse, number] = setPattern.exec(detail) ?? [];
+
+    if (number === undefined || reuse !== undefined)
+    {
+      return null;
+    }
+
     const isSeen = seenNumbers.has(number);
+    seenNumbers.add(number);
 
-    if (leftOut.has(parent) || isSeen)
-    {
-      const isWithin = leftOut.has(parent);
-      leftOut.add(id);
-
-      return isWithin ? [] : [{ ...line, detail: `REUSE ${detail}` }];
-    }
-
-    if (number !== undefined)
-    {
-      seenNumbers.add(number);
-    }
-
-    return [line];
+    return isSeen ? `REUSE ${detail}` : null;
   });
 };
+
+// The lines where no query behind an IN tells whether it is used again.
+const withBareSets = (lines) =>
+  cutBelow(lines, (detail) => setPattern.test(detail) ? detail.replace(/^REUSE /u, '') : null);
 
 const listLinesBelow = (plan, place) =>
 {
@@ -47,8 +65,12 @@ const hasSameShape = (lines, others) =>
   return write(lines) === write(others);
 };
 
+const listNumbers = (lines) =>
+  lines.flatMap(({ detail }) => [...detail.matchAll(numberPattern)].map(([, , number]) => number));
+
 // The plan where a query for a value that has its lines a second time has the numbers of the first time there. SQLite
-// writes the first operand of a BETWEEN and of a CASE from a copy each time too.
+// writes the first operand of a BETWEEN and of a CASE, and a row in front of an IN, from a copy each time too. A set
+// within such a query has its lines the first time alone, and is used again then.
 export const withFirstNumbers = (plan) =>
 {
   const firstPlaces = new Map();
@@ -59,12 +81,19 @@ export const withFirstNumbers = (plan) =>
     const number = /^(?:CORRELATED )?SCALAR SUBQUERY (\d+)$/u.exec(detail)?.[1];
     const firstPlace = firstPlaces.get(number) ?? place;
     const lines = listLinesBelow(numbered, place);
-    const firstLines = listLinesBelow(numbered, firstPlace);
+    const compared = withBareSets(lines);
+    const firstCompared = withBareSets(listLinesBelow(numbered, firstPlace));
 
-    if (number !== undefined && hasSameShape(lines, firstLines))
+    if (number !== undefined && hasSameShape(compared, firstCompared))
     {
       firstPlaces.set(number, firstPlace);
-      numbered.splice(place + 1, lines.length, ...lines.map((line, i) => ({ ...line, detail: firstLines[i].detail })));
+      const firstNumbers = listNumbers(firstCompared);
+      const newNumbers = new Map(listNumbers(compared).map((own, i) => [own, firstNumbers[i]]));
+      const renumbered = lines.map((line) => ({
+        ...line,
+        detail: line.detail.replaceAll(numberPattern, (_, name, own) => `${name}${newNumbers.get(own) ?? own}`),
+      }));
+      numbered.splice(place + 1, lines.length, ...renumbered);
     }
   }
 
