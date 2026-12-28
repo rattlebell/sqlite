@@ -495,10 +495,14 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   SQLite in turn sorts the one row of `SELECT DISTINCT v … ORDER BY v` once more. The answers are the same but for
   `random()`.
 - **Conditions over the rows of a RIGHT JOIN without a match.** SQLite checks a condition with a query that reads the row
-  around it behind the others. It decides that for these rows once it has written the join, when a query in a condition
-  has already lost what nobody reads of it. In `WHERE (SELECT t.a) AND (SELECT 1 FROM (SELECT (SELECT y) FROM q))` the
-  second query reads no row around any more by then, so it is checked first there. Here both keep the order of the
-  statement. The rows are the same.
+  around it behind the others. For these rows, and for the sides of an OR over them, it decides that once it has written
+  the join. A rewrite can have taken that query out of the condition by then: an EXISTS that joined the rows around it, or
+  a result or an ORDER BY that nobody reads. Here it is decided before the queries in the conditions are rewritten. So
+  `(SELECT 1 FROM t WHERE a = 77 AND EXISTS (SELECT 1 FROM u WHERE x = a))` is checked at its place there, and behind the
+  others here, which the plan shows. The rows are the same, but the order can decide between an answer and an error. With
+  that condition in the place of `…`, `SELECT t.a FROM u RIGHT JOIN t ON u.x = t.a + 1000 WHERE … AND
+  json_extract(coalesce(u.y, t.b), '$.x') IS NULL` gives no row in SQLite. Here it ends with `malformed JSON` where a `b`
+  is no JSON.
 - **A fault in an order or a result that nobody sees.** Where the rows of a query behind FROM are joined to others,
   SQLite leaves out its ORDER BY before it looks for a misused aggregate or a row value out of place in it. So
   `SELECT 1 FROM v, t` over `CREATE VIEW v AS SELECT 1 AS y FROM t ORDER BY avg(c)` runs there. Here `sqlite_schema`
