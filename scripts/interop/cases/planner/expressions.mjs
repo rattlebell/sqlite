@@ -155,6 +155,19 @@ const depths = [
 ].flatMap(([before, behind]) =>
   [800, 1100].map((count) => `SELECT ${nest(count, before, behind)} FROM one`));
 
+// A planner asks at every level of a chain what of it is computed. These chains stay just below the limit of 1,000
+// levels, and one stands several times in a statement, so that a search which starts over at each level gives no answer
+// in time.
+const besideConstants = [[' AND 1', 990], [' OR 0', 990], [' OR 0 AND 1', 495]].flatMap(([constants, count]) =>
+{
+  const condition = `a > 0${constants.repeat(count)}`;
+
+  return [
+    `SELECT ${Array(8).fill(condition).join(', ')} FROM one`,
+    `SELECT a FROM one GROUP BY a HAVING ${condition} ORDER BY ${condition}`,
+  ];
+});
+
 // The first count of a depth is one that SQLite takes, and the second one that it refuses, in any encoding alike.
 export const plannerExpressionCases = [
   ...encodings.map((encoding) => ({
@@ -165,9 +178,10 @@ export const plannerExpressionCases = [
     { name: 'faults in expressions', setup: tables, statements: faults },
     { name: 'stored and generated columns', setup: tables, statements: stored },
   ]),
-  {
-    name: 'planner: deep expressions, UTF-8',
-    run: (bench) =>
-      compareStatements(bench, depths, { setup: ['CREATE TABLE one(a)', 'INSERT INTO one VALUES (1)'] }),
-  },
+  ...Object.entries({ 'deep expressions': depths, 'long conditions with constants': besideConstants }).map(
+    ([name, statements]) => ({
+      name: `planner: ${name}, UTF-8`,
+      run: (bench) =>
+        compareStatements(bench, statements, { setup: ['CREATE TABLE one(a)', 'INSERT INTO one VALUES (1)'] }),
+    })),
 ];
