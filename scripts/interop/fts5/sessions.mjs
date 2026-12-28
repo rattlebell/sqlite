@@ -1,4 +1,5 @@
 import { expectNoDifferences } from '../differences.mjs';
+import { adaptFailure } from '../planner/databases.mjs';
 import {
   findDamage, findDifferences, openSession, openSessionFiles, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
 } from '../planner/sessions.mjs';
@@ -31,6 +32,7 @@ export const findSearchDifferences = (session, statements, options = {}) =>
   return findDifferences(session, statements.map((sql) => ({
     toComparedRows: roundRows,
     toComparedCounters: leaveOutTotal,
+    adaptFailure: (sqliteFailure, packageFailure) => adaptFailure(sql, sqliteFailure, packageFailure),
     ...options,
     sql: encodeStatement(sql),
   })));

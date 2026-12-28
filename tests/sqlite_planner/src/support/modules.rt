@@ -20,8 +20,9 @@ struct Held {
     modules: Vec<SharedModule>,
     /// The newest handle of each table.
     tables: BTreeMap<TableKey, HeldTable>,
-    /// The tables that a statement named while nobody had connected them.
-    unconnected: BTreeSet<TableKey>,
+    /// The tables that a statement came upon while nobody had connected them, each with whether it needs the table.
+    /// Else it is one of `Modules::find_kept`.
+    unconnected: BTreeMap<TableKey, bool>,
     /// The tables that could not be connected for the question that is being answered.
     refused: BTreeSet<TableKey>,
 }
@@ -42,24 +43,30 @@ impl ConnectedModules {
         self.held().modules.push(module);
     }
 
-    /// The tables that statements named since the last call and that have to be connected first. One that the catalog
-    /// does not have is new, and its CREATE VIRTUAL TABLE connects it.
-    pub fn take_unconnected(&self, catalog: &Catalog) -> Vec<Arc<VirtualTable>> {
+    /// The tables that statements came upon since the last call and that have to be connected first, each with whether
+    /// it is needed. One that the catalog does not have is new, and its CREATE VIRTUAL TABLE connects it.
+    pub fn take_unconnected(&self, catalog: &Catalog) -> Vec<(Arc<VirtualTable>, bool)> {
         let mut held = self.held();
         let is_known = |key: &TableKey| key.0.is_empty() || is_in_schema(key, catalog);
-        let named = mem::take(&mut held.unconnected).into_iter().filter(is_known);
-        named.filter_map(|key| held.tables.get(&key).map(|table| Arc::clone(&table.handle))).collect()
+        let named = mem::take(&mut held.unconnected).into_iter().filter(|(key, _)| is_known(key));
+        let handle_of = |key: &TableKey| held.tables.get(key).map(|table| Arc::clone(&table.handle));
+        named.filter_map(|(key, is_needed)| Some((handle_of(&key)?, is_needed))).collect()
     }
 
-    /// Refuses a table that could not be connected, until `forget_refusals`.
+    /// Refuses a table that could not be connected, for the question that is being answered.
     pub fn refuse(&self, table: &Arc<VirtualTable>) {
         let mut held = self.held();
         let key = held.tables.iter().find(|(_, held)| Arc::ptr_eq(&held.handle, table)).map(|(key, _)| key.clone());
         held.refused.extend(key);
     }
 
-    pub fn forget_refusals(&self) {
-        self.held().refused.clear();
+    /// What `job` gives, which answers a question of its own: no table is refused for it yet, and those that it refuses
+    /// are so for nothing else. A constructor can ask one within another.
+    pub fn within_question<Answer>(&self, job: impl FnOnce() -> Answer) -> Answer {
+        let around = mem::take(&mut self.held().refused);
+        let answer = job();
+        self.held().refused = around;
+        answer
     }
 
     /// Forgets the tables of a database that the catalog does not have any more, since a table that is made again under
@@ -82,7 +89,7 @@ impl Held {
 
     /// The table `key` of a module. The handle that is held stays, also while its constructor runs, unless it ended or
     /// was made from something else: then `new` takes its place.
-    fn table_of(&mut self, key: TableKey, module: &str, arguments: Vec<String>, new: VirtualTable) -> ModuleTable {
+    fn hold(&mut self, key: TableKey, module: &str, arguments: Vec<String>, new: VirtualTable) -> Arc<VirtualTable> {
         let is_kept = |table: &&HeldTable| {
             let handle = &table.handle;
             // Until it is connected its name counts to the letter, since the constructor gets that: a CREATE that never
@@ -92,13 +99,19 @@ impl Held {
         };
         let kept = self.tables.get(&key).filter(is_kept).map(|table| Arc::clone(&table.handle));
         let handle = kept.unwrap_or_else(|| Arc::new(new));
+        let table = HeldTable { handle: Arc::clone(&handle), module: module.to_string(), arguments };
+        self.tables.insert(key, table);
+        handle
+    }
+
+    /// The same with what the table says of itself, for a statement that needs it.
+    fn table_of(&mut self, key: TableKey, module: &str, arguments: Vec<String>, new: VirtualTable) -> ModuleTable {
+        let handle = self.hold(key.clone(), module, arguments.clone(), new);
         let declaration = handle.declaration().unwrap_or_else(|| {
-            self.unconnected.insert(key.clone());
+            self.unconnected.insert(key, true);
             self.stand_in(module, &arguments)
         });
         let is_writable = handle.is_writable();
-        let table = HeldTable { handle: Arc::clone(&handle), module: module.to_string(), arguments };
-        self.tables.insert(key, table);
         ModuleTable { handle, declaration, is_writable }
     }
 
@@ -116,14 +129,25 @@ impl Modules for ConnectedModules {
     fn declare(&self, request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
         let mut held = self.held();
         let Some(module) = held.module_named(&request.module.to_string()) else { return Ok(None) };
-        let (database, table) = (request.database.to_string(), request.table.to_string());
-        let arguments: Vec<String> = request.arguments.iter().map(|argument| argument.to_string()).collect();
-        let key = key_of(&database, &table);
+        let (key, arguments, new) = table_to_hold(&module, request);
         if held.refused.contains(&key) {
-            return Err(text(&format!("vtable constructor failed: {}", table)));
+            return Err(text(&format!("vtable constructor failed: {}", request.table)));
         }
-        let new = VirtualTable::new(Arc::clone(&module), database, table, arguments.clone());
         Ok(Some(held.table_of(key, module.name(), arguments, new)))
+    }
+
+    fn find_kept(&self, request: &ModuleRequest<'_>) -> Option<Arc<VirtualTable>> {
+        let mut held = self.held();
+        let module = held.module_named(&request.module.to_string())?;
+        let (key, arguments, new) = table_to_hold(&module, request);
+        if held.refused.contains(&key) {
+            return None;
+        }
+        let handle = held.hold(key.clone(), module.name(), arguments, new);
+        if handle.declaration().is_none() {
+            held.unconnected.entry(key).or_insert(false);
+        }
+        Some(handle)
     }
 
     fn find_eponymous(&self, name: &Text) -> Option<ModuleTable> {
@@ -138,6 +162,15 @@ impl Modules for ConnectedModules {
         let module = self.held().module_named(&module.to_string());
         module.is_some_and(|module| module.is_shadow_name(&suffix.to_string()))
     }
+}
+
+/// The key of a table of a schema, its arguments, and a new handle for it, as `Held::hold` takes them.
+fn table_to_hold(module: &SharedModule, request: &ModuleRequest<'_>) -> (TableKey, Vec<String>, VirtualTable) {
+    let (database, table) = (request.database.to_string(), request.table.to_string());
+    let key = key_of(&database, &table);
+    let arguments: Vec<String> = request.arguments.iter().map(|argument| argument.to_string()).collect();
+    let new = VirtualTable::new(Arc::clone(module), database, table, arguments.clone());
+    (key, arguments, new)
 }
 
 /// Whether the catalog has a virtual table of these names.

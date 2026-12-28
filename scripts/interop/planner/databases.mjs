@@ -97,7 +97,8 @@ const adaptAlterationFailure = (statement, sqliteFailure, packageFailure) =>
   return { ...sqliteFailure, stage: 'preparing', code: null, place: place };
 };
 
-const adaptFailure = (statement, sqliteFailure, packageFailure) =>
+// The failure of sqlite3 as the package is expected to have it, for a statement that may change the schema.
+export const adaptFailure = (statement, sqliteFailure, packageFailure) =>
 {
   // Of two faults a syntax error goes first in the package, which parses the whole statement before it looks at a name.
   const isParsedFirst = sqliteFailure.stage === 'preparing' && / syntax error$/u.test(packageFailure?.message ?? '');

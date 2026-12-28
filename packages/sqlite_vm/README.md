@@ -199,7 +199,9 @@ Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.htm
   name of the table, and one that hands on the failure of a program it ran keeps the text of that.
 - `Table` answers the plan for a question, opens a `TableScan` for each cursor, and gives its `TableWriter` and its own
   form of a function, a `HostedFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
-  `check_integrity` do nothing unless a table that keeps something in the database says what.
+  `check_integrity` do nothing unless a table that keeps something in the database says what. `keeps_shadow` says which
+  of the tables that `Module::is_shadow_name` takes for shadow tables `rename` takes along: all, unless a table says
+  otherwise.
 - `TableWriter::update` is one change of a row under a `ConflictResolution`. The other methods are the points of the
   transaction and its savepoints, for a table that keeps rows in memory.
 - A module can stand around another one and change what passes between that and the machine, as a layer that turns texts
@@ -546,10 +548,10 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `Machine::reader`, runs an `Instruction::VirtualSettle` first, by which every such table hears both.
 - **Sorting.** `sorter` gives a `Sorter` over the temporary files and the memory limit of the machine. It belongs to the
   module, and no statement ends it.
-- **Bounds.** Nested statements go at most 16 deep, then `VmError::StatementsTooDeep`, since each one takes a part of the
-  stack. They count for the instruction limit of the statement around them and, where that asks the progress hook, for
-  this too. The other limits of the machine hold for each. So a `sync` that never ends is stopped by the instruction
-  limit alone.
+- **Bounds.** Nested statements go at most 16 deep, by no setting, then `VmError::StatementsTooDeep`, since each one
+  takes a part of the stack. SQLite has no such bound. They count for the instruction limit of the statement around them
+  and, where that asks the progress hook, for this too. The other limits of the machine hold for each. So a `sync` that
+  never ends is stopped by the instruction limit alone.
 
 ## What the compiler of a connection has to hold
 
@@ -618,10 +620,8 @@ argument itself.
   with more than 32766 parameters, and a Bloom filter with no byte or more than 10000000. The last two are the limits of
   SQLite.
 - A text, a blob, and a record have at most `MachineSettings::length_limit` bytes, and calls of routines nest at most
-  `MachineSettings::depth_limit` deep. The defaults are those of SQLite. `instruction_limit` has none.
-- Calls of routines take no stack, and statements that nest do, up to 22 kB each. So 16 go within one, by no setting.
-  SQLite has no such bound: tables of FTS5 of which each has the one before for its content take one statement each, and
-  1000 of them ended it by an overflow of a stack of 512 kB.
+  `MachineSettings::depth_limit` deep, which takes no stack. The defaults are those of SQLite. `instruction_limit` has
+  none.
 - `Instruction::Column` reads a record up to the end of its value, and a further column of the row goes on from there.
   So a small column in front of a large one costs none of the pages of that, and one behind it all of them: a table
   whose large values stand last is read the fastest, as in SQLite. A value that has no bytes in the record, which are
