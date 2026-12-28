@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowReference};
 use crate::bound::parts::{TreePart, TreePartMut};
 use crate::bound::query::{BoundCore, BoundSelect};
+use crate::definition::table::ColumnIndex;
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::walk::Step;
 
@@ -21,14 +22,25 @@ pub struct SourceId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryId(u32);
 
-/// Gives the sources and the queries of one statement their numbers. `PreparedStatement::numbering` goes on behind
-/// those of the statement, so that what a planner adds to it, or copies in it, shares no number with what is there.
+/// Gives the sources and the queries of one statement their numbers, and knows by those how high the conditions and the
+/// results of a query are. `PreparedStatement::numbering` goes on behind those of the statement, so that what a planner
+/// adds to it, or copies in it, shares no number with what is there.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Numbering {
     /// The number of the source that comes next.
     source: u32,
-    /// That of the query that comes next.
-    query: u32,
+    /// The heights of each query so far, by its number, or `None` for one of `next_query` that nobody noted any of. The
+    /// number of the query that comes next is how many there are. Copies share theirs.
+    queries: Vec<Option<Arc<NotedHeights>>>,
+}
+
+/// The heights of a query as the binder counted them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct NotedHeights {
+    /// `Numbering::condition_height`
+    pub(crate) condition: Option<u32>,
+    /// `Numbering::result_height` of each result.
+    pub(crate) results: Vec<u32>,
 }
 
 /// The new numbers of what stands inside of a copy, by the old ones.
@@ -55,17 +67,88 @@ impl QueryId {
 impl Numbering {
     /// One that nothing has a number of.
     pub(crate) fn new() -> Numbering {
-        Numbering { source: 0, query: 0 }
+        Numbering { source: 0, queries: Vec::new() }
     }
 
     /// The number of another source. A statement that has more of them than numbers is an error.
     pub fn next_source(&mut self) -> Result<SourceId, SchemaError> {
-        take_number(&mut self.source).map(SourceId)
+        let number = self.source;
+        self.source = number.checked_add(1).ok_or(SchemaErrorKind::TooLarge)?;
+        Ok(SourceId(number))
     }
 
-    /// The number of another query. A statement that has more of them than numbers is an error.
+    /// The number of another query that is no copy, whose heights nobody knows. A copy of a query takes
+    /// `next_copy_of`. A statement that has more of them than numbers is an error.
     pub fn next_query(&mut self) -> Result<QueryId, SchemaError> {
-        take_number(&mut self.query).map(QueryId)
+        self.number_query(None)
+    }
+
+    /// The number of a copy of a query, whose `condition_height` and `result_height` are those of the query.
+    pub fn next_copy_of(&mut self, query: QueryId) -> Result<QueryId, SchemaError> {
+        self.number_query(self.heights_of(query).cloned())
+    }
+
+    /// How many levels WHERE and the conditions of the joins of a query have together, by the count that
+    /// `Limit::ExpressionDepth` holds them to, or `None` for a query without any. It knows the queries that `prepare`
+    /// bound from a text, and their copies by `renew`, `renew_expression`, and `next_copy_of`. For any other one, such
+    /// as that of a foreign key or one with a number of `next_query`, it is `None` whatever the query holds.
+    ///
+    /// Whoever puts the conditions of two queries together has one level more than the higher one of them, as SQLite
+    /// does, and what takes the place of a column within a condition changes nothing of its height. But a condition
+    /// that is one column alone is as high as what takes its place from then on: `result_height` of the result that it
+    /// stands for, and one more for a COLLATE around that. Where an outer join can leave the query without a row,
+    /// SQLite puts a mark around each result but a column of the source that takes its place, and the mark has no
+    /// height, whatever is in it. A result that is one column alone goes by the same rule. `note_condition_height` and
+    /// `note_result_height` take the new height. An alias alone has that of its result here already.
+    ///
+    /// It is 0 for a column, a literal, or a call without arguments alone in a stored text, but not in what SQLite
+    /// copies whole there or not at all: a common table, a window, a FILTER, the ORDER BY of a call, a SELECT that is a
+    /// step of a trigger, and what stands behind ON CONFLICT. Nor is it for a call with a window or a FILTER.
+    pub fn condition_height(&self, query: QueryId) -> Option<u32> {
+        self.heights_of(query)?.condition
+    }
+
+    /// How many levels a result of a query has, by the same count and for the same queries as `condition_height`, or
+    /// `None` for any other query and behind the last result.
+    pub fn result_height(&self, query: QueryId, column: ColumnIndex) -> Option<u32> {
+        self.heights_of(query)?.results.get(column.position()).copied()
+    }
+
+    /// Notes what `condition_height` of a query is from now on, for whoever puts a value of this height in the place of
+    /// a condition that is one column alone. A query whose heights nobody knows stays so.
+    pub fn note_condition_height(&mut self, query: QueryId, height: u32) {
+        if let Some(heights) = self.heights_mut(query) {
+            heights.condition = Some(height);
+        }
+    }
+
+    /// The same for `result_height` and a result that is one column alone.
+    pub fn note_result_height(&mut self, query: QueryId, column: ColumnIndex, height: u32) {
+        if let Some(noted) = self.heights_mut(query).and_then(|heights| heights.results.get_mut(column.position())) {
+            *noted = height;
+        }
+    }
+
+    /// Notes the heights of a query that has its number from here.
+    pub(crate) fn note_heights(&mut self, query: QueryId, heights: NotedHeights) {
+        if let Some(noted) = self.queries.get_mut(query.0 as usize) {
+            *noted = Some(Arc::new(heights));
+        }
+    }
+
+    fn heights_of(&self, query: QueryId) -> Option<&Arc<NotedHeights>> {
+        self.queries.get(query.0 as usize)?.as_ref()
+    }
+
+    /// The heights of a query to change, apart from those of its copies.
+    fn heights_mut(&mut self, query: QueryId) -> Option<&mut NotedHeights> {
+        self.queries.get_mut(query.0 as usize)?.as_mut().map(Arc::make_mut)
+    }
+
+    fn number_query(&mut self, heights: Option<Arc<NotedHeights>>) -> Result<QueryId, SchemaError> {
+        let number = u32::try_from(self.queries.len()).map_err(|_| SchemaErrorKind::TooLarge)?;
+        self.queries.push(heights);
+        Ok(QueryId(number))
     }
 
     /// A copy of a query that can stand in the statement beside it: each source and each query in it gets a number of
@@ -109,7 +192,8 @@ impl Renewal<'_> {
                 continue;
             };
             let query = Arc::make_mut(query);
-            query.id = renewed(&mut self.queries, query.id, self.numbering, Numbering::next_query)?;
+            let old = query.id;
+            query.id = renewed(&mut self.queries, old, self.numbering, |numbering| numbering.next_copy_of(old))?;
             query.is_copy = true;
             for source in &mut query.sources {
                 source.id = renewed(&mut self.sources, source.id, self.numbering, Numbering::next_source)?;
@@ -141,7 +225,7 @@ fn renewed<Id: Copy + Ord>(
     known: &mut BTreeMap<Id, Id>,
     old: Id,
     numbering: &mut Numbering,
-    next: fn(&mut Numbering) -> Result<Id, SchemaError>,
+    next: impl FnOnce(&mut Numbering) -> Result<Id, SchemaError>,
 ) -> Result<Id, SchemaError> {
     if let Some(id) = known.get(&old) {
         return Ok(*id);
@@ -149,10 +233,4 @@ fn renewed<Id: Copy + Ord>(
     let id = next(numbering)?;
     known.insert(old, id);
     Ok(id)
-}
-
-fn take_number(next: &mut u32) -> Result<u32, SchemaError> {
-    let number = *next;
-    *next = number.checked_add(1).ok_or(SchemaErrorKind::TooLarge)?;
-    Ok(number)
 }

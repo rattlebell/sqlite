@@ -2,6 +2,24 @@
 
 What changed for a user of `rattlebell__sqlite_schema` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- tell how high the conditions and the results of a query are (#112)
+  - `Numbering::condition_height` gives the levels that WHERE and the conditions of the joins of a query have together,
+    by the count of `Limit::ExpressionDepth`, and `Numbering::result_height` those of one of its results.
+    `Numbering::next_copy_of` numbers a copy of a query, which has the same, and `Numbering::note_condition_height` and
+    `Numbering::note_result_height` take a new height where a value took the place of a column alone.
+
+### Fixes
+
+- count a column, a literal, or a call without arguments alone as one level against `Limit::ExpressionDepth` wherever
+  SQLite does (#112)
+  - In a view or a trigger that holds in a common table, a window, a FILTER, and the ORDER BY of a call, for a SELECT
+    that is a step of a trigger, and behind ON CONFLICT there. `count(*) OVER ()` and `count(*) FILTER (…)` count so
+    everywhere, and so does all that ALTER TABLE reads. A text at the very edge of the limit can be refused by that.
+
 ## 0.2.0
 
 ### Breaking changes
