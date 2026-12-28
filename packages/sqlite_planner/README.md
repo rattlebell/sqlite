@@ -416,7 +416,9 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   `(a, b) = (VALUES (1, 2), (3, 4))`. So are those that stand for a value in a result of the right side of a LEFT JOIN
   over which rows are gathered. And a condition such as `a IN (SELECT …)` that goes into each query of a UNION ALL
   behind FROM has its rows gathered once here, where SQLite gathers them again for a query whose `a` has another
-  affinity, as a constant between columns does. The answer is the same.
+  affinity, as a constant between columns does. Where SQLite finds the rows of a set again, it does not plan the query
+  of that set once more, and here it is planned. Both take the number of rows of a view from the last plan of it, so
+  behind such a set over a view two loops that cost the same can stand the other way round. The answer is the same.
 - **A row of values without a row.** Where OFFSET skips every row of a query for a row of values, all its values are
   NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the
   others of the last row, if DISTINCT dropped that one. So over a table with two rows
@@ -426,7 +428,8 @@ page many times, which is damage, a walk can take very long, as in SQLite.
 - **A row in front of IN and a compound that ends in VALUES.** Over `(a, b) IN (SELECT … EXCEPT VALUES (1, 4))` SQLite
   3.55.0 searches by some of the values with fewer results of the queries, by which EXCEPT and INTERSECT compare other
   rows, and loses rows such as `(1, 2)` once an index has `a`. Here the queries behind such an IN keep all results, so
-  no such search is chosen, also for UNION, where SQLite still gives the right rows.
+  no such search is chosen, also for UNION, where SQLite still gives the right rows. Several rows of VALUES of which one
+  computes a window are such a UNION ALL too, as in `(1, b) IN (VALUES (1, count(*) OVER ()), (1, 2))`.
 - **A whole number in the GROUP BY of a query with windows.** SQLite 3.55.0 looks at the terms once more in the query
   that it makes for the windows. If a term names a result such as `1`, that counts as the place of a result again, and
   now one of that other query. So `SELECT 1, b, sum(2) OVER () FROM t GROUP BY 1` is grouped by `b` there, and
@@ -436,6 +439,12 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   aggregate stands, once a query with windows holds a compound that has the aggregate in another query than its last
   one. As in `SELECT (SELECT max(t.a) UNION SELECT 1), sum(t.a) OVER () FROM t GROUP BY t.b`, it refuses that with
   `misuse of aggregate: max()`. Here the statement runs.
+- **An aggregate of the query around beside a window.** In `SELECT (SELECT count(k.c) + sum(1) OVER () FROM u) FROM k
+  GROUP BY k.c` the count is one of the outer query. If `k` is a view that goes up and its `c` is a constant, the
+  argument names no column of `k` any more. As SQLite 3.55.0 writes the query with the window then, it takes that query
+  for one with an aggregate of its own, so it has one row, also over an empty `u`. Here it has the rows of `u`. Beside
+  several windows such an aggregate also keeps a view with an ORDER BY a query of its own there, as in
+  `SELECT last_value((SELECT count(t.a) FROM v)) OVER (), ntile(2) OVER () FROM t`, with the same rows.
 - **FILTER over a frame that begins behind its row.** For a frame such as `ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED
   FOLLOWING`, without EXCLUDE, SQLite 3.55.0 has a function pass over the first two rows of a partition, which are in no
   frame, but does not count those that FILTER leaves out. So it passes over later rows in their place, which belong to
