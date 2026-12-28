@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-const ANSWER_TIMEOUT_MS = 10_000;
+// The longest answer of the cases takes 9 seconds on a processor of its own, and a runner of CI with a case on each of
+// its processors can be a good deal slower. So this ends only a program that hangs.
+const ANSWER_TIMEOUT_MS = 60_000;
 
 // Starts a program that answers each command on its input before it reads the next. Besides what a spawn takes, params
 // holds formatCommand, which gives the text of a command with one character for each byte, as latin1 reads them,
