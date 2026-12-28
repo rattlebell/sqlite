@@ -17,6 +17,7 @@ use crate::expression::known_rows::KnownRows;
 use crate::expression::sort_term::ordered_expressions;
 use crate::expression::window::WindowStep;
 use crate::expression::written_results::WrittenResults;
+use crate::rewrite::narrowed::NarrowedQueries;
 
 /// How many sources one FROM has at most. `SQLITE_MAX_SRCLIST` in `sqliteInt.h`.
 const MAXIMUM_SOURCES: usize = 200;
@@ -52,21 +53,36 @@ pub(crate) struct OpenQuery {
     pub(crate) fixed_rows: Vec<FixedRow>,
 }
 
-/// Whether a result is one of `OpenQuery::unread_results` once nobody reads it.
-pub(crate) fn has_unread_parts(result: &BoundExpression) -> bool {
-    !result.parts().is_empty()
-}
-
 /// What stands around a query and says what may go up into it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Surroundings {
-    /// Whether a LIMIT ends it.
-    pub(crate) has_limit: bool,
-    /// Whether an OFFSET stands with that.
-    pub(crate) has_offset: bool,
+    /// The LIMIT that ends it.
+    pub(crate) limit: LimitAround,
     pub(crate) part: QueryPart,
     /// Whether it joins the rows of an UPDATE to what stands behind the FROM of that. `SF_UpdateFrom`.
     pub(crate) is_of_update: bool,
+}
+
+/// What a rewrite has to know of the LIMIT of a query. `pLimit` of `Select` in `sqliteInt.h`.
+#[derive(Debug, Clone, Copy, Default, std::cmp::PartialEq)]
+pub(crate) enum LimitAround {
+    /// There is none.
+    #[default]
+    Never,
+    /// It ends the rows, and all before its end go out.
+    WithoutOffset,
+    /// Its OFFSET leaves out the first rows.
+    WithOffset,
+}
+
+impl LimitAround {
+    pub(crate) fn of(limit: Option<&BoundLimit>) -> LimitAround {
+        match limit {
+            None => LimitAround::Never,
+            Some(BoundLimit { offset: None, .. }) => LimitAround::WithoutOffset,
+            Some(BoundLimit { offset: Some(_), .. }) => LimitAround::WithOffset,
+        }
+    }
 }
 
 /// Where a `SELECT …` stands among others.
@@ -156,11 +172,37 @@ fn refusal(kind: ParseErrorKind) -> PlanError {
     PlanErrorKind::Schema(SchemaErrorKind::Statement(kind)).into()
 }
 
-/// The height of an expression that a rewrite puts around one of this height. SQLite takes none of more than `maximum`
-/// levels. `sqlite3ExprCheckHeight` in `expr.c`.
-pub(crate) fn height_around(inner: u32, maximum: u32) -> Result<u32, PlanError> {
-    let height = inner.saturating_add(1);
+/// The height of an expression whose operands have these heights: one more than the highest of them. `exprSetHeight` in
+/// `expr.c`.
+pub(crate) fn height_over(operands: &[u32]) -> u32 {
+    operands.iter().copied().max().unwrap_or(0).saturating_add(1)
+}
+
+/// The same for one that a rewrite puts around its operands. SQLite takes none of more than `maximum` levels.
+/// `sqlite3ExprCheckHeight` in `expr.c`.
+pub(crate) fn height_around(operands: &[u32], maximum: u32) -> Result<u32, PlanError> {
+    let height = height_over(operands);
     if height > maximum { Err(refusal(ParseErrorKind::ExpressionTooDeep { maximum })) } else { Ok(height) }
+}
+
+/// Puts a NULL in the place of each result that nobody reads. `is_unread` gets each one with its place. Those that have
+/// parts it gives back with their places, for `OpenQuery::unread_results`.
+pub(crate) fn leave_out(
+    results: &mut [BoundExpression],
+    is_unread: impl Fn(usize, &BoundExpression) -> bool,
+) -> Vec<(usize, BoundExpression)> {
+    let mut unread = Vec::new();
+    for (place, result) in results.iter_mut().enumerate() {
+        if !is_unread(place, result) {
+            continue;
+        }
+        let null = BoundExpression::plain(BoundExpressionKind::Literal(Value::Null));
+        let result = std::mem::replace(result, null);
+        if !result.parts().is_empty() {
+            unread.push((place, result));
+        }
+    }
+    unread
 }
 
 /// The new numbers of these sources.
@@ -177,11 +219,11 @@ impl OpenQuery {
         mut query: BoundQuery,
         order_by: Vec<ResultOrder>,
         surroundings: Surroundings,
-        (known_rows, numbering): (&KnownRows, &Numbering),
+        (known_rows, narrowed, numbering): (&KnownRows, &NarrowedQueries, &Numbering),
     ) -> OpenQuery {
         let conditions = Condition::take_all(&mut query);
-        let unread_results = known_rows.cut_query(query.id).map(|cut| cut.unread.clone());
-        let pushed_height = known_rows.pushed_heights.get(&query.id).copied();
+        let unread_results = narrowed.unread_results.get(&query.id).cloned();
+        let pushed_height = narrowed.pushed_heights.get(&query.id).copied();
         OpenQuery {
             written_results: WrittenResults::of(&query, known_rows),
             conditions,
@@ -205,7 +247,7 @@ impl OpenQuery {
         query: BoundQuery,
         order_by: Vec<ResultOrder>,
         surroundings: Surroundings,
-        known: (&KnownRows, &Numbering),
+        known: (&KnownRows, &NarrowedQueries, &Numbering),
     ) -> OpenQuery {
         let routines = query.sources.iter().map(|source| source.id).collect();
         let origins = SourceOrigins { routines, ..SourceOrigins::default() };
@@ -231,21 +273,18 @@ impl OpenQuery {
     /// `sqlite3PExpr` in `expr.c`.
     pub(crate) fn raise_conditions(&mut self, height: Option<u32>, maximum: u32) -> Result<(), PlanError> {
         self.condition_height = match (height, self.condition_height) {
-            (Some(raised), Some(own)) => Some(height_around(raised.max(own), maximum)?),
+            (Some(raised), Some(own)) => Some(height_around(&[raised, own], maximum)?),
             (raised, own) => raised.or(own),
         };
         Ok(())
     }
 
-    /// Whether a LIMIT ends it, wherever that comes from.
-    pub(crate) fn has_limit(&self) -> bool {
-        self.surroundings.has_limit || self.raised_limit.is_some()
-    }
-
-    /// Whether an OFFSET leaves out its first rows.
-    pub(crate) fn has_offset(&self) -> bool {
-        let raised = self.raised_limit.as_ref().map(|limit| limit.offset.is_some());
-        raised.unwrap_or(self.surroundings.has_offset)
+    /// The LIMIT that ends it: the one that went up into it, if one did, or else the one around it.
+    pub(crate) fn limit_around(&self) -> LimitAround {
+        match &self.raised_limit {
+            Some(raised) => LimitAround::of(Some(raised)),
+            None => self.surroundings.limit,
+        }
     }
 
     /// Each expression right in it, but for a LIMIT, which reads no row.
@@ -319,15 +358,8 @@ impl OpenQuery {
     pub(crate) fn leave_out_unread(&mut self) {
         let Some(read) = &self.read_results else { return };
         let last_read = read.iter().map(|column| column.position()).max().unwrap_or(0);
-        for (place, result) in self.query.results.iter_mut().enumerate() {
-            if read.contains(&ColumnIndex::new(place)) {
-                continue;
-            }
-            let null = BoundExpression::plain(BoundExpressionKind::Literal(Value::Null));
-            let unread = std::mem::replace(result, null);
-            if place <= last_read {
-                self.unread_results.extend(Some(unread).filter(has_unread_parts));
-            }
-        }
+        let unread = leave_out(&mut self.query.results, |place, _| !read.contains(&ColumnIndex::new(place)));
+        let kept = unread.into_iter().filter(|(place, _)| *place <= last_read);
+        self.unread_results.extend(kept.map(|(_, result)| result));
     }
 }
