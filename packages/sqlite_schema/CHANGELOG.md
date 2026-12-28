@@ -2,6 +2,14 @@
 
 What changed for a user of `rattlebell__sqlite_schema` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- tell how high the conditions of a query are (#112)
+  - `Numbering::condition_height` gives the levels that WHERE and the conditions of the joins of a query have together, by
+    the count of `Limit::ExpressionDepth`. `Numbering::next_copy_of` numbers a copy of a query, which has the same.
+
 ## 0.2.0
 
 ### Breaking changes
