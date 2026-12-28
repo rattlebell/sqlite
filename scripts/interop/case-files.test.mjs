@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { loadCases } from './case-files.mjs';
+import { loadCases, takeShare } from './case-files.mjs';
 
 // Calls check with the URL of a folder that holds files, the text of each by its path.
 const withCasesFolder = async (files, check) =>
@@ -52,5 +52,16 @@ describe('loadCases', () =>
     {
       await assert.rejects(loadCases(casesFolder), /^Error: json\/words\.mjs has no export/u);
     });
+  });
+});
+
+describe('takeShare', () =>
+{
+  it('gives each case to one process, and neighbours to different ones', () =>
+  {
+    const cases = ['a', 'b', 'c', 'd', 'e'];
+
+    assert.deepEqual(takeShare(cases, '1/1'), cases);
+    assert.deepEqual(['1/3', '2/3', '3/3'].map((share) => takeShare(cases, share)), [['a', 'd'], ['b', 'e'], ['c']]);
   });
 });
