@@ -90,6 +90,11 @@ derives, since it holds the statement of the machine that calls the function, bo
 - A blob of `fts5_locale()` that a table without `locale=1` meets while it takes a row out is read as its text. SQLite
   takes the random bytes of the blob for text there, and leaves the terms of the row in the index.
 - A table without a column whose shadow tables exist already is told that it has no column, and not that they exist.
+- **A virtual table in the place of a shadow table**, which a file that somebody wrote to can have, is read, renamed,
+  emptied, and dropped with the table where SQLite does so. Where it is a table of FTS5 with another one in such a
+  place, and so on, a statement goes down only as far as statements nest, at most 16 deep, and is `statements nested too
+  deep` behind that. SQLite has no such bound: a file with 900 of these tables ended it by an overflow of a stack of
+  512 kB.
 - **Damage in the index** is an error in a few places where SQLite reads on behind it: a column that the table does not
   have where a query over some columns reads it with `detail=column`, a segment that is named twice, one without a valid
   id or with a last leaf and no first one, pages of a doclist index out of order, a leaf that names a place in its

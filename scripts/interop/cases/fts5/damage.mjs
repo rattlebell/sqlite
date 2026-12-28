@@ -68,7 +68,7 @@ const randomCases = randomTables.flatMap(({ encoding, strictCount, readOnCount, 
     })));
 
 const knownCases = knownDamages.map(({ name, ...known }) => ({
-  name: `fts5: damages of the tests of SQLite, ${name}`,
+  name: `fts5: known damages, ${name}`,
   run: (bench) => compareDamages(bench, known),
 }));
 

@@ -88,6 +88,19 @@ const structureWith = (hex) => writeBlock(`x'${hex}'`, 'id = 10');
 
 const longWord = `printf('%.*c', 104, 'a')`;
 
+const putVirtualTables = (...shadowTables) => shadowTables.flatMap((name) =>
+  ['fts5(x)', 'fts5(k, v)'].map((module) => [
+    `DROP TABLE t_${name}`,
+    `CREATE VIRTUAL TABLE t_${name} USING ${module}`,
+  ]));
+
+const moveAndDrop = [
+  'ALTER TABLE t RENAME TO moved',
+  'SELECT name FROM sqlite_schema',
+  'DROP TABLE moved',
+  'SELECT name FROM sqlite_schema',
+];
+
 export const knownDamages = [
   {
     name: 'each leaf of a table with small pages',
@@ -153,6 +166,26 @@ export const knownDamages = [
       structureWith('000000000103030003010187FFFFFF7F020101030101'),
     ],
     statements: ["SELECT * FROM t('one two') ORDER BY rank", 'SELECT * FROM t', 'DROP TABLE t'],
+  },
+  {
+    name: 'a virtual table in the place of a shadow table',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable(), ...insertTexts('one two', 'two')],
+    damages: [
+      ...putVirtualTables('data', 'idx', 'content', 'docsize', 'config'),
+      // Without a row nothing but the count and what empties a shadow table comes to these.
+      ...putVirtualTables('idx', 'docsize').map((damage) => ['DELETE FROM t', ...damage]),
+    ],
+    statements: moveAndDrop,
+  },
+  {
+    name: 'a virtual table in the place of a shadow table without the text',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable("x, content=''"), ...insertTexts('one two', 'two')],
+    damages: putVirtualTables('data', 'idx', 'docsize'),
+    statements: [command('delete-all'), ...moveAndDrop],
   },
   {
     name: 'a doclist index of 32 levels',
