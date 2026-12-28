@@ -104,7 +104,9 @@ Records and their order:
 - `RecordLayout::new(start, record_length)`: an iterator of `Result<ValuePlace, RecordError>` over the header alone,
   which is all that `start` has to hold. A `ValuePlace` has the `serial_type`, the `offset`, and the `length` of a
   value, and `read(content)` gives the value from those bytes. `RecordLayout::header_length(start, record_length)` says
-  from the first nine bytes how long the header is.
+  from the first nine bytes how long the header is. The layout judges a damaged record as SQLite does where it reads a
+  column: the reserved types 10 and 11 are NULL, a header that states a length of 0 has no values, and one that holds
+  no type is `RecordError::HeaderLength`.
 - `rowid_of_entry(entry) -> Result<i64, RecordError>`: the rowid at the end of the record of an index entry, also where
   too much stands before it.
 - `KeyOrder::new(columns: Vec<KeyColumn>, encoding)`: the order of the keys of an index. `KeyColumn` is a `collation`
@@ -209,8 +211,8 @@ have none either.
   never depends on bytes of a file.
 - A few faults that SQLite reads past are an `Err` here, since SQLite never writes them: cell content that begins inside
   the cell pointers, a fault in a value whose storage class alone would decide a comparison, a record whose header
-  states a length of 0, an entry of the pointer map that names a parent for a root or a free page, and a text encoding
-  above 3, of which SQLite takes the lowest two bits.
+  states a length of 0 for all but `RecordLayout`, an entry of the pointer map that names a parent for a root or a free
+  page, and a text encoding above 3, of which SQLite takes the lowest two bits.
 - A varint longer than it has to be is read, as SQLite reads it. `Varint::length` is the length it took. Where SQLite
   compares a record with a number or NULL, it takes the first byte of a type for the whole one, which
   `compare_damaged_record` follows and `compare_record` does not.

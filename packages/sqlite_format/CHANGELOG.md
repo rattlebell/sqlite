@@ -2,6 +2,15 @@
 
 What changed for a user of `rattlebell__sqlite_format` in each release, the newest first.
 
+## 0.2.1
+
+### Fixes
+
+- judge a damaged record by its layout as SQLite reads a column (#111)
+  - `ValuePlace::read` gives NULL for the reserved types 10 and 11, where it was `RecordError::ReservedType`.
+  - `RecordLayout` has no values for a header that states a length of 0, where it was `RecordError::HeaderLength`. A
+    header without a type is that error now, where it was a record without values.
+
 ## 0.2.0
 
 ### Breaking changes

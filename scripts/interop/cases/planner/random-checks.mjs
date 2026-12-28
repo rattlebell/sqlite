@@ -339,7 +339,7 @@ const checkDatabases = async (bench, kind, { seed, random, encoding }) =>
 const kinds = [
   {
     name: 'rows under another schema',
-    leftOutCounts: { 'UTF-8': 70, 'UTF-16le': 62, 'UTF-16be': 76 },
+    leftOutCounts: { 'UTF-8': 70, 'UTF-16le': 62, 'UTF-16be': 74 },
     buildDatabase: buildRewrittenDatabase,
     buildChecks: buildRowChecks,
   },

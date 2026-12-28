@@ -5,9 +5,10 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use rattlebell__sqlite_btree::{BtreeError, RowCursorId, TreeFault};
+use rattlebell__sqlite_btree::{Btree, BtreeError, RowCursorId, TreeFault};
 use rattlebell__sqlite_format::{
-    encode_record, KeyOrder, PageNumber, RecordError, SchemaFormat, TreeKind, Value, ValueRef,
+    encode_record, rowid_of_entry, KeyOrder, PageNumber, RecordError, RecordReader, SchemaFormat, TreeKind, Value,
+    ValueRef,
 };
 
 use crate::core::conversion::{stored_form, Affinity, ValueType};
@@ -15,9 +16,9 @@ use crate::core::rowid::SeekBound;
 use crate::error::VmError;
 use crate::machine::blob::LocatedValue;
 use crate::machine::cursor::{
-    column_of, compare_record_or_nulls, AnyCursor, ChangeableTrees, CursorHome, KeyPosition, OpenCursor,
-    VersionedTrees,
+    compare_record_or_nulls, AnyCursor, ChangeableTrees, CursorHome, KeyPosition, OpenCursor, VersionedTrees,
 };
+use crate::machine::entry_record::EntryRecord;
 use crate::machine::frame::{changeable_trees_at, trees_at, CursorState, Registers};
 use crate::machine::hooks::Progress;
 use crate::machine::run::values::with_values;
@@ -248,24 +249,46 @@ impl Run<'_> {
         with_values(registers.range(key), |key| cursor.seek_near_key(trees, key, length_limit))
     }
 
-    /// `OP_IsType` for a cursor.
+    /// The record of the entry a cursor stands on, or `None` where it stands on none, with the trees to read on in and
+    /// `MachineSettings::length_limit`.
+    fn entry_record(
+        &mut self,
+        cursor: TreeCursor,
+    ) -> Result<Option<(&mut EntryRecord, &mut Btree, usize)>, VmError> {
+        let Some(OpenedTree { cursor, trees, length_limit, .. }) = self.opened_tree(cursor)? else {
+            return Ok(None);
+        };
+        let record = cursor.record(trees)?;
+        Ok(record.map(|record| (record, trees.trees(), length_limit)))
+    }
+
+    /// The type of a column of the record, or that of `missing` where the record ends before it. It comes from the
+    /// header alone. `OP_IsType` for a cursor.
     pub(super) fn column_type(
         &mut self,
         cursor: TreeCursor,
         column: usize,
         missing: &Value,
     ) -> Result<ValueType, VmError> {
-        match self.opened_tree(cursor)? {
-            Some(tree) => tree.cursor.column_type(tree.trees, column, missing),
-            None => Ok(ValueType::Null),
-        }
+        let Some((record, trees, _)) = self.entry_record(cursor)? else {
+            return Ok(ValueType::Null);
+        };
+        Ok(match record.place_of(trees, column)? {
+            Some(place) => ValueType::of_serial_type(place.serial_type),
+            None => ValueType::of(missing.as_value_ref()),
+        })
     }
 
-    /// Whether the record a cursor stands on is sound up to a column.
+    /// Whether the header of the record a cursor stands on is sound up to a column, and the record long enough for the
+    /// values up to there.
     pub(super) fn is_sound_up_to(&mut self, cursor: TreeCursor, column: usize) -> Result<bool, VmError> {
-        match self.opened_tree(cursor)? {
-            Some(tree) => tree.cursor.is_sound_up_to(tree.trees, column),
-            None => Ok(true),
+        let Some((record, trees, _)) = self.entry_record(cursor)? else {
+            return Ok(true);
+        };
+        match record.place_of(trees, column) {
+            Ok(_) => Ok(true),
+            Err(VmError::DamagedRecord(_)) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -279,11 +302,15 @@ impl Run<'_> {
     ) -> Result<(), VmError> {
         let value = match cursor {
             Cursor::Sorter(sorter) => match self.open_sorter(sorter).sorter.record() {
-                Some(record) => column_of(record, column, missing)?,
+                // The sorter took it by `check_record`, so no fault stands in front of the column.
+                Some(record) => match RecordReader::new(record).nth(column).transpose()? {
+                    Some(value) => value.to_value(),
+                    None => missing.clone(),
+                },
                 None => Value::Null,
             },
-            Cursor::Tree(cursor) => match self.opened_tree(cursor)? {
-                Some(tree) => tree.cursor.column(tree.trees, column, missing, tree.length_limit)?,
+            Cursor::Tree(cursor) => match self.entry_record(cursor)? {
+                Some((record, trees, length_limit)) => record.column(trees, column, missing, length_limit)?,
                 None => Value::Null,
             },
         };
@@ -308,8 +335,9 @@ impl Run<'_> {
     /// Finds where the value of a column stands in the row of a cursor, and keeps that for the calls of
     /// `Machine::open_blob`.
     pub(super) fn locate_value(&mut self, cursor: TableCursor, column: usize) -> Result<(), VmError> {
+        self.execution.frame.close_located(&mut self.machine.session, &mut self.execution.ephemeral)?;
         let located = match self.opened_tree(cursor)? {
-            Some(tree) => LocatedValue::find(tree.trees, tree.cursor, cursor, column)?,
+            Some(tree) => LocatedValue::find(tree.trees, tree.cursor, column)?,
             None => return Err(VmError::NoBytes(ValueType::Null)),
         };
         self.execution.frame.located = Some(located);
@@ -318,8 +346,8 @@ impl Run<'_> {
 
     /// `OP_IdxRowid`.
     pub(super) fn read_entry_rowid(&mut self, cursor: IndexCursor, into: Register) -> Result<(), VmError> {
-        let rowid = match self.opened_tree(TreeCursor::from(cursor))? {
-            Some(tree) => tree.cursor.entry_rowid(tree.trees, tree.length_limit)?,
+        let rowid = match self.entry_record(cursor.into())? {
+            Some((record, trees, length_limit)) => Some(rowid_of_entry(record.whole(trees, length_limit)?)?),
             None => None,
         };
         self.registers().set(into, Value::from(rowid));
@@ -330,8 +358,8 @@ impl Run<'_> {
     pub(super) fn read_record(&mut self, cursor: Cursor, into: Register) -> Result<(), VmError> {
         let record = match cursor {
             Cursor::Sorter(sorter) => self.open_sorter(sorter).sorter.record().map(<[u8]>::to_vec),
-            Cursor::Tree(cursor) => match self.opened_tree(cursor)? {
-                Some(tree) => tree.cursor.record(tree.trees, tree.length_limit)?,
+            Cursor::Tree(cursor) => match self.entry_record(cursor)? {
+                Some((record, trees, length_limit)) => Some(record.whole(trees, length_limit)?.to_vec()),
                 None => None,
             },
         };
