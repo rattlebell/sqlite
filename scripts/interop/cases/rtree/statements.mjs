@@ -23,6 +23,9 @@ const damages = [
   ['null_root', 'UPDATE null_root_node SET data = NULL'],
   ['other_node', 'DROP TABLE other_node_node; CREATE TABLE other_node_node(nodeno INTEGER PRIMARY KEY, bytes)'],
   ['other_rowid', 'DROP TABLE other_rowid_rowid; CREATE TABLE other_rowid_rowid(rowid INTEGER PRIMARY KEY, node)'],
+  ['wide_node', 'ALTER TABLE wide_node_node ADD COLUMN more'],
+  ['wide_rowid', 'ALTER TABLE wide_rowid_rowid ADD COLUMN more'],
+  ['wide_parent', 'ALTER TABLE wide_parent_parent ADD COLUMN more'],
   ['deep_root', "UPDATE deep_root_node SET data = CAST(x'ffff' || substr(data, 3) AS BLOB)"],
   ['many_cells', "UPDATE many_cells_node SET data = CAST(x'0000ffff' || substr(data, 5) AS BLOB)"],
 ];
@@ -230,6 +233,26 @@ const topics = [
       `INSERT INTO ${table} VALUES (1, 2, 3)`,
       damage,
     ]),
+  },
+  {
+    name: 'a column too many beside the auxiliary ones',
+    options: { writesShadowTables: true },
+    statements: [
+      'SELECT * FROM r WHERE id < 5',
+      "SELECT rtreecheck('r')",
+      'PRAGMA integrity_check',
+      "INSERT INTO r VALUES (1000, 1, 2, 'new')",
+      'UPDATE r SET a = 0 WHERE id = 3',
+      'SELECT * FROM r WHERE a < 2',
+      'SELECT * FROM r_rowid',
+      'DROP TABLE r',
+      NAMES,
+    ],
+    setup: [
+      'CREATE VIRTUAL TABLE r USING rtree(id, a, b, +c)',
+      `INSERT INTO r VALUES ${buildBoxes(60)}`,
+      'ALTER TABLE r_rowid ADD COLUMN more',
+    ],
   },
   {
     name: 'functions over the nodes',
