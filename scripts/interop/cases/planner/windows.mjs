@@ -218,6 +218,35 @@ const compared = [
     `SELECT count(*) OVER (), (SELECT i.c FROM t i WHERE ${condition} ORDER BY o.y, i.a) FROM u o`),
 ];
 
+// SQLite finds the types of the sources of a query with windows twice, and the second time it knows more of a column of
+// the query around. What reads the query from outside goes by the first types or by the second ones. s is such a source.
+const typedSources = [
+  { around: "(SELECT 'a' COLLATE nocase AS y)", other: "'A'" },
+  { around: '(SELECT x AS y FROM u)', other: "'1'" },
+];
+const typed = typedSources.flatMap(({ around, other }) => [
+  `(SELECT s.b = ${other} FROM s)`,
+  `(SELECT max(s.b = ${other}) OVER () FROM s)`,
+  `(SELECT count(*) OVER () FROM s WHERE s.b = ${other})`,
+  `(SELECT max(s.b = ${other}) OVER () FROM s JOIN (SELECT 1) ON s.b = ${other})`,
+  `(SELECT v.b = ${other} FROM (SELECT s.b, row_number() OVER () FROM s) AS v)`,
+  `(SELECT count(*) FROM (SELECT s.b, count(*) OVER () FROM s UNION SELECT ${other}, 1))`,
+  `(SELECT s.b FROM s ORDER BY row_number() OVER ()) = ${other}`,
+  `(${other}, 1) = (SELECT s.b, row_number() OVER () FROM s)`,
+  `CASE ${other} WHEN (SELECT s.b FROM s ORDER BY row_number() OVER ()) THEN 1 END`,
+  `${other} IN (SELECT s.b FROM s LIMIT 1)`,
+  `${other} IN (SELECT s.b FROM s ORDER BY row_number() OVER ())`,
+  `EXISTS (SELECT 1 FROM s WHERE s.b = ${other} ORDER BY row_number() OVER ())`,
+  `EXISTS (SELECT row_number() OVER () FROM s WHERE s.b = ${other})`,
+  // A query within one with windows, which is written once the types of s are known.
+  `(SELECT (SELECT max(v.d = ${other}) OVER () FROM (SELECT s.b AS d) AS v) + row_number() OVER () FROM s)`,
+  `(SELECT (${other} IN (SELECT v.d FROM (SELECT s.b AS d) AS v ORDER BY rank() OVER ())) + rank() OVER () FROM s)`,
+  `(SELECT (SELECT count(*) FROM (SELECT s.b UNION SELECT ${other})) + row_number() OVER () FROM s)`,
+  '(WITH RECURSIVE r(b, n) AS ' +
+    `(SELECT o.y, 1 UNION ALL SELECT b, n + (b = ${other}) + 1 FROM r WHERE n < 4) ` +
+    `SELECT group_concat((b = ${other}) || n) OVER () FROM r)`,
+].map((value) => `SELECT ${value.replaceAll('FROM s', 'FROM (SELECT o.y AS b) AS s')} FROM ${around} AS o`));
+
 const ordered = [
   'SELECT a, sum(b) OVER (ORDER BY c) AS x FROM t ORDER BY x',
   'SELECT a, sum(b) OVER (ORDER BY c) AS x FROM t ORDER BY 2 DESC, 1',
@@ -520,6 +549,7 @@ export const plannerWindowCases = createPlannerCases([
   { name: 'windows in copies of queries', statements: copied, setup: setup },
   { name: 'windows in copies of what a query around gathers', statements: copiedAcross, setup: setup },
   { name: 'windows and what their values compare by', statements: compared, setup: setup },
+  { name: 'windows and the types of a query below them', statements: typed, setup: setup },
   { name: 'windows over tables with statistics', statements: overStatistics, setup: sampledSetup },
   { name: 'windows in the query of an INSERT', statements: inserts, setup: setup },
   { name: 'windows in SET and in the WHERE of a change', statements: setsAndConditions, setup: setup },
