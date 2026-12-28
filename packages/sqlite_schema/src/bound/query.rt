@@ -3,10 +3,14 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{CompoundOperator, JoinKind, Materialization, Text};
-use rattlebell__sqlite_vm::{Affinity, DatabaseId};
+use rattlebell__sqlite_vm::{Affinity, Comparison, DatabaseId};
 
-use crate::bound::expression::{BoundCollation, BoundExpression, ExpressionCollation, SortOrder, SortTerm};
+use crate::bound::comparison::ValueType;
+use crate::bound::expression::{
+    BoundCollation, BoundExpression, BoundExpressionKind, ComparisonRule, ExpressionCollation, SortOrder, SortTerm,
+};
 use crate::bound::table::{BoundTable, BoundVirtualTable};
 use crate::bound::{CommonTableId, QueryId, SourceId};
 use crate::definition::index::Index;
@@ -149,6 +153,19 @@ impl BoundCore {
         }
     }
 
+    /// Its result at a column of the compound it is part of, where that says how the column compares. The rows of
+    /// VALUES in a compound are those of a routine, whose columns have no collation. `multiSelectCollSeq` in
+    /// `select.c`.
+    pub fn collated_result(&self, column: ColumnIndex) -> Option<&BoundExpression> {
+        match self {
+            BoundCore::Query(query) => {
+                let result = query.results.get(column.position())?;
+                result.collation_for_compound().map(|_| result)
+            }
+            BoundCore::Values { .. } => None,
+        }
+    }
+
     /// Notes that it can give other rows each time that it runs, as `BoundQuery::gives_other_rows` tells of a SELECT.
     pub(crate) fn mark_other_rows(&mut self) {
         if let BoundCore::Query(query) = self {
@@ -167,10 +184,22 @@ pub enum RowForm {
     Routine,
 }
 
+/// Whether SQLite merges the queries with these operators between them by their columns, and does not write one behind
+/// the other. No recursion is merged, whatever this says of its operators.
+///
+/// `is_ordered` is whether somebody needs the order that is written behind them, which EXISTS does not. `limit` is the
+/// LIMIT that SQLite computes: `limit_to_one` gives it where one row is enough. The begin of `multiSelectByMerge` in
+/// `select.c`.
+pub fn merges_queries(operators: &[CompoundOperator], is_ordered: bool, limit: Option<&BoundLimit>) -> bool {
+    let compares_rows = operators.iter().any(|operator| *operator != CompoundOperator::UnionAll);
+    let ends_at_first_row = || limit.is_some_and(is_exactly_one) && keeps_first_row(operators);
+    !operators.is_empty() && (is_ordered || compares_rows && !ends_at_first_row())
+}
+
 /// Whether the first row that comes of the queries with these operators between them, written one behind the other, is
 /// one of their compound: the last operator is a UNION with only such ones before it, and only UNION ALL before those.
 /// `selectIsUnionAndUnionAll` in `select.c`.
-pub fn keeps_first_row(operators: &[CompoundOperator]) -> bool {
+fn keeps_first_row(operators: &[CompoundOperator]) -> bool {
     let is_union = |operator: &&CompoundOperator| **operator == CompoundOperator::Union;
     let union_count = operators.iter().rev().take_while(is_union).count();
     let mut before = operators.iter().rev().skip(union_count);
@@ -271,8 +300,9 @@ pub struct GroupTerm {
 pub struct BoundSource {
     /// Its number, which the columns of it name.
     pub id: SourceId,
-    /// The number of the source that it is a copy of, or its own. A copy of a query that is bound already, such as of a
-    /// result that ORDER BY names, shares with it what SQLite knows of the rows of a source.
+    /// The number of the source that it is a copy of, or its own. A copy of a query whose sources are known already,
+    /// such as of a result that ORDER BY names or of one in a window behind WINDOW, shares with it what SQLite knows of
+    /// the rows of a source.
     pub original: SourceId,
     /// How the text calls it. Of a common table it is the name there, with the alias behind it.
     pub name: SourceName,
@@ -446,6 +476,28 @@ pub struct BoundLimit<Q = BoundSelect> {
     pub offset: Option<BoundExpression<Q>>,
 }
 
+/// Whether a LIMIT is 1 as it is written, without an OFFSET. A UNION then has the first row that any of its queries
+/// gives. `unionWithLimitOne` in `select.c`.
+pub fn is_exactly_one(limit: &BoundLimit) -> bool {
+    limit.offset.is_none() && limit.count.literal_integer() == Some(1)
+}
+
+/// The LIMIT that SQLite computes for a query of which one row is enough, such as one behind EXISTS: its own where that
+/// is 1 or 0, and else one that is 0 for 0 alone. `sqlite3CodeSubselect` in `expr.c`.
+pub fn limit_to_one(limit: Option<&BoundLimit>) -> BoundLimit {
+    let number = |number| BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(number)));
+    let Some(BoundLimit { count, offset }) = limit else { return BoundLimit { count: number(1), offset: None } };
+    let is_one_at_most =
+        count.token.is_none() && matches!(count.kind, BoundExpressionKind::Literal(Value::Integer(0 | 1)));
+    if is_one_at_most {
+        return BoundLimit { count: count.clone(), offset: offset.clone() };
+    }
+    let zero = BoundExpression { affinity: Some(Affinity::Numeric), ..number(0) };
+    let rule = ComparisonRule::between(&ValueType::of(count), &ValueType::of(&zero), &BoundCollation::binary());
+    let count = BoundExpression::compared(Comparison::NotEqual, count.clone(), zero, vec![rule]);
+    BoundLimit { count, offset: offset.clone() }
+}
+
 /// How a common table reads itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Recursion {
@@ -465,7 +517,8 @@ pub struct BoundCommonTable {
     /// How often the statement reads it, but for the parts of a change that have a `CommonTableUses` for it. A read in
     /// another common table counts for each time that one is read, and what the table reads of itself does not count.
     /// An alias or a number of a result counts what the result reads once more, also in ORDER BY, where SQLite copies
-    /// the result and computes no copy.
+    /// the result and computes no copy. A window behind WINDOW reads what stands in it once, and each call with that
+    /// window once more.
     ///
     /// These are the copies that SQLite makes while it resolves the names. Whoever plans the statement adds those that
     /// it makes behind that, by `BoundSelect::read_common_tables`:

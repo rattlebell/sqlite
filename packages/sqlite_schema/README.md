@@ -462,12 +462,14 @@ limit. Beside them:
   `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`, for one within an argument of another aggregate, and for
   any of these faults in the ON of an outer join that is an inner one because of WHERE, or in the arguments of a function
   behind such a join, as in `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1` and in
-  `SELECT 1 FROM t RIGHT JOIN json_each(1 OR (1, 2)) WHERE t.a = 1`. The other way round, three faults are taken here
+  `SELECT 1 FROM t RIGHT JOIN json_each(1 OR (1, 2)) WHERE t.a = 1`. The other way round, four faults are taken here
   where SQLite computes both sides and refuses them: one that an alias brings along with such a constant into an argument
   of a function behind a LEFT, RIGHT, or FULL JOIN, as in `SELECT 1 OR (1, 2) AS n FROM t LEFT JOIN json_each(n)`, one
   beside an alias of 0 where the whole of a WHERE or of an ON is an AND, as in
-  `SELECT 0 AS n FROM t WHERE n AND (1, 2)`, and one within a window that an ORDER BY names by its column, as in
-  `SELECT b FROM t ORDER BY (SELECT min(0 AND count(t.a)) OVER () ORDER BY 1)`.
+  `SELECT 0 AS n FROM t WHERE n AND (1, 2)`, one within a window that an ORDER BY names by its column, as in
+  `SELECT b FROM t ORDER BY (SELECT min(0 AND count(t.a)) OVER () ORDER BY 1)`, and an aggregate over the rows of a query
+  further out, which has no groups there, in the results or the ORDER BY of a query with windows, as in
+  `SELECT 1 FROM t WHERE (SELECT count(*) OVER () + (0 AND avg(t.a)) FROM u)`.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
