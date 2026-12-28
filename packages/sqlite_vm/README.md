@@ -486,10 +486,9 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `HostStatement` of its own over the same statement, so it reads the schema as it stands within that. `prepare` takes a
   finished program.
 - **A module says what its SQL may use**, by the `TextSettings` of `prepare_sql`. A file that somebody wrote to can have
-  a virtual table or a view under the name of a shadow table, and a statement over that would run another module, or the
-  same one without an end. So a module takes `allows_virtual_tables` back for its shadow tables, and has it for the
-  tables of others, such as the content table of FTS5. `is_from_schema` holds a text to the trust of a view, which it
-  needs where the arguments of a table go into it.
+  a virtual table or a view under the name of a shadow table, and a statement over that runs another module, or the same
+  one again, until "Bounds" below ends it. `allows_virtual_tables` says whether a text may do so. `is_from_schema` holds
+  a text to the trust of a view, which it needs where the arguments of a table go into it.
 - **It belongs to the call that prepared it** and ends with that call. One prepared by `Table::open` or by a call of the
   `TableScan` ends with the scan. The module holds a `StatementId` and the machine the run, so nothing the module keeps
   can hold a cursor over a rollback.
@@ -620,7 +619,7 @@ argument itself.
   SQLite.
 - A text, a blob, and a record have at most `MachineSettings::length_limit` bytes, and calls of routines nest at most
   `MachineSettings::depth_limit` deep. The defaults are those of SQLite. `instruction_limit` has none.
-- Calls of routines take no stack, and statements that nest do, up to 16 kB each. So 16 go within one, by no setting.
+- Calls of routines take no stack, and statements that nest do, up to 22 kB each. So 16 go within one, by no setting.
   SQLite has no such bound: tables of FTS5 of which each has the one before for its content take one statement each, and
   1000 of them ended it by an overflow of a stack of 512 kB.
 - `Instruction::Column` reads a record up to the end of its value, and a further column of the row goes on from there.
