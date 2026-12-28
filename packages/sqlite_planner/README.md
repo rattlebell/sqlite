@@ -20,7 +20,10 @@ that spares it searches for keys that a table lacks. A query can gather its rows
 DISTINCT. Its expressions can hold further queries: for a value or a row of values, in EXISTS, and behind IN, inside of
 each other and with columns and aggregates of the queries around them. Behind FROM it takes queries, views, and common
 tables, whose rows come one at a time where SQLite does so, and else stand in a table for every read of them. UNION ALL,
-UNION, EXCEPT, and INTERSECT run one query behind the other or merge them in one order. A common table can
+UNION, EXCEPT, and INTERSECT run one query behind the other or merge them in one order. A query can have
+[functions over windows](https://sqlite.org/windowfunctions.html) in its results and its ORDER BY, also beside
+aggregates and GROUP BY: those of SQLite and each aggregate that can take a row out again, over every frame. A common
+table can
 [read itself](https://sqlite.org/lang_with.html#recursive_common_table_expressions), at each place where another one can
 stand. Its rows wait in a queue, in the order they came or in that of its ORDER BY, with UNION each row once. It plans
 INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and
@@ -31,8 +34,7 @@ what a query can. All this works in the condition and the steps of a trigger too
 TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and
 foreign_key_check. CREATE TABLE AS takes any query too, and so do the values of ATTACH, DETACH, and VACUUM INTO. Where a
 database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE
-writes `sqlite_stat1` alone, as a build without it does. A window is an `Err` of the kind `Unsupported`, which names
-it.
+writes `sqlite_stat1` alone, as a build without it does.
 
 ## Example
 
@@ -284,6 +286,16 @@ that wait, and with UNION each row that ever came, stand in ephemeral trees of `
 `temporary_limit_bytes`, and past that the statement ends with `database or disk is full`. A recursion whose queue stays
 short never comes to that bound.
 
+A function over a window keeps the rows of a partition, as many as its frame can still reach, in an ephemeral tree of
+`sqlite_vm`, and the rows go through a sorter first where they are not in the order of the window. Where the rows of a
+frame only come and go, each does so once, so that the time grows with the number of rows. A frame with an EXCLUDE, also
+`EXCLUDE NO OTHERS`, is gathered anew for each row, as in SQLite, so that the time there grows with the square of the
+rows in a partition: 10,000 rows take 50,000,000 steps from `UNBOUNDED PRECEDING` on. What ends such a statement is the
+same: an interrupt, the progress hook, or `instruction_limit`. The greatest and the least value of a frame that moves are
+held in memory, under the bound of `sqlite_vm` for what a function holds. Calls over the same window go through the rows
+together. Each other window takes a query within the one before, which counts for 4 levels and costs a copy of what the
+query computes, so the 1,000,000 expressions bound how many a query can have. About 500 fit. SQLite bounds neither.
+
 An automatic index has an entry for each row that the conditions over its table leave, with each column that the
 statement reads, and it is filled the first time that its loop begins, in a trigger with each run anew. Neither SQLite
 nor this package bounds its rows, nor the time to fill it. It is an ephemeral tree of `sqlite_vm` like every other one,
@@ -376,9 +388,11 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   the rows that the query itself gave, but only if no other set was written since. SQLite tells the last set by its
   number modulo 8, so in a statement with more than eight queries it can take another one for that set and still find
   the rows. A search by some values of a row in front of an IN counts as a query more. Its plan then says
-  `REUSE LIST SUBQUERY` where that of this package has the lines of the query again. Several rows of
-  VALUES are gathered again where two loops, or a loop and a condition behind it, ask for the same ones, also for the
-  value that they are in `x > (VALUES (1), (2))`, and by a search for each value of a row that it looks for, as in
+  `REUSE LIST SUBQUERY` where that of this package has the lines of the query again. Where SQLite writes a set that
+  reads the row around it, the first operand of a BETWEEN or a CASE, or a row in front of an IN in several places, the
+  queries that it makes there for windows have new numbers at each, and here the same ones. Several rows of VALUES are
+  gathered again where two loops, or a loop and a condition behind it, ask for the same ones, also for the value that
+  they are in `x > (VALUES (1), (2))`, and by a search for each value of a row that it looks for, as in
   `(a, b) = (VALUES (1, 2), (3, 4))`. The answer is the same.
 - **A row of values without a row.** Where OFFSET skips every row of a query for a row of values, all its values are
   NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the
@@ -390,7 +404,24 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   3.55.0 searches by some of the values with fewer results of the queries, by which EXCEPT and INTERSECT compare other
   rows, and loses rows such as `(1, 2)` once an index has `a`. Here the queries behind such an IN keep all results, so
   no such search is chosen, also for UNION, where SQLite still gives the right rows.
-- **COLLATE in the ORDER BY of a compound within ON or in a trigger.** As in
+- **A whole number in the GROUP BY of a query with windows.** SQLite 3.55.0 looks at the terms once more in the query
+  that it makes for the windows. If a term names a result such as `1`, that counts as the place of a result again, and
+  now one of that other query. So `SELECT 1, b, sum(2) OVER () FROM t GROUP BY 1` is grouped by `b` there, and
+  `SELECT 5, sum(2) OVER () FROM t GROUP BY 1` fails with `1st GROUP BY term out of range`. Here each has the one group
+  that it has without a window.
+- **An aggregate in a compound within a query with windows.** SQLite 3.55.0 counts wrong how far out the query of an
+  aggregate stands, once a query with windows holds a compound that has the aggregate in another query than its last
+  one. As in `SELECT (SELECT max(t.a) UNION SELECT 1), sum(t.a) OVER () FROM t GROUP BY t.b`, it refuses that with
+  `misuse of aggregate: max()`. Here the statement runs.
+- **FILTER over a frame that begins behind its row.** For a frame such as `ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED
+  FOLLOWING`, without EXCLUDE, SQLite 3.55.0 has a function pass over the first two rows of a partition, which are in no
+  frame, but does not count those that FILTER leaves out. So it passes over later rows in their place, which belong to
+  a frame. Over the numbers from 1 to 6, `group_concat(a) FILTER (WHERE a % 2) OVER (ORDER BY a ROWS BETWEEN 2 FOLLOWING
+  AND UNBOUNDED FOLLOWING)` gives `5` for the first row there, and `3,5` here. `min` and `max` are right on both sides.
+- **Two faults in a query with windows.** SQLite makes a query of its own for the windows as it writes the program, and
+  finds two faults only then: a HAVING whose aggregates all stand in windows, and a misused aggregate. The first of
+  these is found here as the statement is planned, so that a fault of a name or a value anywhere in it goes first.
+- **COLLATE in the ORDER BY of a compound within ON, behind WINDOW, or in a trigger.** As in
   `ON b IN (SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE NOCASE)`, SQLite 3.55.0 merges the two queries by NOCASE
   there and takes `a` and `A` for the same row, so it loses rows. Here UNION, EXCEPT, and INTERSECT compare as they do
   anywhere else, and the order comes behind them.

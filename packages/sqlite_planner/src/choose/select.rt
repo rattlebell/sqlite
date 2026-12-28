@@ -5,12 +5,12 @@ mod calls;
 mod compound;
 pub(crate) mod core;
 pub(crate) mod derived;
-pub(crate) mod first_calls;
 mod gathered;
 mod grouping;
 mod groups;
 mod having;
 mod recursion;
+mod windows;
 
 use std::sync::Arc;
 
@@ -28,7 +28,8 @@ use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::ExpressionPlace;
 use crate::expression::inner_query::places_of_rows;
 use crate::plan::derived::DerivedPlan;
-use crate::plan::select::{CorePlan, QueryName, SelectBody, SelectPlan};
+use crate::plan::select::{CorePlan, QueryName, RowsPlan, SelectBody, SelectPlan};
+use crate::rewrite::windows::WindowedQuery;
 
 /// Which rows of a query are asked for.
 #[derive(Clone, Copy, std::cmp::PartialEq)]
@@ -169,7 +170,7 @@ impl Chooser<'_> {
                 if core.is_distinct && wanted.ignores_equal_rows(limit.passes_over()) {
                     Arc::make_mut(&mut core).is_distinct = false;
                 }
-                self.select_core(name, CoreQuestion { query: &core, order_by, limit, wanted })
+                self.select_core(name, CoreQuestion { query: &core, order_by, window: None, limit, wanted })
             }
             BoundCore::Values { original, form, rows } => {
                 let (body, row_count) = if order_by.is_empty() || rows.len() < 2 {
@@ -221,12 +222,18 @@ impl Chooser<'_> {
     }
 
     /// Whether SQLite takes the subtype from the first value of a query that stands for a value, and that is no
-    /// compound. What it reads as a term of GROUP BY is a register by then.
+    /// compound. What it reads as a term of GROUP BY is a register by then, and what it reads of a row that went through
+    /// a window is a column.
     fn clears_subtype(&self, core: &BoundCore, body: &SelectBody) -> bool {
-        let first_row = match core {
-            BoundCore::Query(_) if matches!(body, SelectBody::Core(core) if core.begins_with_group_key()) => {
+        if let SelectBody::Core(core) = body {
+            if core.begins_with_group_key() {
                 return false;
             }
+            if matches!(core.rows, RowsPlan::Windows(_)) {
+                return core.results.first().is_some_and(|value| self.known_rows.can_give_subtype(value));
+            }
+        }
+        let first_row = match core {
             BoundCore::Query(query) => &query.results,
             BoundCore::Values { rows, .. } => match &rows[..] {
                 [row] => row,
@@ -243,7 +250,13 @@ impl Chooser<'_> {
         name: QueryName,
         question: CoreQuestion<'_>,
     ) -> Result<(SelectPlan, LogEstimate), PlanError> {
-        question.refuse_windows()?;
+        let windowed = self.over_window(question)?;
+        let question = match windowed.as_deref() {
+            Some(WindowedQuery { query, order_by, step, .. }) => {
+                CoreQuestion { query, order_by, window: Some(step), ..question }
+            }
+            None => question,
+        };
         // The program computes the limit behind the rows of the queries in FROM and before all others.
         let (joined, derived) = self.joined_sources(question.query, question.wanted)?;
         let limit = question.limit.computed().map(|limit| self.limit(limit)).transpose()?;
@@ -261,8 +274,11 @@ impl Chooser<'_> {
     ) -> Result<(SelectBody, LogEstimate), PlanError> {
         match self.core(question, joined) {
             Ok((core, row_count)) => {
-                let (fills_table, defers_results) = (question.wanted == WantedRows::Stored, question.defers_results());
-                Ok((SelectBody::Core(Box::new(CorePlan { derived, fills_table, defers_results, ..core })), row_count))
+                let fills_table = question.wanted == WantedRows::Stored;
+                let sorted_results = question.sorted_results(&core.sorted_by);
+                let ends_values = question.query.ends_values && question.window.is_none();
+                let core = CorePlan { derived, fills_table, sorted_results, ends_values, ..core };
+                Ok((SelectBody::Core(Box::new(core)), row_count))
             }
             // Nobody asks for the rows of a statement that is refused.
             Err(PlanError { kind: PlanErrorKind::NoQuerySolution, .. }) => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { formatPlan, withReusedSets } from './plan-lines.mjs';
+import { formatPlan, withFirstNumbers, withReusedSets } from './plan-lines.mjs';
 
 describe('withReusedSets', () =>
 {
@@ -26,6 +26,63 @@ describe('withReusedSets', () =>
       '5 REUSE LIST SUBQUERY 2',
       '8 REUSE LIST SUBQUERY 2',
     ]);
+  });
+
+  it('leaves out the new numbers of the queries within a set that is made for each row', () =>
+  {
+    const planOf = (number) => [
+      { id: '1', parent: '0', detail: 'CORRELATED LIST SUBQUERY 1' },
+      { id: '2', parent: '1', detail: 'SCAN (subquery-2)' },
+      { id: '3', parent: '0', detail: 'CORRELATED LIST SUBQUERY 1' },
+      { id: '4', parent: '3', detail: `SCAN (subquery-${number})` },
+    ];
+
+    assert.deepEqual(withReusedSets(planOf(2)), withReusedSets(planOf(3)));
+    assert.deepEqual(withReusedSets(planOf(3)).at(-1), {
+      id: '3',
+      parent: '0',
+      detail: 'REUSE CORRELATED LIST SUBQUERY 1',
+    });
+  });
+});
+
+describe('withFirstNumbers', () =>
+{
+  const planOf = (number, source) => [
+    { id: '1', parent: '0', detail: 'SCALAR SUBQUERY 1' },
+    { id: '2', parent: '1', detail: 'CO-ROUTINE (subquery-2)' },
+    { id: '3', parent: '2', detail: 'SCAN t' },
+    { id: '4', parent: '1', detail: 'SCAN (subquery-2)' },
+    { id: '5', parent: '0', detail: 'SCALAR SUBQUERY 1' },
+    { id: '6', parent: '5', detail: `CO-ROUTINE (subquery-${number})` },
+    { id: '7', parent: '6', detail: `SCAN ${source}` },
+    { id: '8', parent: '5', detail: `SCAN (subquery-${number})` },
+    { id: '9', parent: '0', detail: 'SCALAR SUBQUERY 4' },
+  ];
+
+  it('gives a query for a value the numbers of its first lines', () =>
+  {
+    assert.deepEqual(withFirstNumbers(planOf(3, 't')), planOf(2, 't'));
+  });
+
+  it('keeps the lines of a query that is read in another way the second time', () =>
+  {
+    assert.deepEqual(withFirstNumbers(planOf(3, 'u')), planOf(3, 'u'));
+  });
+
+  it('takes no note of a set that is used again the second time', () =>
+  {
+    const planWithSet = (number) => [
+      { id: '1', parent: '0', detail: 'CORRELATED SCALAR SUBQUERY 1' },
+      { id: '2', parent: '1', detail: 'CO-ROUTINE (subquery-2)' },
+      { id: '3', parent: '2', detail: 'LIST SUBQUERY 3' },
+      { id: '4', parent: '3', detail: 'SCAN t' },
+      { id: '5', parent: '0', detail: 'CORRELATED SCALAR SUBQUERY 1' },
+      { id: '6', parent: '5', detail: `CO-ROUTINE (subquery-${number})` },
+      { id: '7', parent: '6', detail: 'REUSE LIST SUBQUERY 3' },
+    ];
+
+    assert.deepEqual(withFirstNumbers(planWithSet(4)), planWithSet(2));
   });
 });
 

@@ -4,13 +4,13 @@ import { writeDirection, writeExpression } from './expressions.mjs';
 
 // Calls of functions over rows, made from a seed over a scope as statements.mjs builds it.
 
-const oneArgumentNames = [
+export const oneArgumentNames = [
   ...['min', 'max', 'min', 'max', 'min', 'max', 'count', 'count', 'count', 'sum', 'sum', 'total', 'avg'],
   ...['group_concat', 'group_concat', 'json_group_array'],
 ];
-const twoArgumentNames = ['group_concat', 'string_agg', 'json_group_object'];
+export const twoArgumentNames = ['group_concat', 'string_agg', 'json_group_object'];
 
-const writeArgument = (random, scope) =>
+export const writeArgument = (random, scope) =>
 {
   const isSearched = scope.columns.length > 0 && random.pickBelow(3) > 0;
 

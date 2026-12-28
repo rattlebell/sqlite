@@ -4,7 +4,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, ColumnIndex, OrderedValue, ResultOrder,
+    BoundExpression, BoundLimit, BoundQuery, ColumnIndex, OrderedValue, ResultOrder,
 };
 
 use crate::access::entry::OpenLoops;
@@ -15,10 +15,12 @@ use crate::choose::select::grouping::{distinct_plan, Grouping};
 use crate::choose::select::WantedRows;
 use crate::choose::Chooser;
 use crate::cost::estimate::LogEstimate;
-use crate::error::{refuse_if, PlanError, PlanErrorKind};
+use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::definition::has_query;
 use crate::expression::shared_row::SharedRows;
-use crate::plan::select::{map_order, named_result, result_in_term, value_of_term, CorePlan, RowsPlan, SelectPlan};
+use crate::expression::sort_term::{map_order, named_result, ordered_expressions, result_in_term, value_of_term};
+use crate::expression::window::WindowStep;
+use crate::plan::select::{CorePlan, RowsPlan, SelectPlan, SortedResults};
 use crate::plan::statement::PlannedExpression;
 
 /// One `SELECT …` with what stands around it and says which of its rows are wanted.
@@ -27,6 +29,8 @@ pub(crate) struct CoreQuestion<'q> {
     pub(crate) query: &'q BoundQuery,
     /// Its terms, which can have the copy of a result that they name: `copied` of `OrderedValue`.
     pub(crate) order_by: &'q [ResultOrder],
+    /// The calls over a window that its rows go through before anything else reads them.
+    pub(crate) window: Option<&'q WindowStep>,
     pub(crate) limit: CoreLimit<'q>,
     pub(crate) wanted: WantedRows,
 }
@@ -85,15 +89,20 @@ impl<'q> CoreQuestion<'q> {
     /// Whether what no term of ORDER BY names is computed only for a row that a LIMIT leaves in the sorter. SQLite
     /// computes it before the terms where it knows the registers for the results beforehand, as those of a query that
     /// stands for values. `pDeferredRowLoad` of `SortCtx` in `select.c`.
-    pub(crate) fn defers_results(&self) -> bool {
+    fn defers_results(&self) -> bool {
         let knows_registers = self.wanted.is_one() || self.wanted == WantedRows::Inserted;
         !matches!(self.limit, CoreLimit::Never) && !knows_registers
     }
 
-    pub(crate) fn refuse_windows(&self) -> Result<(), PlanError> {
-        let CoreQuestion { query, order_by, .. } = self;
-        let mut computed = query.results.iter().chain(&query.having).chain(ordered_expressions(order_by));
-        refuse_if(computed.any(holds_window), "a window")
+    /// How a row gets its results on its way into a sorter with the terms `sorted_by`.
+    pub(crate) fn sorted_results<Q>(&self, sorted_by: &[ResultOrder<Q>]) -> SortedResults {
+        if self.defers_results() {
+            SortedResults::Deferred
+        } else if sorted_by.iter().any(|term| named_result(term).is_some()) {
+            SortedResults::Repeated
+        } else {
+            SortedResults::Copied
+        }
     }
 }
 
@@ -120,7 +129,7 @@ impl Chooser<'_> {
             return self.plain_core(question, joined, None);
         }
         let grouping = Grouping::of_results(query, order_by, &self.first_calls)?;
-        if grouping.is_order {
+        if grouping.is_order && question.window.is_none() {
             // One sorter or one index then does for both. The terms are copies of the results. `tag-select-0500`.
             self.shared_reads.count_in(&query.results);
             return self.grouped_core(question, joined, &grouping);
@@ -185,11 +194,19 @@ impl Chooser<'_> {
         let loops = loops.settle(results.iter().chain(ordered_expressions(compared)))?;
 
         let distinct = distinct.map(|_| distinct_plan(&query.results, loops.order.distinction));
-        let rows = RowsPlan::Loops(self.planned_loops(&loops, joined)?);
         let row_count = loops.notes.row_count;
-        let core = self.within_rows(row_count, |chooser| {
+        let planned = self.planned_loops(&loops, joined)?;
+        let (rows, repeated) = match question.window {
+            // SQLite writes what goes out behind the loops then.
+            Some(step) => (RowsPlan::Windows(Box::new(self.window_plan(step, planned, row_count)?)), LogEstimate::ONE),
+            None => (RowsPlan::Loops(planned), row_count),
+        };
+        let core = self.within_rows(repeated, |chooser| {
             // SQLite keeps every term, also a constant and one that stands there twice.
-            let (results, mut ordered_by) = chooser.sorted_row(question, distinct.is_some(), &results, compared)?;
+            let sorted_results = question.sorted_results(compared.get(term_count..).unwrap_or_default());
+            let keeps_results =
+                question.keeps_results(distinct.is_some()) || sorted_results == SortedResults::Copied;
+            let (results, mut ordered_by) = chooser.sorted_row(question, keeps_results, &results, compared)?;
             let sorted_by = if is_sorted { ordered_by.split_off(term_count) } else { Vec::new() };
             Ok(CorePlan { distinct, ordered_by, sorted_by, ..CorePlan::unsorted(rows, results) })
         })?;
@@ -200,21 +217,20 @@ impl Chooser<'_> {
     }
 
     /// The plans of the results and of the terms that a sorter orders the rows by, where one does, made in the order in
-    /// which SQLite writes them: a result that a term names has the place of the term, unless DISTINCT or a table takes
-    /// all of them, and what is left waits behind the terms where a LIMIT lets some rows go without it.
+    /// which SQLite writes them: a result that a term names has the place of the term, unless `keeps_results` says that
+    /// all of them come first, and what is left waits behind the terms where a LIMIT lets some rows go without it.
     /// `selectInnerLoop` and `pushOntoSorter` in `select.c`.
     pub(crate) fn sorted_row(
         &mut self,
         question: CoreQuestion<'_>,
-        is_distinct: bool,
+        keeps_results: bool,
         results: &[BoundExpression],
         ordered_by: &[ResultOrder],
     ) -> Result<(Vec<PlannedExpression>, Vec<ResultOrder<SelectPlan>>), PlanError> {
         let place = question.wanted.place_of_results();
-        let keeps_all = question.keeps_results(is_distinct);
-        let named = ordered_by.iter().filter(|_| !keeps_all).filter_map(named_result);
+        let named = ordered_by.iter().filter(|_| !keeps_results).filter_map(named_result);
         let named: BTreeSet<usize> = named.map(ColumnIndex::position).collect();
-        let is_deferred = question.defers_results() && !keeps_all;
+        let is_deferred = question.defers_results() && !keeps_results;
         let mut planned = BTreeMap::new();
         let mut rows = SharedRows::new();
         let mut plan_result = |chooser: &mut Self, position: usize| {
@@ -264,16 +280,17 @@ impl Chooser<'_> {
 
     /// The terms of ORDER BY with a copy of the result in each one that names a result with a query, but for the first
     /// such term of those that a sorter sees to, which are those from the place `sorted_from` on. It is `None` where
-    /// there is no copy, as wherever `CoreQuestion::keeps_results`. SQLite has one in every term, runs the query of
-    /// each, and only leaves out the results that the sorter has in a term. `resolveAlias` in `resolve.c`,
-    /// `selectInnerLoop` in `select.c`.
+    /// there is no copy, as wherever `CoreQuestion::keeps_results` or with `SortedResults::Copied`. SQLite has one in
+    /// every term, runs the query of each, and only leaves out the results that the sorter has in a term.
+    /// `resolveAlias` in `resolve.c`, `selectInnerLoop` in `select.c`.
     fn separate_terms(
         &self,
         question: CoreQuestion<'_>,
         sorted_from: usize,
     ) -> Result<Option<Vec<ResultOrder>>, PlanError> {
         let CoreQuestion { query, order_by, .. } = question;
-        if question.keeps_results(query.is_distinct) {
+        let sorted_by = order_by.get(sorted_from..).unwrap_or_default();
+        if question.keeps_results(query.is_distinct) || question.sorted_results(sorted_by) == SortedResults::Copied {
             return Ok(None);
         }
         let mut named = BTreeSet::new();
@@ -291,15 +308,4 @@ impl Chooser<'_> {
         }
         Ok(separate)
     }
-}
-
-pub(crate) fn ordered_expressions(order_by: &[ResultOrder]) -> impl Iterator<Item = &BoundExpression> + Clone {
-    order_by.iter().filter_map(|term| match &term.value {
-        OrderedValue::Expression { expression, .. } => Some(expression),
-        OrderedValue::Result { .. } => None,
-    })
-}
-
-fn holds_window(expression: &BoundExpression) -> bool {
-    expression.expressions_outside_queries().any(|(part, _)| matches!(part.kind, BoundExpressionKind::Window(_)))
 }

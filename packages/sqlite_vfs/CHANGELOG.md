@@ -31,13 +31,16 @@ What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest 
 
 - tell a want of rights from other failures (#92)
   - `VfsErrorKind::is_refusal` is `true` for `PermissionDenied` and `ReadOnly`.
-
 - open a file in memory that no path names (#71)
   - `MemoryVfs::open_unnamed` gives one without a file system beside it, for who keeps in memory what others put into
     `Vfs::open_temporary`.
 - give files in memory the clock of another file system (#95)
   - `MemoryVfs::with_clock_of` takes the time, the random bytes, and the sleep from another file system, such as
     `LinuxVfs`, where those of `MemoryVfs::new` repeat.
+
+### Fixes
+
+- refuse a symbolic link on a Mac too (#107)
 
 ## 0.1.0
 

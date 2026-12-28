@@ -1,11 +1,9 @@
 #![dialect(Rust)]
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundCollation, BoundExpression, BoundExpressionKind, BoundLimit, BoundTable, ColumnIndex, OrderedValue, QueryId,
-    ResultOrder, RowForm, RowReference, SortOrder,
+    BoundCollation, BoundExpressionKind, BoundLimit, BoundTable, QueryId, ResultOrder, RowForm, RowReference,
 };
 
 use crate::plan::aggregate::{AggregatePlan, CountPlan, GroupsPlan};
@@ -14,6 +12,7 @@ use crate::plan::derived::DerivedPlan;
 use crate::plan::loops::{LoopOrder, LoopPlan, QueryStage, RowDistinction};
 use crate::plan::recursion::RecursionPlan;
 use crate::plan::statement::PlannedExpression;
+use crate::plan::window::WindowPlan;
 
 /// How a query gives its rows.
 #[derive(Debug, Clone)]
@@ -92,8 +91,23 @@ pub(crate) struct CorePlan {
     /// Whether they go into a table, for a query around this one. SQLite then computes all results of a row before the
     /// terms that a sorter orders by, as it always does with DISTINCT.
     pub(crate) fills_table: bool,
-    /// Whether a sorter gets the results only of a row that stays in it, behind the terms that it orders by.
-    pub(crate) defers_results: bool,
+    pub(crate) sorted_results: SortedResults,
+    /// Whether it is a row without a window that ends rows of VALUES, of which EXPLAIN QUERY PLAN says nothing:
+    /// `BoundQuery::ends_values`.
+    pub(crate) ends_values: bool,
+}
+
+/// When a row on its way into a sorter gets the results that no term of the sorter names, and where the terms that the
+/// loops see to have those that they name from. `selectInnerLoop` in `select.c`.
+#[derive(Debug, Clone, Copy, std::cmp::PartialEq)]
+pub(crate) enum SortedResults {
+    /// Before all terms. No term of the sorter names a result, so the others copy theirs. `regOrig`.
+    Copied,
+    /// Before all terms. A term of the sorter names a result, so the others compute theirs once more.
+    Repeated,
+    /// Behind all terms, and only for a row that a LIMIT leaves in the sorter. Each term computes what it names.
+    /// `pDeferredRowLoad` of `SortCtx`.
+    Deferred,
 }
 
 /// The rows that the results of a query are computed from.
@@ -107,6 +121,8 @@ pub(crate) enum RowsPlan {
     Groups(Box<GroupsPlan>),
     /// One with the number of rows of a table.
     Count(CountPlan),
+    /// Each one of the loops, with what the calls over a window give for it.
+    Windows(Box<WindowPlan>),
 }
 
 impl RowsPlan {
@@ -142,6 +158,12 @@ impl SelectPlan {
         }
     }
 
+    /// Whether its ORDER BY fell away for that of a window. `WindowStep::sees_to_order`.
+    pub(crate) fn is_ordered_by_window(&self) -> bool {
+        let SelectBody::Core(core) = &self.body else { return false };
+        matches!(&core.rows, RowsPlan::Windows(window) if window.step.sees_to_order)
+    }
+
     /// Whether it is a compound whose queries are merged in one order.
     pub(crate) fn is_merge(&self) -> bool {
         matches!(&self.body, SelectBody::Compound(compound) if matches!(compound.rows, CompoundRows::Merge(_)))
@@ -160,9 +182,17 @@ impl SelectBody {
 impl CorePlan {
     /// Every row as it comes.
     pub(crate) fn unsorted(rows: RowsPlan, results: Vec<PlannedExpression>) -> CorePlan {
-        let (ordered_by, sorted_by) = (Vec::new(), Vec::new());
-        let (derived, distinct, fills_table, defers_results) = (Vec::new(), None, false, false);
-        CorePlan { derived, rows, results, distinct, ordered_by, sorted_by, fills_table, defers_results }
+        CorePlan {
+            derived: Vec::new(),
+            rows,
+            results,
+            distinct: None,
+            ordered_by: Vec::new(),
+            sorted_by: Vec::new(),
+            fills_table: false,
+            sorted_results: SortedResults::Copied,
+            ends_values: false,
+        }
     }
 
     /// Whether the first result is the value of a term of GROUP BY in the row that began the group.
@@ -171,54 +201,4 @@ impl CorePlan {
         let first = self.results.first().map(|result| &result.without_marks().kind);
         matches!(first, Some(BoundExpressionKind::Column(column)) if column.row == RowReference::Source(groups.keys))
     }
-}
-
-/// The same ORDER BY with `map` of each expression in it, or the first error it gives.
-pub(crate) fn map_order<Q, P, Stop>(
-    order_by: &[ResultOrder<Q>],
-    mut map: impl FnMut(&BoundExpression<Q>) -> Result<BoundExpression<P>, Stop>,
-) -> Result<Vec<ResultOrder<P>>, Stop> {
-    let mut mapped = Vec::with_capacity(order_by.len());
-    for term in order_by {
-        let value = match &term.value {
-            OrderedValue::Result { column, is_collated } => {
-                OrderedValue::Result { column: *column, is_collated: *is_collated }
-            }
-            OrderedValue::Expression { expression, copied } => {
-                OrderedValue::Expression { expression: map(expression)?, copied: *copied }
-            }
-        };
-        mapped.push(ResultOrder { value, order: term.order.clone() });
-    }
-    Ok(mapped)
-}
-
-/// The result that a term of ORDER BY names, or `None` where it orders by an expression.
-pub(crate) fn named_result<Q>(term: &ResultOrder<Q>) -> Option<ColumnIndex> {
-    match &term.value {
-        OrderedValue::Result { column, .. } => Some(*column),
-        OrderedValue::Expression { .. } => None,
-    }
-}
-
-/// What a term of ORDER BY compares, with each COLLATE that stands around it, or `None` where it names a result that is
-/// not among `results`.
-pub(crate) fn value_of_term<'t>(
-    term: &'t ResultOrder,
-    results: &'t [BoundExpression],
-) -> Option<Cow<'t, BoundExpression>> {
-    match &term.value {
-        OrderedValue::Expression { expression, .. } => Some(Cow::Borrowed(expression)),
-        OrderedValue::Result { column, is_collated: false } => results.get(column.position()).map(Cow::Borrowed),
-        OrderedValue::Result { column, is_collated: true } => {
-            let result = results.get(column.position())?;
-            Some(Cow::Owned(result_in_term(result.clone(), true, &term.order)))
-        }
-    }
-}
-
-/// What stands in a term of ORDER BY in place of the name of a result, of which it gets this copy. The COLLATE of the
-/// term counts for it if `is_collated` says so. `resolveAlias` in `resolve.c`.
-pub(crate) fn result_in_term(copy: BoundExpression, is_collated: bool, order: &SortOrder) -> BoundExpression {
-    if is_collated { copy.collated(Arc::clone(&order.collation)) } else { copy }
 }

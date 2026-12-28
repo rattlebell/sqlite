@@ -3,15 +3,17 @@ import { encodeStatement } from '../syntax/questions.mjs';
 import { collations } from '../values.mjs';
 import { writeAggregate } from './aggregates.mjs';
 import { writeCondition, writeSearched } from './conditions.mjs';
-import { takeFault, writeDirection, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
-import { buildScope, buildSource, pickTable, writeSource } from './scopes.mjs';
+import { takeFault, withoutFault, writeDirection, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
+import { buildScope, buildSource, pickTable, writeSource, writeWithoutCollatedOrder } from './scopes.mjs';
 import { collate } from './tables.mjs';
+import { writeWindows } from './windows.mjs';
 
 // Statements made from a seed over a table of tables.mjs. A clause is a function that gets the random numbers and the
-// query so far, and gives its text, or an empty one. A query is { scope, given, terms, results, isGathered }: scope is
-// that of the rows, given that of the results and of what stands behind them, and terms are those of GROUP BY. A new
-// clause is a function and its entry in clauses, a new kind of query one in queryKinds, a new kind of statement one in
-// statementKinds. What changes a table stands in random-changes.mjs.
+// query so far, and gives its text, or an empty one. A query is { scope, given, ordered, terms, results, windows,
+// isGathered }: scope is that of the rows, given that of the results and of HAVING, ordered that of ORDER BY, terms are
+// those of GROUP BY, and windows is the clause that names windows. A new clause is a function and its entry in clauses,
+// a new kind of query one in queryKinds, a new kind of statement one in statementKinds. What changes a table stands in
+// random-changes.mjs.
 
 const MOST_RESULTS = 4;
 
@@ -72,7 +74,7 @@ const writeHaving = (random, { isGathered, given }) =>
   return isGathered ? maybe(random, 3, () => ` HAVING ${writeCondition(random, { scope: given })}`) : '';
 };
 
-const writeOrderTerm = (random, { given: scope, results }) =>
+const writeOrderTerm = (random, { ordered: scope, results }) =>
 {
   const names = results.flatMap((result) => (result.name === null ? [] : [result.name]));
   const term = random.pickFrom([
@@ -131,13 +133,7 @@ const writeLimit = (random, { scope, isDistinctRow }) =>
 };
 
 // Those of each query of a compound, which has one ORDER BY and one LIMIT for all.
-const clauses = [writeWhere, writeGroupBy, writeHaving];
-
-// What stands in several places of a query. It has no fault, since the package can name another place for that.
-const withoutFault = (scope) =>
-{
-  return { ...scope, statement: { ...scope.statement, hasFault: true } };
-};
+const clauses = [writeWhere, writeGroupBy, writeHaving, (random, { windows }) => windows];
 
 // The scope behind rows that are gathered, where a call stands as one more column. A few calls and terms are enough,
 // so that one stands in several places of the query.
@@ -192,6 +188,37 @@ const queryKinds = repeatByWeight([
   [3, buildQueryOverGroups],
 ]);
 
+// In a query with windows sqlite3 takes a whole number that a term of GROUP BY has come to for the place of a result once
+// more, as the README of sqlite_planner says. It answers a test for NULL, an empty list, and AND itself where it can.
+const isWholeNumber = (term) =>
+{
+  return /^[\s(+-]*(?:(?:un)?likely\([\s(+-]*)?(?:0x[\da-f]+|\d+)[\s)]*(?:COLLATE \w+[\s)]*)*$/iu.test(term) ||
+    /\b(?:IS|AND|ISNULL|NOTNULL|NOT NULL)\b|\bIN \(\)/u.test(term);
+};
+
+const isStar = ({ expression }) => expression === '*' || expression.endsWith('.*');
+
+// The same query with calls over windows in some of its results and in its ORDER BY. No query stands beside such a call
+// in one expression, since it could read the call as a value of the row around it, where the call would belong to that
+// query itself. A query over all rows keeps the call that makes it one, since HAVING needs it outside of any window.
+const addWindows = (random, query) =>
+{
+  const { given, results, terms, isGathered } = query;
+  const isKept = (result, place) => isStar(result) || (place === 0 && isGathered && terms.length === 0);
+  const { calls, clause } = writeWindows(random, given);
+  const ordered = {
+    ...given, columns: [...given.columns, ...calls, ...calls], searched: [...given.searched, ...calls],
+    writeInnerQuery: null,
+  };
+  const write = () => (isPicked(random, 3) ? writeExpression(random, ordered, 2) : random.pickFrom(calls));
+  const windowed = results.map((result, place) =>
+    (isKept(result, place) || isPicked(random, 3) ? result : { ...result, expression: write() }));
+
+  const grouped = terms.map((term) => (isWholeNumber(term) ? `abs(${term})` : term));
+
+  return { ...query, ordered: ordered, terms: grouped, results: windowed, windows: clause };
+};
+
 export const writeResult = ({ expression, name }) =>
 {
   return name === null ? expression : `${expression} AS ${name}`;
@@ -199,7 +226,9 @@ export const writeResult = ({ expression, name }) =>
 
 const writeQueryWith = (writers) => (random, { scope, from }, resultNames, resultCount) =>
 {
-  const built = random.pickFrom(queryKinds)(random, scope, resultCount);
+  const plain = random.pickFrom(queryKinds)(random, scope, resultCount);
+  const hasWindows = scope.statement.takesWindows && isPicked(random, 2);
+  const built = hasWindows ? addWindows(random, plain) : { ...plain, ordered: plain.given, windows: '' };
   const named = built.results.map((result, i) => ({ ...result, name: resultNames?.[i] ?? result.name }));
   const query = { ...built, results: named };
   const distinct = maybe(random, 4, () => 'DISTINCT ');
@@ -216,14 +245,14 @@ const writeQueryOfCompound = writeQueryWith(clauses);
 export const operators = repeatByWeight([[5, 'UNION ALL'], [4, 'UNION'], [2, 'EXCEPT'], [2, 'INTERSECT']]);
 
 // A term orders by a column of the results, by its number or by the name that it has in the first query. A COLLATE is
-// left out within an ON, where sqlite3 loses rows by it.
+// left out within an ON and behind WINDOW, where sqlite3 loses rows by it.
 export const writeCompoundOrder = (random, scope, names) =>
 {
   const writeTerm = () =>
   {
     const place = random.pickBelow(names.length);
     const term = names[place] !== null && isPicked(random, 2) ? names[place] : `${place + 1}`;
-    const collation = isPicked(random, 4) && !scope.statement.isInOn ? collate(random) : '';
+    const collation = isPicked(random, 4) && !scope.statement.losesCollatedRows ? collate(random) : '';
 
     return `${takeFault(random, scope, 30) ? '99' : term}${collation}${writeDirection(random)}`;
   };
@@ -306,7 +335,7 @@ export const innerQueriesOver = (tables, pickSource = pickTable, levels = MOST_L
 {
   const writeInnerQuery = levels === 1 ? null : innerQueriesOver(tables, pickSource, levels - 1);
 
-  return (random, outer, resultCount, { canBeRows = false } = {}) =>
+  const write = (random, outer, resultCount, { canBeRows = false } = {}) =>
   {
     const isCorrelated = outer.columns.length > 0 && random.pickBelow(2) === 0;
     const read = Array.from({ length: isCorrelated ? 1 + random.pickBelow(3) : 0 }, () =>
@@ -345,6 +374,11 @@ export const innerQueriesOver = (tables, pickSource = pickTable, levels = MOST_L
       resultCount: resultCount, pickOther: pick, isInExpression: true,
     });
   };
+
+  // What is written here can come to stand behind WINDOW, as a term that the query is grouped by.
+  return (random, outer, ...wanted) => (outer.statement.takesWindows
+    ? writeWithoutCollatedOrder(outer.statement, () => write(random, outer, ...wanted))
+    : write(random, outer, ...wanted));
 };
 
 // The table under an alias, by which the queries within the statement can tell it from their own.

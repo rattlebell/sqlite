@@ -1,12 +1,12 @@
 import { isOfUnneededValue } from '../schema/statement-differences.mjs';
 import {
   buildCompoundQuery, buildCompoundViews, buildDerivedQuery, buildNamedQuery, buildNamedQueryWithoutFault,
-  buildRecursiveQuery, buildRecursiveViews, buildViewedTables,
+  buildRecursiveQuery, buildRecursiveViews, buildViewedTables, buildWindowQuery, buildWindowViews,
 } from './derived-sources.mjs';
 import { buildJoin } from './joins.mjs';
-import { withReusedSets } from './plan-lines.mjs';
+import { withFirstNumbers, withReusedSets } from './plan-lines.mjs';
 import {
-  buildChange, buildChangeWithQueries, canGiveRandomRowid, listStoredTables, readTable,
+  buildChange, buildChangeWithQueries, buildChangeWithWindows, canGiveRandomRowid, listStoredTables, readTable,
 } from './random-changes.mjs';
 import {
   compareReadBehind, compareStatement, findDifferences, openSamplingSession, withoutPlans,
@@ -17,6 +17,7 @@ import {
   buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildSampledJoinedTables, buildSampledTable, buildTable,
 } from './tables.mjs';
 import { buildVirtualQuery } from './virtual-sources.mjs';
+import { buildQueryOfManyRows, buildTableOfManyRows } from './windows.mjs';
 
 // Sessions of random queries and changes over tables that stay as they were made.
 
@@ -33,6 +34,14 @@ const isFoundLate = (failure, statement) =>
   return isMisusedAggregate(message) ||
     (message.startsWith('sub-select returns') && statement.includes('EXISTS'));
 };
+
+const isChange = (statement) => /\b(?:INSERT|UPDATE|DELETE)\b/u.test(statement);
+
+const hasWindow = (statement) => /\bOVER\b/u.test(statement);
+
+// What sqlite3 finds as it puts the windows of a query into one of its own. The README of the planner tells of it under
+// "Two faults in a query with windows".
+const isFaultOfWindows = (message) => isMisusedAggregate(message) || message.startsWith('HAVING clause on a');
 
 const isFaultOfChange = (message) => isMisusedAggregate(message) || /^\d+ columns assigned 1 values$/u.test(message);
 
@@ -57,6 +66,7 @@ const adaptFailureOf = (statement) => (sqliteFailure, packageFailure) =>
   const messages = [sqliteFailure.message, packageFailure.message];
   const isOtherFault = sqliteFailure.message === 'no query solution' || messages.every(isOfUnneededValue) ||
     messages.includes('too many CTEs') || isMissedCommonTable(sqliteFailure.message) ||
+    (hasWindow(statement) && isFaultOfWindows(sqliteFailure.message)) ||
     (isChange(statement) && isFaultOfChange(sqliteFailure.message));
 
   return isOtherFault ? packageFailure : sqliteFailure;
@@ -77,18 +87,28 @@ const canConfuseSets = (statement) =>
 // README tells of it under "Limits".
 const isTooLarge = (failure) => (failure?.message ?? '').startsWith('statement is too large');
 
-const isChange = (statement) => /\b(?:INSERT|UPDATE|DELETE)\b/u.test(statement);
+// Of a compound within a query with windows, sqlite3 looks through the last query alone for functions over the rows that
+// the query around gathers, and refuses one in the others. The package computes it. Its README tells of it under "An
+// aggregate in a compound within a query with windows".
+const isAggregateMissedInCompound = (statement, { packageAnswer, differences: [difference = ''] }) =>
+{
+  const faults = isChange(statement) ? 'misuse of aggregate|\\d+ columns assigned 1 values' : 'misuse of aggregate';
+
+  return packageAnswer.failure?.stage !== 'preparing' &&
+    new RegExp(`\\nsqlite3 fails preparing with 1: (?:${faults})`, 'u').test(difference) &&
+    hasWindow(statement) && /\b(?:UNION|INTERSECT|EXCEPT)\b/u.test(statement);
+};
 
 const compareQueryWith = (canHaveOtherSets) => async (session, statement) =>
 {
   const answer = await compareStatement(session, statement, {
     adaptFailure: adaptFailureOf(statement),
-    toComparedPlan: canHaveOtherSets(statement) ? withReusedSets : undefined,
+    toComparedPlan: (plan) => withFirstNumbers(canHaveOtherSets(statement) ? withReusedSets(plan) : plan),
   });
   const { failure } = answer.packageAnswer;
 
-  // A change that sqlite3 takes, or that fails there once it runs, leaves other rows and counters behind.
-  return isFoundLate(failure, statement) || isTooLarge(failure)
+  // A change that only one side takes, or that fails once it runs, leaves other rows and counters behind.
+  return isFoundLate(failure, statement) || isTooLarge(failure) || isAggregateMissedInCompound(statement, answer)
     ? { isTaken: false, differences: [], isLast: answer.differences.length > 0 && isChange(statement) }
     : answer;
 };
@@ -261,6 +281,28 @@ export const statementSessionKinds = [
     databaseCount: 40,
     buildDatabase: buildRecursiveViews,
     openDatabase: compareEach(buildRecursiveQuery, compareQueryOfViews),
+  },
+  {
+    ...overDatabases,
+    name: 'queries over windows',
+    buildDatabase: buildWindowViews,
+    openDatabase: compareEach(buildWindowQuery, compareQueryOfViews),
+  },
+  {
+    ...overDatabases,
+    name: 'changes with windows',
+    databaseCount: 40,
+    fewestTaken: 0.3,
+    buildDatabase: buildViewedTables,
+    openDatabase: compareEach(buildChangeWithWindows, compareChangeOfOne),
+  },
+  {
+    ...overTables,
+    name: 'windows over many rows',
+    databaseCount: 6,
+    statementCount: 25,
+    buildDatabase: buildTableOfManyRows,
+    openDatabase: compareEach(buildQueryOfManyRows, compareQuery),
   },
   {
     ...overTables,

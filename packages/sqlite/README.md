@@ -19,8 +19,8 @@ fn stock_books(path: &str) -> Result<Vec<(String, i64)>, Error> {
 }
 ```
 
-- **SQL is not whole yet.** What this version cannot do is an error of the kind `ErrorKind::Unsupported`, never a wrong
-  answer. "What is not there yet" below says more.
+- **Not all is there yet.** What this version cannot do is an error, never a wrong answer. "What is not there yet" below
+  says more.
 - **No call here yields.** An async program gives the connection a thread; "Threads and async" below shows how.
 
 This is an independent port of SQLite to Rattle, not affiliated with or endorsed by the SQLite project, and SQLite is a
@@ -1017,20 +1017,20 @@ need nothing but SQL. Each run of CI takes 49 of the 622 files of sqllogictest, 
 and all 1,211 files of SQLite; `--long` takes the rest too. The `sqlite3` of the same release passes every record that is
 not left out. The counts here are those of a run at version 0.1.0:
 
-|             | sqllogictest | the files of SQLite |
-| ----------- | ------------ | ------------------- |
-| passed      | 323,361      | 19,317              |
-| unsupported | 0            | 2,135               |
-| left out    | 0            | 27,315              |
+|          | sqllogictest | the files of SQLite |
+| -------- | ------------ | ------------------- |
+| passed   | 323,361      | 21,495              |
+| failed   | 0            | 4                   |
+| left out | 0            | 27,272              |
 
-- **Failed:** four records. The lists in `scripts/public-tests/known-failures/` name each one with the package it belongs
-  to, and a run fails on any other.
+- **Failed:** the lists in `scripts/public-tests/known-failures/` name each record with the package it belongs to, and a
+  run fails on any other.
 - **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer or
   has none there.
-- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 8,060 stand behind one of those that may
-  have changed the database, and 56 behind a change that is unsupported. The other 2,182 compare a plan, use a second
-  connection or file, need what only the test program of SQLite has, or have an answer that depends on the hour of the
-  day. A loop counts as the tests that are written in it.
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, and 8,073 stand behind one that is left out
+  and may have changed the database. The other 2,182 compare a plan, use a second connection or file, need what only the
+  test program of SQLite has, or have an answer that depends on the hour of the day. A loop counts as the tests that are
+  written in it.
 
 ## How fast it is
 
@@ -1071,16 +1071,18 @@ against SQLite 3.54.1 in Node 24.24.0.
 - **The same text again costs no compile here**, since the connection keeps it. `node:sqlite` compiles it each time.
 - **`bell build` makes a build for development**, which took about twice as long in most of these cases. The numbers are
   of a build at `-O3`, which `cargo-rattle build --release` of the compiler makes and bell has no option for.
-- A window is common too, but is not there yet. A query behind FROM, a compound such as UNION, and a recursive query
-  are, but nothing of them is measured.
+- A window is common too, and so are a query behind FROM, a compound such as UNION, and a recursive query, but nothing
+  of them is measured.
 
 `scripts/benchmark.sh` measures all this again on x86-64 Linux, in about three minutes with the build, and
 `scripts/benchmark.sh join` one case by its name in `scripts/benchmark/cases.mjs`.
 
 ## What is not there yet
 
-What the planner refuses is `ErrorKind::Unsupported`, whose message names it. A window is the only one, as the README of
-[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) says.
+Every statement of SQL runs. Where the answer is another one than that of SQLite, the README of
+[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) says so. A few things around the statements are
+`ErrorKind::Unsupported`, whose message names them, such as a parameter of a URI, or a `pragma_optimize` that would
+write.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 

@@ -1,0 +1,280 @@
+#![dialect(Rust)]
+
+//! The rows of a query with windows. `sqlite3WindowCodeStep` in `window.c`, whose comments show the loops for each kind
+//! of frame.
+//!
+//! The rows of a partition go into a table. Three cursors follow the one that writes there: the first two stand where
+//! the frame ends and where it begins, and the third one on the row that goes out next. Each turn of a row moves one of
+//! them. Wherever SQLite writes the turns of a frame anew, so does this, since the queries in the arguments of a
+//! function have their lines at each such place.
+
+mod calls;
+mod partition;
+mod range;
+mod turn;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::BoundFrameBound;
+use rattlebell__sqlite_syntax::FrameUnit;
+use rattlebell__sqlite_vm::{BinaryOperator, Comparison, Direction, Instruction, Label, RegisterRange, TableCursor};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::window::{RowTurn, WindowPlan};
+use crate::write::loops::LoopLabels;
+use crate::write::routine::RoutineWriter;
+use crate::write::select::window::partition::OpenWindow;
+use crate::write::select::window::turn::Turn;
+
+impl RoutineWriter<'_> {
+    /// Writes the rows, each with what the calls over the window give for it, with `give_row` for what becomes of one.
+    pub(crate) fn write_windows(
+        &mut self,
+        plan: &WindowPlan,
+        give_row: impl FnOnce(&mut Self, LoopLabels) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let mut window = self.open_window(plan)?;
+        self.write_loops(&plan.loops, |writer, labels| writer.take_into_partition(&window, labels.next_row))?;
+        window.newest = None;
+        let done = self.code.label();
+        match window.partitions {
+            Some(partitions) => {
+                self.call(partitions.finish);
+                self.code.push(Instruction::Jump { to: done });
+                self.code.place(partitions.finish.start);
+                self.finish_partition(&window)?;
+                self.return_from(partitions.finish);
+            }
+            None => {
+                self.finish_partition(&window)?;
+                self.code.push(Instruction::Jump { to: done });
+            }
+        }
+        let returns = self.code.label();
+        self.code.place(window.output.start);
+        give_row(self, LoopLabels::of_row(returns, done))?;
+        self.code.place(returns);
+        self.return_from(window.output);
+        self.code.place(done);
+        Ok(())
+    }
+
+    /// Puts a row of the query within into its partition, and gives out the rows whose frames are complete by then.
+    fn take_into_partition(&mut self, window: &OpenWindow<'_>, next_row: Label) -> Result<(), PlanError> {
+        let (step, values) = (&window.plan.step, window.input);
+        let record = self.make_record(values, None);
+        if let Some(partitions) = window.partitions {
+            let key = key_of_row(values, step.partition.first, partitions.key.len())?;
+            let is_same = self.code.label();
+            self.jump_if_equal(key, partitions.key, partitions.order, is_same);
+            self.call(partitions.finish);
+            self.code.push(Instruction::Copy { from: key, into: partitions.key });
+            self.code.place(is_same);
+        }
+        let newest = window.newest.ok_or(PlanErrorKind::Inconsistent)?;
+        self.code.push(Instruction::ChooseRowid { cursor: window.added, highest: None, into: newest });
+        self.insert_record(window.added, newest, record);
+        let is_further = self.code.label();
+        self.jump_by_registers(Comparison::NotEqual, newest, window.one, false, is_further);
+        self.begin_partition(window, values, next_row)?;
+        self.code.push(Instruction::Jump { to: next_row });
+
+        self.code.place(is_further);
+        if let Some(last_peers) = window.last_peers {
+            let peers = key_of_row(values, step.order.first, last_peers.len())?;
+            self.go_on_with_new_peers(window, (peers, last_peers), next_row);
+        }
+        self.write_turns(window)
+    }
+
+    /// What happens in the first row of a partition: the distances are computed, and the cursors go to that row.
+    fn begin_partition(
+        &mut self,
+        window: &OpenWindow<'_>,
+        values: RegisterRange,
+        next_row: Label,
+    ) -> Result<(), PlanError> {
+        let step = &window.plan.step;
+        self.reset_calls(window);
+        self.write_distance(&step.frame, true, window.start_distance)?;
+        self.write_distance(&step.frame, false, window.end_distance)?;
+        let ends = (&step.frame.start, &step.frame.end);
+        if let (Some(start), Some(end), false) =
+            (window.start_distance, window.end_distance, step.frame.unit == FrameUnit::Range)
+        {
+            let comparison = match ends {
+                (BoundFrameBound::Following(_), BoundFrameBound::Following(_)) => Some(Comparison::GreaterOrEqual),
+                (BoundFrameBound::Preceding(_), BoundFrameBound::Preceding(_)) => Some(Comparison::LessOrEqual),
+                _ => None,
+            };
+            if let Some(comparison) = comparison {
+                // Where the frame begins behind its end, no row has one. Each goes out alone.
+                let has_frame = self.code.label();
+                self.jump_by_registers(comparison, end, start, false, has_frame);
+                self.read_calls(window)?;
+                self.go_to_first(window.current.cursor, next_row);
+                self.give_out(window)?;
+                self.code.push(Instruction::Clear { cursor: window.current.cursor.into() });
+                self.code.push(Instruction::Jump { to: next_row });
+                self.code.place(has_frame);
+            }
+        }
+        if let Some(start) = window.start_distance {
+            self.await_first_frame(window, start);
+        }
+        if let (BoundFrameBound::Following(_), Some(start), Some(end), false) =
+            (ends.0, window.start_distance, window.end_distance, step.frame.unit == FrameUnit::Range)
+        {
+            let operator = BinaryOperator::Subtract;
+            self.code.push(Instruction::Binary { operator, left: end, right: start, into: start });
+        }
+
+        if !matches!(ends.0, BoundFrameBound::Unbounded) {
+            self.go_to_first(window.start.cursor, next_row);
+        }
+        self.go_to_first(window.current.cursor, next_row);
+        self.go_to_first(window.end.cursor, next_row);
+        if let Some(last_peers) = window.last_peers {
+            let peers = key_of_row(values, step.order.first, last_peers.len())?;
+            for into in [last_peers, window.start.peers, window.current.peers, window.end.peers] {
+                self.code.push(Instruction::Copy { from: peers, into });
+            }
+        }
+        Ok(())
+    }
+
+    /// The turns that come once a further row is there, or one behind the peers of the last row.
+    fn write_turns(&mut self, window: &OpenWindow<'_>) -> Result<(), PlanError> {
+        let (start, end) = (window.start_distance, window.end_distance);
+        let frame = &window.plan.step.frame;
+        let is_range = frame.unit == FrameUnit::Range;
+        match (&frame.start, &frame.end) {
+            (BoundFrameBound::Following(_), last) => {
+                self.write_turn(window, Turn::of(RowTurn::TakenIn))?;
+                if matches!(last, BoundFrameBound::Unbounded) {
+                    return Ok(());
+                }
+                if !is_range {
+                    self.write_turn(window, Turn { countdown: end, ..Turn::of(RowTurn::GivenOut) })?;
+                    return self.write_turn(window, Turn { countdown: start, ..Turn::of(RowTurn::TakenOut) });
+                }
+                let (each_row, done) = (self.code.label(), self.code.label());
+                self.code.place(each_row);
+                self.jump_by_distance(window, window.end_test()?, done)?;
+                self.write_turn(window, Turn { countdown: start, ..Turn::of(RowTurn::TakenOut) })?;
+                self.write_turn(window, Turn::of(RowTurn::GivenOut))?;
+                self.code.push(Instruction::Jump { to: each_row });
+                self.code.place(done);
+                Ok(())
+            }
+            (first, BoundFrameBound::Preceding(_)) => {
+                self.write_turn(window, Turn { countdown: end, ..Turn::of(RowTurn::TakenIn) })?;
+                let takes_out = Turn { countdown: start, ..Turn::of(RowTurn::TakenOut) };
+                if is_range && matches!(first, BoundFrameBound::Preceding(_)) {
+                    self.write_turn(window, takes_out)?;
+                    return self.write_turn(window, Turn::of(RowTurn::GivenOut));
+                }
+                self.write_turn(window, Turn::of(RowTurn::GivenOut))?;
+                self.write_turn(window, takes_out)
+            }
+            (_, last) => {
+                self.write_turn(window, Turn::of(RowTurn::TakenIn))?;
+                if matches!(last, BoundFrameBound::Unbounded) {
+                    return Ok(());
+                }
+                let (each_row, done) = (self.code.label(), self.code.label());
+                self.code.place(each_row);
+                if let Some(countdown) = end {
+                    if is_range {
+                        self.jump_by_distance(window, window.end_test()?, done)?;
+                    } else {
+                        self.code.push(Instruction::JumpIfPositive { register: countdown, subtract: 1, to: done });
+                    }
+                }
+                self.write_turn(window, Turn::of(RowTurn::GivenOut))?;
+                self.write_turn(window, Turn { countdown: start, ..Turn::of(RowTurn::TakenOut) })?;
+                if end.is_some() && is_range {
+                    self.code.push(Instruction::Jump { to: each_row });
+                }
+                self.code.place(done);
+                Ok(())
+            }
+        }
+    }
+
+    /// The turns that are left once a partition is complete, behind which its table is empty.
+    fn finish_partition(&mut self, window: &OpenWindow<'_>) -> Result<(), PlanError> {
+        let (start, end) = (window.start_distance, window.end_distance);
+        let frame = &window.plan.step.frame;
+        let is_range = frame.unit == FrameUnit::Range;
+        let is_empty = self.code.label();
+        self.go_to_first(window.added, is_empty);
+        match (&frame.start, &frame.end) {
+            (first, BoundFrameBound::Preceding(_)) => {
+                self.write_turn(window, Turn { countdown: end, ..Turn::of(RowTurn::TakenIn) })?;
+                if is_range && matches!(first, BoundFrameBound::Preceding(_)) {
+                    self.write_turn(window, Turn { countdown: start, ..Turn::of(RowTurn::TakenOut) })?;
+                }
+                self.write_turn(window, Turn::of(RowTurn::GivenOut))?;
+            }
+            (BoundFrameBound::Following(_), last) => {
+                self.write_turn(window, Turn::of(RowTurn::TakenIn))?;
+                self.finish_behind(window, matches!(last, BoundFrameBound::Unbounded))?;
+            }
+            _ => {
+                self.write_turn(window, Turn::of(RowTurn::TakenIn))?;
+                let each_row = self.code.label();
+                self.code.place(each_row);
+                self.write_turn(window, Turn { if_last: Some(is_empty), ..Turn::of(RowTurn::GivenOut) })?;
+                self.write_turn(window, Turn { countdown: start, ..Turn::of(RowTurn::TakenOut) })?;
+                self.code.push(Instruction::Jump { to: each_row });
+            }
+        }
+        self.code.place(is_empty);
+        self.clear_partition(window);
+        Ok(())
+    }
+
+    /// The last turns of a frame that begins behind the row at hand, once all rows are in it. Those whose frames would
+    /// begin behind the last row go out in the end.
+    fn finish_behind(&mut self, window: &OpenWindow<'_>, is_unbounded: bool) -> Result<(), PlanError> {
+        let start = window.start_distance.ok_or(PlanErrorKind::Inconsistent)?;
+        let (each_row, is_left, done) = (self.code.label(), self.code.label(), self.code.label());
+        let gives_out = Turn { if_last: Some(done), ..Turn::of(RowTurn::GivenOut) };
+        let takes_out = Turn { if_last: Some(is_left), ..Turn::of(RowTurn::TakenOut) };
+        if window.plan.step.frame.unit == FrameUnit::Range {
+            self.code.place(each_row);
+            self.write_turn(window, Turn { countdown: Some(start), ..takes_out })?;
+            self.write_turn(window, gives_out)?;
+        } else if is_unbounded {
+            self.code.place(each_row);
+            self.write_turn(window, Turn { countdown: Some(start), ..gives_out })?;
+            self.write_turn(window, takes_out)?;
+        } else {
+            let end = window.end_distance.ok_or(PlanErrorKind::Inconsistent)?;
+            let operator = BinaryOperator::Subtract;
+            self.code.push(Instruction::Binary { operator, left: end, right: start, into: end });
+            self.code.push(Instruction::Load { value: Value::Integer(0), into: start.into() });
+            self.code.place(each_row);
+            self.write_turn(window, Turn { countdown: Some(end), ..gives_out })?;
+            self.write_turn(window, Turn { countdown: Some(start), ..takes_out })?;
+        }
+        self.code.push(Instruction::Jump { to: each_row });
+        self.code.place(is_left);
+        let each_left = self.code.label();
+        self.code.place(each_left);
+        self.write_turn(window, gives_out)?;
+        self.code.push(Instruction::Jump { to: each_left });
+        self.code.place(done);
+        Ok(())
+    }
+
+    /// Puts a cursor on the first row of the partition.
+    fn go_to_first(&mut self, cursor: TableCursor, if_empty: Label) {
+        self.code.push(Instruction::Rewind { cursor: cursor.into(), direction: Direction::Forwards, if_empty });
+    }
+}
+
+/// The registers with the terms of a key in a row of the query within.
+fn key_of_row(values: RegisterRange, first: usize, count: usize) -> Result<RegisterRange, PlanError> {
+    values.part(first, count).ok_or_else(|| PlanErrorKind::Inconsistent.into())
+}
