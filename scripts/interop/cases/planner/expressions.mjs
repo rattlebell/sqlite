@@ -155,8 +155,9 @@ const depths = [
 ].flatMap(([before, behind]) =>
   [800, 1100].map((count) => `SELECT ${nest(count, before, behind)} FROM one`));
 
-// What counts of an AND and an OR with a constant is asked for each of those that stand in one another, and in time for
-// some long ones together.
+// A planner asks at every level of a chain what of it is computed. These chains stay just below the limit of 1,000
+// levels, and one stands several times in a statement, so that a search which starts over at each level gives no answer
+// in time.
 const besideConstants = [[' AND 1', 990], [' OR 0', 990], [' OR 0 AND 1', 495]].flatMap(([constants, count]) =>
 {
   const condition = `a > 0${constants.repeat(count)}`;

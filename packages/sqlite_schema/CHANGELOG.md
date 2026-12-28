@@ -17,6 +17,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - find what counts of a long condition in one pass (#114)
   - `BoundExpression::computed_part` looked at the operands of ANDs and ORs in one another once more for each of them. A
     planner asks for it at every one, so a condition with 990 times `AND 1` behind it took seconds to plan.
+    `BoundExpression::constant_truth`, which is new, tells of a number whether it decides, and how.
 
 ### Fixes
 

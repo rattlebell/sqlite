@@ -185,9 +185,10 @@ What a planner does with a bound statement:
   not from the results of the query: SQLite finds the types of what stands below a window twice, and an IN goes by the
   first ones.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
-  decides an AND or an OR, `conjuncts` what the ANDs of a condition join, each of which SQLite writes a program for,
-  `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin,
-  and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+  decides an AND or an OR, `constant_truth` whether a number is such a constant, and which truth it has, `conjuncts`
+  what the ANDs of a condition join, each of which SQLite writes a program for, `without_collations` what stands behind
+  COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin, and `ComparisonRule::between` how two
+  values compare, each of which brings a `ValueType`.
 - `BoundAggregate::written` and `BoundWindowCall::written` are the name of the function as the statement has it, with
   its place, for the messages that name it.
 - `likeness_by` compares as `likeness` does and asks a rule of the planner for each pair of parts first. A `Likeness` as
