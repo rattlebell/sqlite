@@ -124,6 +124,31 @@ const kept = [
   'SELECT 1 WHERE EXISTS (SELECT 1 FROM t2 WHERE x = 5)',
 ];
 
+// A view that holds an EXISTS, or a constant for a column, goes up into a join before a RIGHT or a FULL JOIN. WHERE can
+// make an inner join of that one again.
+const beforeRightJoin = [
+  'SELECT * FROM (SELECT s11.r FROM known JOIN t2 s10 RIGHT JOIN t3 s11 WHERE s10.w LIMIT 9)',
+  ...['RIGHT JOIN', 'FULL JOIN'].flatMap((join) => [
+    `SELECT * FROM known JOIN t2 AS o ${join} t3 AS s WHERE o.w`,
+    `SELECT * FROM known JOIN t2 AS o ON o.x = known.a ${join} t3 AS s ON s.q = o.x WHERE o.w = 'a'`,
+    ...['a > 1', 'q > 1', 'x > 1'].flatMap((condition) => [
+      `SELECT * FROM known ${join} t3 ON q = a RIGHT JOIN t2 ON x = q WHERE ${condition}`,
+      `SELECT * FROM known LEFT JOIN t3 ON q = a ${join} t2 ON x = q WHERE ${condition}`,
+      `SELECT * FROM t3 JOIN known ON q = a ${join} t2 ON x = q WHERE ${condition}`,
+    ]),
+    `SELECT * FROM fives JOIN t3 ON q = c ${join} t2 ON y = a WHERE b = '5'`,
+    `SELECT * FROM fives JOIN grouped ON grouped.q = a ${join} t2 ON x = a WHERE b > '0'`,
+    `SELECT * FROM (SELECT a AS x, b FROM known) AS k JOIN (SELECT q AS x, r FROM t3) AS m USING (x)
+      ${join} t2 USING (x) WHERE b > '0'`,
+  ]),
+];
+
+const setupBeforeJoins = [
+  ...setup,
+  'CREATE VIEW fives AS SELECT a, b, c FROM t1 WHERE a = 5',
+  'CREATE VIEW grouped AS SELECT q, count(*) AS n FROM t3 GROUP BY q',
+];
+
 // A join has 64 sources at most, and what does not fit stays an EXISTS.
 const manySources = [60, 63, 64].map((count) =>
 {
@@ -151,6 +176,7 @@ export const plannerJoinedExistsCases = [
   ...createPlannerCases([
     { name: 'EXISTS that joins', statements: joined, setup },
     { name: 'EXISTS that stays a query', statements: kept, setup },
+    { name: 'EXISTS that joins before a RIGHT JOIN', statements: beforeRightJoin, setup: setupBeforeJoins },
     { name: 'EXISTS beside as many sources as a join has', statements: manySources, setup },
     { name: 'EXISTS that joins beside a high condition', statements: highConditions, setup },
   ]),

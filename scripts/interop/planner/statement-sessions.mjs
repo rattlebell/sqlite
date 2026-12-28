@@ -101,9 +101,9 @@ const isAggregateMissedInCompound = (statement, { packageAnswer, differences: [d
     hasWindow(statement) && /\b(?:UNION|INTERSECT|EXCEPT)\b/u.test(statement);
 };
 
-// sqlite3 leaves out the ORDER BY of a query behind FROM that nobody sees before it looks for such a fault in it. The
-// README of the planner tells of it under "A fault in an order that nobody sees". The order can stand in a view, so this
-// goes by the message alone.
+// sqlite3 leaves out what nobody sees of a query behind FROM before it looks for such a fault in it. The README of the
+// planner tells of it under "A fault in an order or a result that nobody sees". That can stand in a view, so this goes
+// by the message alone.
 const isUnseenFault = ({ isTaken, packageAnswer: { failure } }) =>
   isTaken && failure?.stage === 'preparing' && isOfUnneededValue(failure.message);
 
