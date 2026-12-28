@@ -126,7 +126,8 @@ What a planner does with a bound statement:
   `Descent::expressions` leaves the queries out. `BoundRowProgram::descent` goes through the condition and the steps of a
   trigger. `expressions_outside_queries` enters no query and takes any form of them.
 - `try_rewrite` of either changes the whole tree where it stands, by one closure over each `TreePartMut`. `parts_mut`
-  gives the parts of one step. A copy of a tree shares what no change reaches.
+  gives the parts of one step, and `BoundExpression::rewrite_outside_queries` changes what
+  `expressions_outside_queries` goes through. A copy of a tree shares what no change reaches.
 - `Element` and `IfMatched` are kinds of expressions that a planner makes and `prepare` never gives.
 - `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
   a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
@@ -139,11 +140,24 @@ What a planner does with a bound statement:
   it reads from a row of the group, like every other result.
 - `OrderedValue::Result` names the result that a term of ORDER BY stands for, and says in `is_collated` whether a
   COLLATE stands around the term. `BoundExpression::is_collated` answers that for any expression, and `collated` puts
-  one there.
+  one there. `OrderedValue::Expression` is any other term. A planner sets its `copied` to the result that it is a copy
+  of where it computes the term apart from that, so that a query around still takes the rows for ordered by the result.
 - `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it,
-  and `names_inside`, by which it goes, what the columns are called there. `BoundSelect::of_source` builds a query over one source with
-  nothing but results and a filter, as a planner adds one, and `of_core` one of rows of VALUES or of any other query
-  that stands alone. `BoundCore::nothing` is a query without a row in place of another one.
+  and `names_inside`, by which it goes, what the columns are called there. `BoundQuery::of_sources` builds a query with
+  nothing but sources, results, and a filter, as a planner adds one, `BoundSelect::of_source` the same over one source,
+  and `of_core` one of rows of VALUES or of any other query that stands alone. `BoundCore::nothing` is a query without a
+  row in place of another one.
+- `merges_queries` says whether SQLite merges the queries of a compound by their columns or writes one behind the other.
+  It goes by the LIMIT that SQLite computes, which `limit_to_one` gives for a query of which one row is enough, such as
+  one behind EXISTS. `is_exactly_one` tells a LIMIT 1, by which a UNION ends at its first row. `BoundCore::collated_result`
+  is the result of each query by which a column of the compound compares.
+- Each `BoundWindowCall` has a window of its own, and `BoundWindow::is_same` tells which calls go through the rows
+  together. `is_from_alias` marks a call that an alias brought into ORDER BY, which SQLite computes once more in a query
+  within, unless its query or one around that is an `is_copy`. `BoundFrame::try_map_distances` gives a frame other
+  distances. `BoundQuery::ends_values` marks the last one of several rows of VALUES that are queries because of a
+  window, of which EXPLAIN QUERY PLAN says nothing unless it has one itself.
+- `BoundAggregate::keeps_asked_subtype` is for a planner to set where it moves an aggregate out of a function that asked
+  for its subtype, which SQLite still knows then. `prepare` gives false.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
@@ -155,11 +169,15 @@ What a planner does with a bound statement:
   makes a copy: of what stands behind an alias, of the lists of a window with a name, and of a common table for each
   time that it is read, but not within a view. `Numbering::renew` keeps it. Rows of VALUES have one too, and
   `BoundCore::original` gives that of either.
-- `BoundSource::original` is the number of the source that `Numbering::renew` made a copy of, or its own. A copy of a
-  bound query shares with the first one what SQLite knows of the rows of a source.
+- `BoundSource::original` is the number of the source that it is a copy of, or its own. A copy of a query whose sources
+  are known already, such as of a result that ORDER BY names or of one in a window behind WINDOW, shares with it what
+  SQLite knows of the rows of a source. `Numbering::renew` makes such copies too.
 - `BoundSelect::result_type` is what the query brings to a comparison in the expression that it stands in, `last_result`
   the result that this type is of, if it is that of one, and `BoundExpression::collation_for_compound` the collation by
   which a compound compares its rows, which lacks a COLLATE that stands behind the first value of a row.
+  `BoundIn::set_types` is what the set behind IN brings. Whoever makes the rules of an IN anew takes it from there and
+  not from the results of the query: SQLite finds the types of what stands below a window twice, and an IN goes by the
+  first ones.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
   decides an AND or an OR, `conjuncts` what the ANDs of a condition join, each of which SQLite writes a program for,
   `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin,
@@ -170,6 +188,8 @@ What a planner does with a bound statement:
   the answer settles the pair, such as `Same` for a parameter whose value is the constant of a partial index.
 - `BoundExpression::is_folded` marks a 0 or a 1 that the parser of SQLite has in place of a condition, such as
   `x IN ()`. Behind a plus or a minus, SQLite takes it for no number where it guesses how many rows `y = +0` keeps.
+  `literal_integer` is the integer of 32 bits that an expression is as it is written, with a sign or without one, and
+  `integer_with_literal` gives the literal in it too.
 - `BoundExpression::decides_nothing` marks a number that `computed_part` lets decide no AND and no OR, so that both
   sides are computed: one with separators, such as `1_0`, and the 0 or the 1 of a test for NULL in a WHERE over a column
   that is never NULL.
@@ -497,6 +517,16 @@ limit. Beside them:
 - **Two queries that SQLite refuses once it rewrites their windows** are taken. In
   `SELECT 2, row_number() OVER () FROM t GROUP BY 1` it reads the constant 2 as the number of a result, which is not
   there. In `SELECT sum(count(*)) OVER () FROM t HAVING 1` it finds no aggregate for the HAVING.
+- **The types below a window that SQLite drops.** SQLite finds the types of the queries behind the FROM of a query with
+  windows twice. The second time it knows those of a query around it, so `s.b = '1'` compares numbers in
+  `SELECT max(s.b = '1') OVER () FROM (SELECT o.y AS b) AS s` over a column `y` of numbers in a query `o` around it, and
+  a number with a text without the window. So it is here. But a window that stands in an ORDER BY alone goes with it
+  where SQLite sees that nobody needs the order, and then the first types count. Here that is so behind EXISTS, and in a
+  query behind FROM the second ones count all the same. Such a query in front of another source, as in
+  `SELECT q.n FROM (SELECT s.b = '1' AS n FROM (SELECT o.y AS b) AS s ORDER BY row_number() OVER ()) AS q, t`, gives 1
+  here and 0 there. And where the first types lack the collation of a column, SQLite can give NULL for a row in front of
+  an IN over windows, as for `('A', 1) IN (SELECT s.b, row_number() OVER () FROM (SELECT o.y AS b) AS s)` with an `y` of
+  'a' that compares by `NOCASE`. Here it is 0, as without the window.
 - **What the authorizer hears.** A query inside another one is asked for before its columns are read, and SQLite asks for
   it behind the names. Only the planner knows which columns of an inner query nobody needs, so the `Read` without a
   column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks so for a view or a
