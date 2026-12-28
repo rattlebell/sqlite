@@ -17,7 +17,7 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
     `Limit::ExpressionDepth` for the conditions together, else `ExpressionTooDeep`.
   - An automatic index over a common table holds only the columns that the statement reads, as in SQLite, so that equal
     keys can come in another order than before.
-- pass conditions into queries behind FROM and join the table of an EXISTS (#115)
+- pass conditions into queries behind FROM and join the table of an EXISTS (#116)
   - A view with GROUP BY, DISTINCT, or UNION, or with a window that has PARTITION BY, searches an index by a condition
     of the query around it.
   - A result of a query behind FROM that nobody reads is not computed, also where the query stays there, and one that is
