@@ -850,11 +850,11 @@ task runs a statement in between, and one whose task is dropped still runs to it
   ones that the limits take need none of the caller's. A statement runs on the stack of its caller, so **leave a call
   512 kB**; a thread that `std` starts has 2 MB. Most calls need less than 64 kB, however deep a value nests. More goes
   where statements run within each other: a table of `fts5` with another virtual table for its content or in the place
-  of a shadow table, or a function that runs SQL. A file alone can nest them, and each takes up to 22 kB. So at most 16
-  run within one, and the next one is `ErrorKind::Failed` with `statements nested too deep`, or `ErrorKind::Statement`
-  where tables nest as a statement connects them, before it runs. The most that was measured is 384 kB, and what the
-  functions and modules of the program take themselves comes on top. SQLite has no such bound: a file with 1000 of these
-  tables ended it by an overflow of a stack of 512 kB.
+  of a shadow table, or a function that runs SQL. A file alone can nest them, so at most 16 run within one, and the next
+  one is `ErrorKind::Failed` with `statements nested too deep`, or `ErrorKind::Statement` where tables nest as a
+  statement connects them, before it runs. The most that was measured is 384 kB, and what the functions and modules of
+  the program take themselves comes on top. SQLite has no such bound: a file with 1000 of these tables ended it by an
+  overflow of a stack of 512 kB.
 - **A thread that `spawn_with_deep_stack` starts needs no other one.** It takes a `std::thread::Builder`, sets the size of
   the stack to 16 MB, of which only what is used takes memory, and gives what `Builder::spawn` gives. Each call measures
   what is left there and works in place where the deepest text fits. The program may have 6 MB of its own frames above a

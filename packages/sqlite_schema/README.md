@@ -285,6 +285,10 @@ the call, and can go to another thread. A connection that changes its functions 
   ask for the table as every statement over it does, so without its module they are `no such module`, as in SQLite. A
   declaration with more columns than `SchemaSettings::limits` allows or with a NUL in a text is
   `vtable constructor failed`, and so is a table WITHOUT ROWID that takes writes with a key of several columns.
+- `Modules::find_kept` gives the handle of a virtual table in the place of a shadow table, which a rename takes along
+  with its owner, and what `VirtualTable::keeps_shadow` says it keeps in turn. It is `None` for one that nobody can
+  connect, which is no fault of the statement before the module of the owner comes upon it. By default it asks
+  `declare`; a connection that fails a statement over a table it cannot connect answers for these by itself.
 - `Environment::read_declaration` reads the CREATE TABLE by which a module declares its table, with the messages of
   `sqlite3_declare_vtab`. A `SqlCompiler` of `sqlite_vm` answers a call of that name by it.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.

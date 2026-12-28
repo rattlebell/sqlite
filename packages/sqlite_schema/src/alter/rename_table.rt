@@ -2,7 +2,8 @@
 
 //! `ALTER TABLE … RENAME TO`. `sqlite3AlterRenameTable` in `alter.c`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::{begins_with, characters, split_at_character};
 use rattlebell__sqlite_syntax::{ObjectKind, Text};
@@ -11,7 +12,7 @@ use rattlebell__sqlite_vm::DatabaseId;
 use crate::alter::accesses::{authorize_beside, authorize_test, RENAME_TABLE, RENAME_TABLE_IN_TEMPORARY};
 use crate::alter::edit::replace_names;
 use crate::alter::names::{Reach, TextNames};
-use crate::alter::rewrite::{is_free_name, is_of_table, is_view_or_trigger, Rewrite};
+use crate::alter::rewrite::{is_free_name, is_view_or_trigger, Rewrite};
 use crate::alter::schema_text::{without_words, SchemaText};
 use crate::alter::Subject;
 use crate::binder::{Binder, NameTarget, TableIdentity};
@@ -19,14 +20,14 @@ use crate::bound::change::BoundStep;
 use crate::catalog::Catalog;
 use crate::change::{rename_in_sequences, Halt};
 use crate::definition::index::CONSTRAINT_INDEX;
-use crate::definition::names::joined_text;
+use crate::definition::names::{joined_text, NameKey};
 use crate::definition::schema::SchemaRow;
 use crate::definition::table::Relation;
-use crate::definition::virtual_table::VirtualTable;
+use crate::definition::virtual_table::{DeclaredTable, VirtualTable};
 use crate::error::alter::AlterFault;
 use crate::error::{AlterStage, SchemaError};
 use crate::plan::{ModuleCall, ModuleWork, SchemaPlan};
-use crate::protection::{is_internal_name, is_shadow_of, Protection};
+use crate::protection::{is_internal_name, is_kept_by, is_shadow_of, Protection};
 
 /// What the name of an index begins with that gets a new one with its table. It lacks the last underscore of
 /// `CONSTRAINT_INDEX`, as the LIKE of `sqlite3AlterRenameTable` does.
@@ -58,10 +59,12 @@ pub(super) fn rename_table<'a>(
         .and(authorize_test(binder, database)?);
 
     let mut rewrite = Rewrite::new(binder, database);
-    rename_texts(&mut rewrite, &subject.identity, new_name, Reach::by(&binder.environment))?;
+    let mut names = NewNames::in_database(database);
+    names.add(name, new_name.clone());
+    rename_texts(&mut rewrite, &names, Reach::by(&binder.environment))?;
     match &virtual_table {
-        Some((table, _)) => {
-            let kept = tables_of_module(binder, database, table);
+        Some((table, declared)) => {
+            let kept = tables_of_module(binder, database, table, declared);
             let renamed = renamed_by_module(&mut rewrite, binder, &subject.identity, &kept, new_name)?;
             renamed.test(Some(AlterStage::Rename), true)?;
         }
@@ -81,18 +84,46 @@ pub(super) fn rename_table<'a>(
     Ok(plan)
 }
 
-/// The names of the tables that the module of a virtual table keeps for it.
-fn tables_of_module<'a>(binder: &Binder<'a>, database: DatabaseId, table: &VirtualTable) -> Vec<&'a Text> {
-    let rows = binder.catalog.schema(database).map_or(&[][..], |schema| schema.rows());
-    let tables = rows.iter().filter(|row| row.is_kind(ObjectKind::Table));
-    let names = tables.filter_map(|row| row.name.as_ref());
-    names.filter(|name| is_shadow_of(&binder.environment, table, name)).collect()
+/// The names of the tables that go with a virtual one as it is renamed, in the order of their rows: those that it keeps
+/// something in, and those that a virtual table among these does, down to the last one. A file can have such a one in
+/// the place of a shadow table, whose rename calls its own module.
+///
+/// A file can also nest thousands of them, so what is left stands in a list. A table is asked for the names alone that
+/// begin with its own, and names are longer the deeper they stand, so the walk ends. Below one that cannot be connected
+/// nothing is known, and nothing has to be: the module comes upon it as the statement runs, which ends that.
+fn tables_of_module<'a>(
+    binder: &Binder<'a>,
+    database: DatabaseId,
+    table: &'a VirtualTable,
+    declared: &DeclaredTable,
+) -> Vec<&'a Text> {
+    let Some(schema) = binder.catalog.schema(database) else {
+        return Vec::new();
+    };
+    let environment = &binder.environment;
+    let mut kept = BTreeSet::new();
+    let mut left = vec![(table, Arc::clone(declared.handle()))];
+    while let Some((owner, handle)) = left.pop() {
+        for relation in schema.find_owned(&owner.name) {
+            let name = relation.name();
+            // The module renames no view. A suffix with an underscore can lead to one table by two owners.
+            let is_table = !matches!(relation, Relation::View(_));
+            if !is_table || !is_kept_by(environment, owner, &handle, name) || !kept.insert(name) {
+                continue;
+            }
+            if let Relation::Virtual(below) = relation {
+                let handle = environment.modules.find_kept(&below.request(schema.name()));
+                left.extend(handle.map(|handle| (&**below, handle)));
+            }
+        }
+    }
+    schema.relations().iter().map(Relation::name).filter(|name| kept.contains(name)).collect()
 }
 
 /// Reads the schema anew behind the new name of a virtual table, and gives it as it is once the module has renamed the
-/// tables it keeps, `kept`, too. SQLite tests that one, and `OP_VRename` in `vdbe.c` has the module leave views and
-/// triggers alone, so that one which names such a table is in the way. The module renames each table by a statement of its
-/// own, the first of which reads the schema before the rename does, and says nothing of what stands against one.
+/// tables that go with it, `kept`, too. SQLite tests that one, and `OP_VRename` in `vdbe.c` has the module leave views
+/// and triggers alone, so that one which names such a table is in the way. The module renames each table by a statement
+/// of its own, the first of which reads the schema before the rename does, and says nothing of what stands against one.
 fn renamed_by_module<'a>(
     rewrite: &mut Rewrite<'a>,
     binder: &Binder<'_>,
@@ -107,6 +138,7 @@ fn renamed_by_module<'a>(
     };
     rewrite.reload(AlterStage::Rename).map_err(in_words_of_module)?;
     let mut renamed = rewrite.clone();
+    let mut names = NewNames::in_database(*database);
     // The first of these statements still finds the virtual table under its old name, and then the schema is read anew.
     let mut catalog = binder.catalog;
     for &shadow in kept {
@@ -117,9 +149,10 @@ fn renamed_by_module<'a>(
             return Err(AlterFault::ModuleRename.into());
         }
         catalog = rewrite.catalog();
-        let shadow_table = TableIdentity { database: *database, name: shadow.clone() };
-        let texts = rename_texts(&mut renamed, &shadow_table, &new_shadow, Reach::WithoutQueries);
-        texts.map_err(in_words_of_module)?;
+        names.add(shadow, new_shadow);
+    }
+    if runs_statements {
+        rename_texts(&mut renamed, &names, Reach::WithoutQueries).map_err(in_words_of_module)?;
     }
     renamed.reload(AlterStage::Rename).map_err(in_words_of_module)?;
     Ok(renamed)
@@ -144,30 +177,53 @@ fn is_name_taken(catalog: &Catalog, database: DatabaseId, name: &Text) -> bool {
     catalog.find_relation(own_name, name).is_some() || schema.is_some_and(|schema| schema.find_index(name).is_some())
 }
 
-/// Gives a table its new name in every row that the change reaches.
-fn rename_texts(
-    rewrite: &mut Rewrite<'_>,
-    table: &TableIdentity,
-    new_name: &Text,
-    reach: Reach,
-) -> Result<(), SchemaError> {
-    rewrite.databases().into_iter().try_for_each(|database| rename_in(rewrite, database, table, new_name, reach))
+/// The new names of tables of one database.
+struct NewNames {
+    database: DatabaseId,
+    /// By the names that the tables have so far.
+    names: BTreeMap<NameKey, Text>,
 }
 
-/// Gives a table its new name in the rows of one database: in all of them where it is the one of the table, and else in
-/// the views and triggers of the temporary one.
+impl NewNames {
+    /// None yet.
+    fn in_database(database: DatabaseId) -> NewNames {
+        NewNames { database, names: BTreeMap::new() }
+    }
+
+    fn add(&mut self, table: &Text, new_name: Text) {
+        self.names.insert(NameKey::new(table), new_name);
+    }
+
+    /// That of a table which a text names.
+    fn of_table(&self, table: &TableIdentity) -> Option<&Text> {
+        if table.database == self.database { self.names.get(&NameKey::new(&table.name)) } else { None }
+    }
+
+    /// That of the name in the column `tbl_name` of a row, whichever database it is of.
+    fn of_row(&self, row: &SchemaRow) -> Option<&Text> {
+        self.names.get(&NameKey::new(row.table_name.as_ref()?))
+    }
+}
+
+/// Gives the tables their new names in every row that the change reaches. Each text is read once for all of them, since
+/// a file decides how many of either there are.
+fn rename_texts(rewrite: &mut Rewrite<'_>, names: &NewNames, reach: Reach) -> Result<(), SchemaError> {
+    rewrite.databases().into_iter().try_for_each(|database| rename_in(rewrite, database, names, reach))
+}
+
+/// Gives the tables their new names in the rows of one database: in all of them where it is the one of the tables, and
+/// else in the views and triggers of the temporary one.
 fn rename_in(
     rewrite: &mut Rewrite<'_>,
     database: DatabaseId,
-    table: &TableIdentity,
-    new_name: &Text,
+    new_names: &NewNames,
     reach: Reach,
 ) -> Result<(), SchemaError> {
-    let name = &table.name;
-    let is_home = database == table.database;
+    let is_home = database == new_names.database;
+    let is_renamed = |row: &SchemaRow| new_names.of_row(row).is_some();
     let is_meant = |row: &SchemaRow| {
         if is_home {
-            is_free_name(row) && (row.is_other_kind(ObjectKind::Index) || is_of_table(row, name))
+            is_free_name(row) && (row.is_other_kind(ObjectKind::Index) || is_renamed(row))
         } else {
             is_view_or_trigger(row)
         }
@@ -175,25 +231,25 @@ fn rename_in(
     // `sqlite3AlterRenameTable` in `alter.c` tests what the temporary database has of a table of this name before it gives
     // the row the new one.
     let is_tested = |row: &SchemaRow| {
-        database == DatabaseId::TEMPORARY && is_of_table(row, name) && (!is_home || row.is_kind(ObjectKind::Trigger))
+        database == DatabaseId::TEMPORARY && is_renamed(row) && (!is_home || row.is_kind(ObjectKind::Trigger))
     };
-    // Those of the table, by the rowids of their rows.
+    // Those of the database of the tables, by the rowids of their rows.
     let mut own_triggers = BTreeSet::new();
     rewrite.rename(database, reach, is_meant, is_tested, |text: &SchemaText<'_>, names: TextNames| {
-        if names.trigger_table.is_some_and(|trigger_table| trigger_table.database == table.database) {
+        if names.trigger_table.is_some_and(|trigger_table| trigger_table.database == new_names.database) {
             own_triggers.insert(text.row.rowid);
         }
-        let uses = names.uses.into_iter().filter(|used| match &used.target {
-            NameTarget::Table(target) => target.is_same(table),
-            _ => false,
+        let renamed = names.uses.iter().filter_map(|used| match &used.target {
+            NameTarget::Table(target) => new_names.of_table(target).map(|new_name| (used.span, new_name)),
+            _ => None,
         });
-        Ok(replace_names(text.sql, uses.map(|used| used.span).collect(), new_name, true))
+        Ok(replace_names(text.sql, renamed.collect(), true))
     })?;
     let is_temporary = database == DatabaseId::TEMPORARY;
     rewrite.change_rows(database, |row| {
-        if !is_of_table(row, name) {
+        let (Some(name), Some(new_name)) = (&row.table_name, new_names.of_row(row)) else {
             return Ok(None);
-        }
+        };
         // A trigger of the temporary database can be one of a table that has this name in another database.
         let is_foreign = row.is_kind(ObjectKind::Trigger) || !is_home;
         if is_temporary && is_foreign && !own_triggers.contains(&row.rowid) {
