@@ -25,6 +25,7 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
   - `SchemaFormat::NEWEST` is the newest one, and `SchemaFormat::UNSET` that of a database without a table.
   - `Collation::compare_values`, `KeyOrder::columns`, and `Value::nan_as_null` are public.
 - convert texts between the encodings of a database (#21)
+- name what a text begins with, its white space, and its quotes (#43)
 - make a value of each type a program binds (#52)
   - `Value::from` takes the integers that an `i64` always holds, a `bool`, an `f64`, texts, bytes, and an `Option` of any
     of these.

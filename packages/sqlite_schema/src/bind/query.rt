@@ -14,10 +14,10 @@ use rattlebell__sqlite_syntax::{
 };
 
 use crate::bind::common_table::OwnTable;
-use crate::bind::compound::{column_types, ColumnType, CoreBehind};
+use crate::bind::compound::{ColumnType, CoreBehind};
 use crate::bind::from::ExpandedSource;
 use crate::bind::join::{check_references, clause_of_arguments, forget_argument_place};
-use crate::bind::late_faults::ClauseFaults;
+use crate::bind::late_faults::{ClauseFaults, QueryForm};
 use crate::bind::parse_time::ParseTime;
 use crate::bind::result_name::{lacking_collation, statement_names, unique_names, ResultDescription};
 use crate::bind::star::ExpandedColumn;
@@ -29,13 +29,13 @@ use crate::bound::query::{
     BoundCompound, BoundCore, BoundLimit, BoundQuery, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind,
     GroupTerm, Recursion, ResultOrder, RowForm,
 };
-use crate::bound::QueryId;
+use crate::bound::{QueryId, SourceId};
 use crate::depth::{INNER_EXPANSION_LEVELS, INNER_QUERY_LEVELS, SOURCE_QUERY_LEVELS};
 use crate::error::query::QueryFault;
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::walk::{
-    core_at, walk_all, walk_clauses_behind, walk_expression, walk_joined_expressions, ClausesBehind, Node, Step,
-    Visitor,
+    core_at, search_window, walk_all, walk_clauses_behind, walk_expression, walk_joined_expressions, ClausesBehind,
+    Node, Step, Visitor,
 };
 
 /// A query whose sources and stars are known, and whose names are not looked at yet.
@@ -96,8 +96,8 @@ pub(crate) struct BoundPart {
     pub(crate) scope: Option<Box<Scope>>,
     pub(crate) is_aggregate: bool,
     pub(crate) has_window: bool,
-    /// Whether SQLite comes by a late fault of it in its aggregates or below its windows, before LIMIT.
-    pub(crate) fails_below_windows: bool,
+    /// Whether SQLite comes by a late fault of it before it computes the LIMIT.
+    pub(crate) fails_before_limit: bool,
     /// Whether the authorizer lets it give no row.
     pub(crate) is_ignored: bool,
     /// Whether it or a query in it reads the table of the RETURNING around it.
@@ -136,11 +136,14 @@ pub(crate) enum QueryReader {
     Statement,
     /// The table that CREATE TABLE makes of it, which takes the types of the columns too.
     NewTable,
-    /// An expression that needs no more than one row, as EXISTS does. SQLite writes `LIMIT 1` behind such a query that
-    /// has no LIMIT. `sqlite3CodeSubselect` in `expr.c`.
+    /// EXISTS, which needs to know whether there is a row, and so no order.
+    Exists,
+    /// An expression that takes the values of the first row.
     FirstRow,
     /// A query, or IN, by all rows.
     Rows,
+    /// A query with windows, by all rows, for which it is this source: `Binder::types_for`.
+    Windows(SourceId),
 }
 
 impl QueryReader {
@@ -148,7 +151,15 @@ impl QueryReader {
     fn is_statement(self) -> bool {
         match self {
             QueryReader::Statement | QueryReader::NewTable => true,
-            QueryReader::FirstRow | QueryReader::Rows => false,
+            QueryReader::Exists | QueryReader::FirstRow | QueryReader::Rows | QueryReader::Windows(_) => false,
+        }
+    }
+
+    /// Whether no more than one row is read, so that SQLite computes `limit_to_one` in the place of the LIMIT.
+    pub(crate) fn needs_one_row(self) -> bool {
+        match self {
+            QueryReader::Exists | QueryReader::FirstRow => true,
+            QueryReader::Statement | QueryReader::NewTable | QueryReader::Rows | QueryReader::Windows(_) => false,
         }
     }
 }
@@ -179,6 +190,8 @@ struct BoundClauses {
     order_by: Vec<ResultOrder>,
     is_aggregate: bool,
     faults: ClauseFaults,
+    /// `BoundPart::fails_before_limit`
+    fails_before_limit: bool,
 }
 
 /// What the binding of one query of a compound has to know of the rest.
@@ -593,10 +606,10 @@ impl<'a> Binder<'a> {
         };
         let does_limit_read = self.row_work.returned_reads > reads_before;
         let (mut parts, types) = match &expanded.recursion {
-            Some(recursion) => self.bind_recursive_parts(expanded, recursion)?,
+            Some(recursion) => self.bind_recursive_parts(expanded, recursion, place.reader)?,
             None => {
                 let parts = self.bind_parts(expanded, 0..expanded.cores.len(), None)?;
-                let types = column_types(&parts, None, &self.scopes);
+                let types = self.types_for(place.reader, &parts, None);
                 (parts, types)
             }
         };
@@ -610,7 +623,7 @@ impl<'a> Binder<'a> {
 
     fn ask_for_whole_select(&mut self, expanded: &ExpandedSelect<'a>, place: SelectPlace) -> Nested<Permission> {
         let permission = match self.authorize_query() {
-            Err(fault) if place.reader.is_statement() =>return Err(Box::new(fault)),
+            Err(fault) if place.reader.is_statement() => return Err(Box::new(fault)),
             answer => self.unless_denied(answer),
         };
         // Of a compound SQLite asks for each part that is a compound itself, and once more where it wraps the whole.
@@ -632,8 +645,9 @@ impl<'a> Binder<'a> {
             [only] => (std::mem::take(&mut only.own_order), None),
             parts => {
                 let outer_types = place.is_outside.then_some(&types[..]);
-                let (order_by, key_fault) =
-                    self.bind_apart(|binder| binder.bind_compound_order(expanded, parts, outer_types));
+                let (order_by, key_fault) = self.bind_apart(|binder| {
+                    binder.bind_compound_order(expanded, parts, outer_types, place.is_wrapped)
+                });
                 let order_by = order_by?;
                 self.end_names_behind_order(expanded, parts);
                 (order_by, key_fault)
@@ -643,7 +657,8 @@ impl<'a> Binder<'a> {
             Some(LimitWithFault { limit, fault }) => (Some(*limit), fault),
             None => (None, None),
         };
-        self.note_faults_behind_queries(expanded, place, (&parts, &order_by), key_fault, limit_fault);
+        let limit_with_fault = (limit.as_ref(), limit_fault);
+        self.note_faults_behind_queries(expanded, place, (&parts, &order_by), key_fault, limit_with_fault);
         let compound_collations = self.compound_collations(expanded, &parts);
         let limit = match &expanded.recursion {
             Some(recursion) if self.check_recursion(recursion, &parts) == Permission::Ignored => Some(no_rows()),
@@ -689,9 +704,13 @@ impl<'a> Binder<'a> {
             limit,
             recursion: expanded.recursion,
         };
-        // The query around a compound takes the types of its columns as from any other source, and so does a new table.
-        if (place.is_wrapped || place.reader == QueryReader::NewTable) && !self.is_renaming() {
-            self.type_fault = lacking_collation(&select).map(Box::new).or(self.type_fault.take());
+        // The query around a compound takes the types of its columns as from any other source, and shows the last
+        // fault. A new table takes them only where there is none so far.
+        let fault_of_types = || lacking_collation(&select).map(Box::new);
+        if place.is_wrapped && !self.is_renaming() {
+            self.type_fault = fault_of_types().or(self.type_fault.take());
+        } else if place.reader == QueryReader::NewTable && !self.is_renaming() {
+            self.type_fault = self.type_fault.take().or_else(fault_of_types);
         }
         Ok(Box::new(BoundResults { select, descriptions, is_wrapped: place.is_wrapped }))
     }
@@ -818,7 +837,8 @@ impl<'a> Binder<'a> {
     fn bind_query(&mut self, query: &ExpandedQuery<'a>, end: &CorePlace<'a>) -> Nested<BoundPart> {
         let id = self.numbering.next_query()?;
         let outer_fault = self.type_fault.take();
-        let (mut sources, visible) = self.bind_sources(&query.sources)?;
+        let has_window = self.types_sources_again(query, end.order_by)?;
+        let (mut sources, visible) = self.bind_sources(&query.sources, has_window)?;
         let source_fault = self.type_fault.take();
         let outer_windows = self.open_query(id, query, visible)?;
         let mut clauses = BoundClauses::boxed();
@@ -829,6 +849,22 @@ impl<'a> Binder<'a> {
         // SQLite goes through the sources behind the expressions, and shows the last fault.
         self.type_fault = source_fault.or(self.type_fault.take()).or(outer_fault);
         Ok(self.finish_query(id, query, sources, clauses, scope, end.keeps_scope))
+    }
+
+    /// Whether a query has windows, so that SQLite finds the types of its sources a second time, where that can make a
+    /// difference: `types_for`. Its names are not bound yet, so the text has to tell.
+    #[inline(never)]
+    fn types_sources_again(&mut self, query: &ExpandedQuery<'a>, order_by: &'a [OrderingTerm]) -> Nested<bool> {
+        if !(self.scopes.iter().any(Scope::has_untyped_source) && query.sources.iter().any(ExpandedSource::is_query)) {
+            return Ok(false);
+        }
+        let results = query.columns.iter().filter_map(|column| match column {
+            ExpandedColumn::Written { expression, .. } => Some(*expression),
+            ExpandedColumn::Star(_) => None,
+        });
+        let window = search_window(results.chain(order_by.iter().map(|term| &term.expression)));
+        self.charge(window.visited)?;
+        Ok(window.is_found)
     }
 
     /// Brings the sources of a query and its windows in reach, and gives the windows of the query around it.
@@ -860,7 +896,6 @@ impl<'a> Binder<'a> {
     ) -> BoundPart {
         let clauses = *clauses;
         let has_window = scope.has_window;
-        let fails_below_windows = has_window && self.fails_in_closed_query();
         if !keeps_scope {
             self.authorize_unread(&query.sources, clauses.is_aggregate, has_window);
             self.keep_named_columns(&mut sources);
@@ -891,7 +926,7 @@ impl<'a> Binder<'a> {
             scope: keeps_scope.then_some(scope),
             is_aggregate: clauses.is_aggregate,
             has_window,
-            fails_below_windows,
+            fails_before_limit: clauses.fails_before_limit,
             is_ignored: false,
             reads_returned_table: false,
         }
@@ -924,9 +959,8 @@ impl<'a> Binder<'a> {
         }
         clauses.filter = self.bind_row_conditions(query, sources)?;
         clauses.faults.conditions = self.take_late_fault();
-        let windows = query.written.map_or(&[][..], |written| &written.windows);
         if self.is_renaming() {
-            self.bind_window_names(windows)?;
+            self.bind_window_names(query.written.map_or(&[][..], |written| &written.windows))?;
         }
         // SQLite takes an aggregate in the ORDER BY of any query, and refuses it for want of groups once it writes the
         // program.
@@ -944,9 +978,15 @@ impl<'a> Binder<'a> {
         });
         clauses.group_by = self.bind_group_by(group_by, &mut clauses.faults)?;
         clauses.faults.groups = self.take_late_fault();
-        self.note_clause_faults(&mut clauses.faults, query.is_distinct());
+        let form = QueryForm {
+            sources,
+            filter: clauses.filter.as_deref(),
+            is_distinct: query.is_distinct(),
+            is_aggregate: clauses.is_aggregate,
+        };
+        clauses.fails_before_limit = self.note_clause_faults(&mut clauses.faults, form);
         if !self.is_renaming() {
-            self.expand_unused_windows(windows)?;
+            self.expand_unused_windows()?;
         }
         if let Some(behind) = &end.behind {
             behind.check_count(clauses.descriptions.len())?;
@@ -1086,7 +1126,7 @@ impl BoundPart {
             scope: None,
             is_aggregate: false,
             has_window: false,
-            fails_below_windows: false,
+            fails_before_limit: false,
             is_ignored: false,
             reads_returned_table: false,
         }

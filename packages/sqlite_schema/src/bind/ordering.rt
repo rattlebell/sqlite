@@ -11,7 +11,7 @@ use rattlebell__sqlite_syntax::{
     Expression, ExpressionKind, Limit, Literal, Name, OrderingTerm, ParseErrorKind, Span, Text, UnaryOperator,
 };
 
-use crate::bind::compound::{compound_collation, ColumnType};
+use crate::bind::compound::ColumnType;
 use crate::bind::function::aggregate_over;
 use crate::bind::late_faults::ClauseFaults;
 use crate::bind::literal::number_value;
@@ -48,8 +48,8 @@ impl<'a> Binder<'a> {
     /// The ORDER BY of a query that is no compound. Its scope is the innermost one, with the results in it.
     ///
     /// Where the query can give no more than one row and has no windows, SQLite drops the terms once it knows their
-    /// collations, and with them what is wrong with their values. With windows it asks for the collations before it
-    /// writes the query below them, so a missing one goes to `faults` by itself.
+    /// collations, and with them what is wrong with their values. It asks for the collations before it writes the
+    /// query, so a missing one goes to `faults` by itself.
     pub(crate) fn bind_order_by(
         &mut self,
         terms: &'a [OrderingTerm],
@@ -65,12 +65,8 @@ impl<'a> Binder<'a> {
         self.note_fault_of_order(fault, has_one_row);
         let (order_by, key_fault) = self.bind_apart(|binder| binder.order_results(terms, bound));
         let order_by = order_by?;
+        faults.order_keys = key_fault;
         let has_window = self.scopes.last().is_some_and(|scope| scope.has_window);
-        if has_window {
-            faults.order_keys = key_fault;
-        } else {
-            self.note_behind(key_fault);
-        }
         // SQLite knows all collations before it computes a term. It goes on behind one that it cannot compute, and so
         // shows the fault of the last one. With a window it takes each aggregate out of the terms and computes it in the
         // query below, also one that a constant decides away. `selectWindowRewriteExprCb` in `window.c`.
@@ -196,7 +192,8 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    /// GROUP BY. A term that is the number of a result becomes a copy of it. A window function in one goes to `faults`.
+    /// GROUP BY. A term that is the number of a result becomes a copy of it. A window function in one goes to `faults`,
+    /// and so does a missing collation of a term, which SQLite asks for before it writes the query.
     pub(crate) fn bind_group_by(
         &mut self,
         terms: &'a [Expression],
@@ -292,16 +289,17 @@ impl<'a> Binder<'a> {
         if let Some(call) = group_by.iter().find_map(|(expression, _)| misused_window(expression)) {
             let function = call.written.text.clone();
             let kind = NameFault::MisusedFunction { class: FunctionClass::Window, function }.into();
-            let fault = SchemaError { kind, offset: call.written.offset };
-            let ((), fault) = self.bind_apart(|binder| binder.note_late_fault(fault));
-            faults.misused_window = fault;
+            faults.misused_window = self.as_late_fault(SchemaError { kind, offset: call.written.offset });
         }
-        let terms = group_by.into_iter().map(|(expression, result)| {
-            let term = self.sort_term(expression, SortDirection::Ascending, None);
-            GroupTerm { term, result }
+        let (terms, key_fault) = self.bind_apart(|binder| {
+            let terms = group_by.into_iter().map(|(expression, result)| {
+                let term = binder.sort_term(expression, SortDirection::Ascending, None);
+                GroupTerm { term, result }
+            });
+            terms.collect::<Vec<GroupTerm>>()
         });
-        let terms: Vec<GroupTerm> = terms.collect();
-        // As in ORDER BY, the collations go first and of several terms the last one counts.
+        faults.group_keys = key_fault;
+        // As in ORDER BY, of several terms the last one counts.
         self.check_ungrouped(terms.iter().rev().map(|group| group.term.expression.computed_descent()));
         Ok(terms)
     }
@@ -343,12 +341,15 @@ impl<'a> Binder<'a> {
 
     /// The ORDER BY of a compound, each term of which has to be a result of one of its queries. The leftmost query that
     /// has it counts. `outer_types` are the types that the columns have for the query around the compound, as
-    /// `BoundSelect::is_ordered_outside` says, or `None` for a compound that is ordered by itself.
+    /// `BoundSelect::is_ordered_outside` says, or `None` for a compound that is ordered by itself. `is_wrapped` is
+    /// whether SQLite writes that query already while it looks at the names, so that a missing collation is one of the
+    /// faults it finds there.
     pub(crate) fn bind_compound_order(
         &mut self,
         expanded: &ExpandedSelect<'a>,
         parts: &mut [BoundPart],
         outer_types: Option<&[ColumnType]>,
+        is_wrapped: bool,
     ) -> Result<Vec<ResultOrder>, SchemaError> {
         let terms = expanded.order_by;
         if terms.len() > self.column_limit() {
@@ -387,23 +388,28 @@ impl<'a> Binder<'a> {
             part.scope = Some(Box::new(scope));
         }
         let mut order_by = Vec::with_capacity(terms.len());
+        let mut last_fault = None;
         for (place, (term, result)) in terms.iter().zip(found).enumerate() {
             let result = result.ok_or(QueryFault::UnmatchedTerm { term: place + 1 })?;
+            let column = ColumnIndex::new(result);
             let declared = declared_collation(&term.expression);
+            if is_wrapped && declared.is_none() && !self.is_renaming() {
+                last_fault = self.find_early_fault(parts, column).or(last_fault);
+            }
             let (written, own) = match outer_types {
                 // The query around the compound orders by a copy of its own column, which has the collation of the
                 // first query. It gets that of the compound only where no COLLATE stands around the term, and as it is
                 // before the queries behind FROM have their types. `sqlite3ConvertedOrderByColl` in `select.c`.
                 Some(types) if declared.is_some() => {
-                    let own = types.get(result).and_then(|column| column.value.collation.as_ref());
+                    let own = types.get(result).and_then(|column| column.value.collation.clone());
                     (added_collation(&term.expression), own)
                 }
-                Some(_) => (None, self.early_compound_collation(parts, result)),
-                None => (declared, compound_collation(parts, result)),
+                Some(_) => (None, self.early_compound_collation(parts, column).cloned()),
+                None => (declared, self.compound_collation(parts, column)),
             };
-            order_by.push(self.result_order(term, result_of_term(term, result), written, own));
+            order_by.push(self.result_order(term, result_of_term(term, result), written, own.as_ref()));
         }
-        Ok(order_by)
+        last_fault.map_or(Ok(order_by), Err)
     }
 
     /// The result of a query that a term of the ORDER BY of its compound is, if any, with the scope of the query. A term
@@ -577,7 +583,7 @@ fn star_target(scope: &Scope, columns: &[ExpandedColumn<'_>], result: usize) -> 
 
 /// The number that an expression is, with a sign or without one, and where its digits stand. A larger one than SQLite
 /// keeps in 32 bits is a value like any other. `sqlite3ExprIsInteger` in `expr.c`.
-pub(crate) fn written_number(mut expression: &Expression) -> Option<(i64, Span)> {
+fn written_number(mut expression: &Expression) -> Option<(i64, Span)> {
     let mut sign = 1;
     loop {
         match &expression.kind {

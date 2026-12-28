@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::{SortDirection, Value};
 use rattlebell__sqlite_schema::{
-    AssignedValue, Authorization, BoundCore, BoundExpression, BoundExpressionKind, BoundFrameBound, BoundQuery,
-    BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, IndexChoice, OrderedValue, QueryFault,
+    AssignedValue, Authorization, BoundCommonTable, BoundCore, BoundExpression, BoundExpressionKind, BoundFrameBound,
+    BoundQuery, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, IndexChoice, OrderedValue, QueryFault,
     QueryOrigin, ResultOrder, RowField, RowForm, RowReference, SchemaErrorKind, SchemaSettings, SortOrder, SourceId,
+    TreePart,
 };
 use rattlebell__sqlite_syntax::{FrameExclusion, Limit, ParseErrorKind, Text};
 use sqlite_test_support::corpus::answers_of;
@@ -764,6 +765,7 @@ pub fn run() {
     check_texts_with_numbers();
     check_texts_of_changed_rows();
     check_inner_types();
+    check_types_below_windows();
     check_shapes();
     check_orders_of_compounds();
     check_matched_results();
@@ -888,6 +890,40 @@ fn check_inner_types() {
     for (value, sources, expected) in &INNER_TYPES {
         let query = format!("SELECT (SELECT y FROM (SELECT {} AS y)) FROM {}", value, sources);
         assert_eq!(type_of(&first_inner_column(&connection, &query)), *expected, "{}", query);
+    }
+}
+
+/// A query with windows finds the types of its sources once more, when all sources around it have theirs. Whoever reads
+/// that query still goes by the first ones.
+fn check_types_below_windows() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    for (read, sources, expected) in [
+        ("SELECT b AS y", "(SELECT b FROM t)", "Text -"),
+        ("SELECT (SELECT b) AS y", "(SELECT b FROM t)", "Text -"),
+        ("SELECT c AS y", "(SELECT c FROM r)", "Blob nocase"),
+        ("SELECT +c AS y", "(SELECT c FROM r)", "- nocase"),
+        ("SELECT c AS y", "p JOIN (r JOIN q AS x USING (c))", "Blob nocase"),
+        ("SELECT b AS y UNION ALL SELECT 'x'", "(SELECT b FROM t)", "Text -"),
+        // A query in between has its types from the first time.
+        ("SELECT y FROM (SELECT b AS y)", "(SELECT b FROM t)", "- -"),
+    ] {
+        let query = format!("SELECT (SELECT max(y) OVER () FROM ({})) FROM {}", read, sources);
+        assert_eq!(type_of(&first_inner_column(&connection, &query)), expected, "{}", query);
+    }
+    for (read, sources) in [("b", "(SELECT b FROM t)"), ("c", "(SELECT c FROM r)")] {
+        let windowed = format!("SELECT y, row_number() OVER () FROM (SELECT {} AS y)", read);
+        let query = format!("SELECT (SELECT y FROM ({})) FROM {}", windowed, sources);
+        assert_eq!(type_of(&first_inner_column(&connection, &query)), "- -", "{}", query);
+        let query = format!("SELECT (SELECT y FROM ({} UNION SELECT 'x', 1)) FROM {}", windowed, sources);
+        let results = &connection.query(&query).results;
+        let Some(reader) = results[0].subquery() else { panic!("no subquery: {}", query) };
+        let collations = &read_query(first_query(reader)).compound_collations;
+        assert_eq!(collations[0].name.to_string(), "BINARY", "{}", query);
+        let query = format!("SELECT (1, 1) IN ({}) FROM {}", windowed, sources);
+        let results = &connection.query(&query).results;
+        let BoundExpressionKind::In(test) = &results[0].kind else { panic!("no IN: {}", query) };
+        let rule = &test.rules[0];
+        assert_eq!((rule.affinity, rule.collation.name.to_string().as_str()), (None, "BINARY"), "{}", query);
     }
 }
 
@@ -1342,13 +1378,102 @@ fn check_common_tables() {
         assert_eq!(counts, [expected, expected], "{}", statement);
     }
 
-    // Each call that names a window reads what stands in it. Its rewrite makes another copy, which the planner counts.
-    let window = "WINDOW w AS (ORDER BY (SELECT a FROM c))";
-    for (calls, expected) in [("sum(a) OVER w", 1), ("sum(a) OVER w, max(a) OVER w, sum(b) OVER w", 3)] {
-        let statement = format!("WITH c AS (SELECT a FROM p) SELECT {} FROM p {}", calls, window);
+    check_reads_of_windows();
+    check_tables_within_windows();
+}
+
+/// A window behind WINDOW reads what stands in it once, and each call with the window once more. The rewrite of the
+/// calls makes another copy, which the planner counts. The counts are those that a trace of sqlite3 shows.
+fn check_reads_of_windows() {
+    let connection = TestConnection::with_schema(&["CREATE TABLE t(a, b)"]);
+    let order = "WINDOW w AS (ORDER BY (SELECT x FROM c))";
+    let partition = "WINDOW w AS (PARTITION BY (SELECT x FROM c))";
+    let both = "WINDOW w AS (PARTITION BY (SELECT x FROM c) ORDER BY (SELECT x FROM c))";
+    let chain = "WINDOW w AS (PARTITION BY (SELECT x FROM c)), w2 AS (w ORDER BY a)";
+    let same_name = "WINDOW w AS (ORDER BY (SELECT x FROM c)), w AS (ORDER BY (SELECT x FROM c))";
+    let inner = "WINDOW w AS (ORDER BY (SELECT sum(a) OVER v FROM t WINDOW v AS (ORDER BY (SELECT x FROM c)) LIMIT 1))";
+    let two_inner = "WINDOW w AS (ORDER BY (SELECT sum(a) OVER v + max(a) OVER v FROM t \
+        WINDOW v AS (ORDER BY (SELECT x FROM c)) LIMIT 1))";
+    for (results, clauses, expected) in [
+        ("sum(a) OVER (ORDER BY (SELECT x FROM c))", "", 1),
+        ("sum(a) OVER w", order, 2),
+        ("sum(a) OVER (w)", order, 2),
+        ("sum(a) OVER (w ORDER BY b)", partition, 2),
+        ("sum(a) OVER w", both, 4),
+        ("sum(a) OVER w, max(a) OVER w", order, 3),
+        ("sum(a) OVER w, max(a) OVER (w)", order, 3),
+        ("sum(a) OVER w, max(a) OVER w, sum(b) OVER w", order, 4),
+        ("sum(a) OVER w, (SELECT x FROM c)", order, 3),
+        ("(SELECT x FROM c)", order, 2),
+        // What a window takes from another one is copied before anything looks for the tables.
+        ("sum(a) OVER w2", chain, 3),
+        ("sum(a) OVER (w2)", chain, 3),
+        ("sum(a) OVER w", chain, 3),
+        ("(SELECT x FROM c)", chain, 3),
+        ("sum(a) OVER w", same_name, 3),
+        // The window within w is copied with the query it stands in.
+        ("sum(a) OVER w", inner, 3),
+        ("sum(a) OVER w", two_inner, 4),
+        ("sum(a) OVER (w)", two_inner, 4),
+    ] {
+        let statement = format!("WITH c AS (SELECT 5 AS x) SELECT {} FROM t {}", results, clauses);
         let tables = connection.prepared(&statement).common_tables;
         assert_eq!(tables.iter().map(|table| table.use_count).collect::<Vec<_>>(), [expected], "{}", statement);
     }
+}
+
+/// SQLite looks for the tables in a window behind WINDOW once, so that all calls that name it read the same ones. That
+/// holds also for a call in ORDER BY, for which the names in the window can mean something else.
+fn check_tables_within_windows() {
+    let with_view = "CREATE VIEW v AS WITH c AS (SELECT 5 AS x) SELECT x FROM c";
+    let connection = TestConnection::with_schema(&["CREATE TABLE t(a, b)", with_view]);
+    for (query, expected) in [
+        ("WITH c AS (SELECT 5 AS x) SELECT x FROM c", &["c Any 3"][..]),
+        ("WITH c AS MATERIALIZED (SELECT 5 AS x) SELECT x FROM c", &["c Materialized 3"]),
+        ("WITH c AS (SELECT 5 AS x), d AS (SELECT x FROM c) SELECT d.x FROM d, c", &["d Any 3", "c Any 6"]),
+        ("WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c", &["c Any 3"]),
+        ("SELECT x FROM v", &["c Any 3"]),
+        ("SELECT x FROM (SELECT b AS x FROM t)", &[]),
+    ] {
+        let window = format!("WINDOW w AS (ORDER BY ({}))", query);
+        let tables_of = |statement: &str| {
+            let tables = connection.prepared(statement).common_tables;
+            let shown = |table: &BoundCommonTable| {
+                format!("{} {:?} {}", table.name, table.materialization, table.use_count)
+            };
+            tables.iter().map(shown).collect::<Vec<_>>()
+        };
+        let statement = format!("SELECT sum(a) OVER w FROM t {} ORDER BY max(b) OVER w", window);
+        assert_eq!(tables_of(&statement), expected, "{}", statement);
+        // A window in parentheses that builds on w takes the same list.
+        let on_base = format!("SELECT sum(a) OVER (w) FROM t {} ORDER BY max(b) OVER (w)", window);
+        assert_eq!(tables_of(&on_base), expected, "{}", on_base);
+
+        let select = connection.select(&statement);
+        let OrderedValue::Expression { expression: in_order, .. } = &select.order_by[0].value else {
+            panic!("no expression: {}", statement)
+        };
+        let (of_result, of_order) = (sources_in_window(&first_query(&select).results[0]), sources_in_window(in_order));
+        let originals = |sources: &[(SourceId, SourceId)]| sources.iter().map(|source| source.1).collect::<Vec<_>>();
+        assert!(!of_result.is_empty(), "{}", statement);
+        assert_eq!(originals(&of_result), originals(&of_order), "{}", statement);
+        assert!(of_result.iter().zip(&of_order).all(|(one, other)| one.0 != other.0), "{}", statement);
+    }
+}
+
+/// The sources in the first term that the window of a call orders by, each with the one that it is a copy of.
+fn sources_in_window(call: &BoundExpression) -> Vec<(SourceId, SourceId)> {
+    let term = &window_call(call).window.order_by[0].expression;
+    let queries = term.descent().filter_map(|(part, _)| match part {
+        TreePart::Query(select) => Some(select),
+        TreePart::Expression(_) => None,
+    });
+    let cores = queries.flat_map(BoundSelect::cores);
+    let sources = cores.flat_map(|core| match core {
+        BoundCore::Query(query) => &query.sources[..],
+        BoundCore::Values { .. } => &[],
+    });
+    sources.map(|source| (source.id, source.original)).collect()
 }
 
 /// The places in the statement of the common tables that a query has behind its FROM, but for the one it belongs to.
