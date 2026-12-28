@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use rattlebell__sqlite_btree::Btree;
 use rattlebell__sqlite_format::{
-    AutoVacuum, Collation, KeyColumn, KeyOrder, PageNumber, RecordError, TextEncoding, TreeKind, Value,
+    put_u32, AutoVacuum, Collation, KeyColumn, KeyOrder, PageNumber, RecordError, TextEncoding, TreeKind, Value,
 };
 use rattlebell__sqlite_vfs::{MemoryVfs, Vfs};
 use rattlebell__sqlite_vm::core::rowid::random_rowid;
@@ -14,7 +14,7 @@ use rattlebell__sqlite_vm::{
     Condition, DatabaseFact, Direction, IndexSource, Instruction, Machine, MachineSettings, Register, Root,
     RoutineBuilder, SeekBound, TableCursor, TableSource, TreeCursor, UnaryOperator, VmError, WriteIntent,
 };
-use sqlite_test_support::files::{overwrite_bytes, read_file};
+use sqlite_test_support::files::{overwrite_bytes, plant_file, read_file};
 use sqlite_test_support::pages::{page, record};
 use sqlite_test_support::random::below;
 use sqlite_test_support::watched_vfs::{Refusal, WatchedVfs};
@@ -815,31 +815,62 @@ fn read_long_records() {
     }
 }
 
-/// A column costs the pages up to its end, those of a long value in front of it among them, and none of them twice.
+/// A column costs the pages up to its end, those of a long value in front of it among them, and none of them twice. One
+/// without bytes costs none, wherever it stands, and is there also behind a value whose pages are damaged.
 fn read_columns_beside_long_values() {
     let (vfs, mut machine) = open_machine();
     let root = create_tree(&mut machine, TreeKind::Table);
-    let values = [integer(1), blob(&[7; 100_000]), text("end"), blob(&[8; 100_000])];
+    let (first, second) = (blob(&[7; 100_000]), blob(&[8; 100_000]));
+    let values = [integer(1), first, text("end"), second, Value::Null, integer(0), integer(1), text(""), blob(&[])];
     run_writing(&mut machine, |routine| {
-        let cursor = table_at(routine, root, 4);
+        let cursor = table_at(routine, root, values.len());
         push_insert_row(routine, cursor, 1, &values);
     });
     drop(machine);
-    let watched = WatchedVfs::new((*vfs).clone());
-    let mut machine = connect_watched(&watched);
-    // A page holds 508 bytes of a value.
-    for (columns, pages) in [(&[0][..], 0), (&[0, 1], 197), (&[2], 197), (&[2, 1, 0, 2], 197), (&[3, 0], 394)] {
-        watched.refuse(Refusal::Nothing);
-        let rows = try_run(&mut machine, |routine| {
-            let cursor = table_at(routine, root, 4);
+    let read = |machine: &mut Machine, columns: &[usize]| {
+        try_run(machine, |routine| {
+            let cursor = table_at(routine, root, values.len());
             push_walk(routine, cursor, Direction::Forwards, |routine| {
                 push_emit_entry(routine, cursor.into(), columns);
             });
-        });
+        })
+    };
+    let watched = WatchedVfs::new((*vfs).clone());
+    let mut machine = connect_watched(&watched);
+    // A page holds 508 bytes of a value.
+    let cases = [
+        (&[0][..], 0),
+        (&[4], 0),
+        (&[5], 0),
+        (&[6], 0),
+        (&[7], 0),
+        (&[8], 0),
+        (&[0, 1, 4], 197),
+        (&[2], 197),
+        (&[2, 1, 0, 2], 197),
+        (&[3, 0], 394),
+    ];
+    for (columns, pages) in cases {
+        watched.refuse(Refusal::Nothing);
+        let rows = read(&mut machine, columns);
         let expected = [integer(1)].into_iter().chain(columns.iter().map(|column| values[*column].clone()));
         assert_eq!(rows, Ok(vec![expected.collect()]));
         let calls = watched.calls();
         assert!((pages..pages + 20).contains(&calls), "{:?} {}", columns, calls);
+    }
+
+    // The first overflow page of the row, behind the root, names one that is not there.
+    let mut file = read_file(&*vfs, DATABASE);
+    assert_eq!(root, page(2));
+    put_u32(&mut file, 2 * 512, 99_999);
+    let damaged = MemoryVfs::new(1, 0);
+    plant_file(&damaged, DATABASE, &file);
+    let mut machine = connect(&damaged);
+    for (column, value) in values.iter().enumerate() {
+        let answer = read(&mut machine, &[column]).map_err(|error| error.code().number());
+        let is_behind = (1..=3).contains(&column);
+        let expected = if is_behind { Err(11) } else { Ok(vec![vec![integer(1), value.clone()]]) };
+        assert_eq!(answer, expected, "{}", column);
     }
 }
 
@@ -1380,18 +1411,25 @@ fn open_written(write: impl FnOnce(&mut Btree)) -> Machine {
     connect(&vfs)
 }
 
-/// A fault of a record is an error for each column behind it, and none for those before it, as in SQLite: only the last
-/// column shows that the record does not end with it, and a type that the format reserves is one of its column alone.
+/// A fault of a record is an error for each column behind it, and none for those before it: only the last column shows
+/// that the record does not end with it. A type that the format reserves is NULL, and a header that states a length of
+/// 0 has no column. So it is in SQLite, but for the record of no byte, of which the README of the package tells.
 fn read_damaged_records() {
-    use RecordError::{ContentLength, CutType, HeaderLength, LeftOver, ReservedType};
+    use RecordError::{ContentLength, CutType, HeaderLength, LeftOver};
 
+    // What a column gives that the record does not have.
+    const MISSING: Option<i64> = Some(8);
     // Each record with the integers of the first four columns, `None` for NULL.
-    let cases: [(&[u8], [Result<Option<i64>, RecordError>; 4]); 8] = [
+    let cases: [(&[u8], [Result<Option<i64>, RecordError>; 4]); 12] = [
         (&[], [Err(HeaderLength); 4]),
-        (&[0], [Err(HeaderLength); 4]),
+        (&[0], [Ok(MISSING); 4]),
+        (&[0, 1, 5], [Ok(MISSING); 4]),
+        (&[0x80, 0], [Ok(MISSING); 4]),
+        (&[1], [Err(HeaderLength); 4]),
         (&[9, 1], [Err(HeaderLength); 4]),
         (&[3, 9, 0x81], [Ok(Some(1)), Err(CutType), Err(CutType), Err(CutType)]),
-        (&[4, 9, 10, 9], [Ok(Some(1)), Err(ReservedType), Ok(Some(1)), Ok(None)]),
+        (&[4, 9, 10, 9], [Ok(Some(1)), Ok(None), Ok(Some(1)), Ok(MISSING)]),
+        (&[4, 9, 11, 9], [Ok(Some(1)), Ok(None), Ok(Some(1)), Ok(MISSING)]),
         (&[3, 1, 6, 5, 0], [Ok(Some(5)), Err(ContentLength), Err(ContentLength), Err(ContentLength)]),
         (&[2, 1, 5, 6], [Err(LeftOver); 4]),
         (&[3, 1, 1, 5, 6, 7], [Ok(Some(5)), Err(LeftOver), Err(LeftOver), Err(LeftOver)]),
@@ -1410,7 +1448,8 @@ fn read_damaged_records() {
                 let cursor = table_at(routine, root, 4);
                 push_seek_integer(routine, cursor.into(), rowid as i64);
                 let into = routine.register();
-                routine.push(Instruction::Column { cursor: cursor.into(), column, missing: Value::Null, into });
+                let missing = Value::from(MISSING);
+                routine.push(Instruction::Column { cursor: cursor.into(), column, missing, into });
                 routine.push(Instruction::EmitRow { values: into.into() });
             });
             let expected = answer.map(|value| vec![vec![Value::from(value)]]).map_err(VmError::DamagedRecord);

@@ -625,7 +625,14 @@ argument itself.
   1000 of them ended it by an overflow of a stack of 512 kB.
 - `Instruction::Column` reads a record up to the end of its value, and a further column of the row goes on from there.
   So a small column in front of a large one costs none of the pages of that, and one behind it all of them: a table
-  whose large values stand last is read the fastest, as in SQLite.
+  whose large values stand last is read the fastest, as in SQLite. A value that has no bytes in the record, which are
+  NULL, 0, 1, and an empty text or blob, costs none of them wherever it stands.
+- **A damaged record** answers column by column as in SQLite: a fault ends the columns behind it and none before it, the
+  reserved types 10 and 11 are NULL, and a header that states a length of 0 has no column. Three things are stricter
+  here, since SQLite reads past the fault or past the record there. A record without a byte is an error, where SQLite
+  takes the byte behind it for its header. A comparison with a key, which a seek, an index, and a table WITHOUT ROWID
+  make, refuses a header that states a length of 0 or more than the record has, and the types 10 and 11, if it comes
+  to them. So does a sorter that takes a whole record. All of these are of the code `SQLITE_CORRUPT`.
 - A stored record can be longer than `length_limit`, or say so in a damaged file. The machine asks for its length before
   it reads it: a value that is short enough is read alone where it ends behind the limit, and all that needs the whole
   record is `VmError::TooLong`. A seek in an index and the integrity check compare keys within `sqlite_btree`, which

@@ -8,13 +8,19 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 - read a record only up to the column that is asked for (#111)
   - `Instruction::Column` read every overflow page of a row for its first column too. Now a column in front of a large
-    value costs none of the pages of that. The package builds on `rattlebell__sqlite_btree` 0.2.1 for it.
+    value costs none of the pages of that, and one without bytes, such as NULL, none wherever it stands. The package
+    builds on `rattlebell__sqlite_btree` 0.2.1 for it.
 
 ### Fixes
 
 - judge a damaged record as SQLite does, column by column (#111)
   - The last column of a record that does not end with it is an error of the code `SQLITE_CORRUPT`, where it gave a
-    value, and a column behind one of a type that the format reserves gives its value, where it was an error.
+    value. A column of a type that the format reserves is NULL and one behind it gives its value, where both were an
+    error. A record whose header states a length of 0 has no column, where each was an error, and one whose header holds
+    no type is an error for each. The package builds on `rattlebell__sqlite_format` 0.2.1 for it.
+- keep the cursor of a program where it stands beside an open value (#111)
+  - `Machine::read_blob` and `Machine::write_blob` go by a cursor of their own. They moved that of `LocateValue`, so a
+    program that had stepped on and went on behind its row read the columns of another row.
 
 ## 0.3.0
 
