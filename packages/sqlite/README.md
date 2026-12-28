@@ -1017,20 +1017,20 @@ need nothing but SQL. Each run of CI takes 49 of the 622 files of sqllogictest, 
 and all 1,211 files of SQLite; `--long` takes the rest too. The `sqlite3` of the same release passes every record that is
 not left out. The counts here are those of a run at version 0.1.0:
 
-|             | sqllogictest | the files of SQLite |
-| ----------- | ------------ | ------------------- |
-| passed      | 323,361      | 19,317              |
-| unsupported | 0            | 2,135               |
-| left out    | 0            | 27,315              |
+|          | sqllogictest | the files of SQLite |
+| -------- | ------------ | ------------------- |
+| passed   | 323,361      | 21,495              |
+| failed   | 0            | 4                   |
+| left out | 0            | 27,272              |
 
-- **Failed:** four records. The lists in `scripts/public-tests/known-failures/` name each one with the package it belongs
-  to, and a run fails on any other.
+- **Failed:** the lists in `scripts/public-tests/known-failures/` name each record with the package it belongs to, and a
+  run fails on any other.
 - **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer or
   has none there.
-- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 8,060 stand behind one of those that may
-  have changed the database, and 56 behind a change that is unsupported. The other 2,182 compare a plan, use a second
-  connection or file, need what only the test program of SQLite has, or have an answer that depends on the hour of the
-  day. A loop counts as the tests that are written in it.
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, and 8,073 stand behind one that is left out
+  and may have changed the database. The other 2,182 compare a plan, use a second connection or file, need what only the
+  test program of SQLite has, or have an answer that depends on the hour of the day. A loop counts as the tests that are
+  written in it.
 
 ## How fast it is
 
