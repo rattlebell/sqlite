@@ -45,6 +45,25 @@ build_sampling_sqlite "$work"
 
 . "$root/scripts/test-program.sh"
 build_test_program
-node "$root/scripts/interop/main.mjs" "$sqlite3" "$sampling_sqlite3" "$test_program"
+
+# Within a case the two programs and the process that compares them wait for each other, so each processor gets a share of
+# the cases. Each line begins with the number of its share.
+share_count=$(nproc)
+shares=()
+for share in $(seq "$share_count"); do
+  (
+    set -o pipefail
+    node "$root/scripts/interop/main.mjs" "$sqlite3" "$sampling_sqlite3" "$test_program" "$share/$share_count" 2>&1 |
+      sed --unbuffered "s/^/[$share] /"
+  ) &
+  shares+=("$!")
+done
+
+has_failed=
+for share in "${shares[@]}"; do
+  wait "$share" || has_failed=1
+done
+[ -z "$has_failed" ] || fail "a case failed; its share prints it once more behind its last case"
+
 "$root/scripts/run-public-tests.sh" "$@"
 echo "check-against-sqlite.sh: every case passed"
