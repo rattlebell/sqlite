@@ -88,7 +88,7 @@ const views = [
     name: 'of three queries',
     view: 'SELECT a, b, c FROM t WHERE a > 3 UNION ALL SELECT a, b, c FROM t WHERE a < 2 UNION ALL SELECT 3, 4, 5',
   },
-  { name: 'of two queries without duplicates',view: 'SELECT a, b, c FROM t UNION SELECT a, c, b FROM t' },
+  { name: 'of two queries without duplicates', view: 'SELECT a, b, c FROM t UNION SELECT a, c, b FROM t' },
   { name: 'with a common table', view: 'WITH w AS (SELECT * FROM t) SELECT a, b, (SELECT max(c) FROM w) AS c FROM w' },
   { name: 'over a query', view: 'SELECT * FROM (SELECT a, b + 0 AS b, c FROM t ORDER BY c LIMIT 3)' },
 ];

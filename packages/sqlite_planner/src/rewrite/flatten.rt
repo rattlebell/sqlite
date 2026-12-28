@@ -9,12 +9,12 @@ mod copies;
 mod rules;
 mod substitution;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
     BoundCollation, BoundCore, BoundExpression, BoundQuery, BoundSelect, BoundSourceKind, ColumnIndex,
-    CommonTableId, Numbering, OnClause, OrderedValue, QueryOrigin, ResultOrder, SourceId, TreePart,
+    CommonTableId, Numbering, OnClause, OrderedValue, ResultOrder, SourceId, TreePart,
 };
 
 use crate::depth::deepest_levels;
@@ -39,7 +39,7 @@ pub(crate) fn flatten(
     rewriting: &mut Rewriting<'_>,
 ) -> Result<Option<Vec<OpenQuery>>, PlanError> {
     let Some(source) = outer.query.sources.get(place) else { return Ok(None) };
-    let BoundSourceKind::Query { query: subquery, origin, .. } = &source.kind else { return Ok(None) };
+    let BoundSourceKind::Query { query: subquery, .. } = &source.kind else { return Ok(None) };
     if !can_go_up(outer, place, subquery, rewriting.known_rows, rewriting.limits.query_count) {
         return Ok(None);
     }
@@ -51,10 +51,16 @@ pub(crate) fn flatten(
     let raising = Raising {
         place,
         is_optional: is_optional(outer, place),
-        is_of_view: matches!(origin, QueryOrigin::View { .. }) || outer.origins.of_views.contains(&source.id),
+        is_of_view: outer.origins.is_of_view(source),
         collations: collations_of(&subquery.first, subquery.columns.len()),
+        highest_condition: rewriting.limits.expression_depth,
     };
+    // What the statement hears of only once it is sure that the query goes up.
     let mut copied = Vec::new();
+    let mut raised_results = Vec::with_capacity(subquery.compounds.len() + 1);
+    let mut raised_from_views = BTreeSet::new();
+    let mut numbers_outside = raising.is_of_view.then(|| rewriting.numbers_outside.clone());
+
     let mut raised = Vec::with_capacity(subquery.compounds.len() + 1);
     let numbering = &mut *rewriting.numbering;
     for (number, core) in subquery.cores().enumerate() {
@@ -65,16 +71,16 @@ pub(crate) fn flatten(
         // Before its columns go up: one of a source that nobody took in counts as computed.
         rewriting.known_rows.take_in_sources(&inner.query.sources, &inner.optional.elsewhere);
         let mut limit = subquery.limit.clone().filter(|_| is_last);
-        if raising.is_of_view {
+        if let Some(numbers_outside) = &mut numbers_outside {
             let of_limit = limit.iter_mut();
             let of_limit = of_limit.flat_map(|limit| std::iter::once(&mut limit.count).chain(&mut limit.offset));
             for expression in inner.expressions_mut().chain(of_limit) {
-                order_compounds_outside(expression, numbering, rewriting.numbers_outside)?;
-                rewriting.raised_from_views.extend(numbers_within(expression));
+                order_compounds_outside(expression, numbering, numbers_outside)?;
+                raised_from_views.extend(numbers_within(expression));
             }
         }
         inner.raised_limit = limit;
-        rewriting.known_rows.take_in_raised(numbering.next_source()?, &inner.query.results);
+        raised_results.push((numbering.next_source()?, inner.query.results.clone()));
         raised.push(raising.raise(around, inner, rewriting.known_rows, numbering, &mut copied)?);
     }
 
@@ -86,8 +92,14 @@ pub(crate) fn flatten(
     rewriting.limits.spare_levels = spare_levels;
     rewriting.limits.query_count = rewriting.limits.query_count.saturating_add(subquery.compounds.len() as u32);
     rewriting.copied_reads.extend(copied);
-    for open in &mut raised {
-        open.surroundings.is_of_compound |= split_levels > 0;
+    rewriting.raised_from_views.extend(raised_from_views);
+    if let Some(numbers_outside) = numbers_outside {
+        *rewriting.numbers_outside = numbers_outside;
+    }
+    for (row, results) in raised_results {
+        rewriting.known_rows.take_in_raised(row, &results);
+    }
+    for open in &raised {
         rewriting.known_rows.take_in_sources(&open.query.sources, &open.optional.elsewhere);
     }
     Ok(Some(raised))
@@ -130,13 +142,15 @@ fn opened(
     numbering: &mut Numbering,
     known_rows: &KnownRows,
 ) -> Result<OpenQuery, PlanError> {
+    let surroundings = Surroundings::default();
     if let BoundCore::Query(query) = core {
-        return Ok(OpenQuery::of(BoundQuery::clone(query), order_by, Surroundings::default(), known_rows));
+        return Ok(OpenQuery::of(BoundQuery::clone(query), order_by, surroundings, (known_rows, numbering)));
     }
     if !is_routine(core) {
         return Err(PlanErrorKind::Inconsistent.into());
     }
-    Ok(OpenQuery::over_routine(read_routine(core, numbering)?, order_by, Surroundings::default(), known_rows))
+    let query = read_routine(core, numbering)?;
+    Ok(OpenQuery::over_routine(query, order_by, surroundings, (known_rows, numbering)))
 }
 
 /// What is the same for all queries of a compound that goes up.
@@ -146,6 +160,8 @@ struct Raising {
     is_optional: bool,
     is_of_view: bool,
     collations: Vec<Option<Arc<BoundCollation>>>,
+    /// `RewriteLimits::expression_depth`.
+    highest_condition: u32,
 }
 
 impl Raising {
@@ -159,10 +175,13 @@ impl Raising {
         copied: &mut Vec<CommonTableId>,
     ) -> Result<OpenQuery, PlanError> {
         let OpenQuery { query: BoundQuery { mut sources, results, .. }, mut conditions, .. } = inner;
+        let source_count = sources.len();
         let first = sources.first_mut().ok_or(PlanErrorKind::Inconsistent)?;
         if self.place >= outer.query.sources.len() {
             return Err(PlanErrorKind::Inconsistent.into());
         }
+        outer.make_room(source_count.saturating_sub(1))?;
+        outer.raise_conditions(inner.condition_height, self.highest_condition)?;
         let replaced = outer.query.sources.remove(self.place);
         first.join = replaced.join;
         let first = first.id;
