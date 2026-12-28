@@ -209,10 +209,14 @@ What a planner does with a bound statement:
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
-  generated ones that rest on them among them (`has`), whether the rowid does (`has_rowid`), whether the row leaves its
-  place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
-  over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`), and whether
-  the entry in an index is written again (`touches`).
+  generated ones that rest on them among them (`has`), whether the rowid does (`has_rowid`), whether the row can leave
+  its place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an
+  expression over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`),
+  and whether the entry in an index is written again (`touches`). Two of them count a key that the statement names also
+  where the authorizer has the row keep it, as SQLite does. An INTEGER PRIMARY KEY is in `has` then, since SQLite looks
+  at its foreign keys, but not in `has_rowid`. For the key of a table WITHOUT ROWID it is the other way round:
+  `moves_row` is true, so that the row is written anew at its old place with every entry, but `has` leaves the column
+  out.
 - `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, a query `OfRow` for a list of columns in
   parentheses, or `Default`, by which SET DEFAULT of a foreign key names the DEFAULT of its column. That stands once, in
   the `BoundTable` of the target, however many keys set it. `BoundAssignment::expression` gives either of the first two.
@@ -542,11 +546,12 @@ limit. Beside them:
   as in `1 OR (SELECT …)` and in the ORDER BY of a single row, nor for the functions in a constant row of VALUES behind
   the first one. It also asks for the functions in the DEFAULT of a column that a statement reads, which reading never
   calls; here they are asked for where a statement computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check`
-  with the rest, and SQLite only as the statement runs. The foreign keys of an inserted row are asked for before what
-  its ON CONFLICT changes, and in SQLite behind that. For a column that the USING of a FULL JOIN shares, each table is
-  asked for in its own database, where SQLite names the database of the last one for all of them, and asks for none
-  where that is a query. An alias in WHERE asks once more for the column of a table that it stands for, as in SQLite,
-  but not for that of a query beside a table, as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
+  with the rest, and SQLite only as the statement runs. Behind a fault in an ON CONFLICT clause nobody is asked for more
+  than the programs that are written before it, where SQLite goes on asking for the foreign keys and the programs behind
+  it. For a column that the USING of a FULL JOIN shares, each table is asked for in its own database, where SQLite names
+  the database of the last one for all of them, and asks for none where that is a query. An alias in WHERE asks once
+  more for the column of a table that it stands for, as in SQLite, but not for that of a query beside a table, as in
+  `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
 - **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
   asks as well, and gives the value all the same.
 - **A query behind FROM that the authorizer ignores** gives no row. SQLite makes many of these one with the query around

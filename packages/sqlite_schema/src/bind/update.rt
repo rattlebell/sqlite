@@ -182,7 +182,10 @@ impl<'a> Binder<'a> {
         }
         let height = self.clause_height(assignment.value)?;
         let value = *self.within_height(height, |binder| binder.bind_row(assignment.value))?;
-        let (columns, values) = (assignment.columns.len(), value.value_count());
+        // `sqlite3CodeSubselect` in `expr.c` makes an error of a query that is ignored, which counts as one value.
+        let is_ignored_query =
+            matches!(value.kind, BoundExpressionKind::Subquery(_)) && self.queries.is_last_query_ignored;
+        let (columns, values) = (assignment.columns.len(), if is_ignored_query { 1 } else { value.value_count() });
         if columns != values {
             self.note_late_fault(ParseErrorKind::AssignmentSizeMismatch { columns, values }.into());
         }
@@ -229,16 +232,17 @@ impl<'a> Binder<'a> {
             }
         }
         let Some(table) = target.table() else {
-            return Ok(ChangedColumns::new(None, columns, has_rowid));
+            return Ok(ChangedColumns::new(columns, has_rowid, false));
         };
-        // An ignored change of the rowid takes back `chngRowid` alone, and leaves the column in `aXRef`.
-        let is_named = |alias: &ColumnIndex| {
-            let mut places = names.iter().filter_map(|name| target.find_written(name));
-            places.any(|place| place.column == Some(*alias))
-        };
-        columns.extend(table.rowid_alias().filter(|alias| has_rowid || is_named(alias)));
+        let named: BTreeSet<ColumnIndex> =
+            names.iter().filter_map(|name| target.find_written(name)).filter_map(|place| place.column).collect();
+        // An ignored change of the rowid takes back `chngRowid` alone, and leaves the column in `aXRef`. One of a key
+        // without a rowid takes the column out of `aXRef`, and leaves `chngPk`.
+        columns.extend(table.rowid_alias().filter(|alias| has_rowid || named.contains(alias)));
+        let is_named = |field: &RowField| matches!(field, RowField::Column(column) if named.contains(column));
+        let names_key = table.key_fields().iter().any(is_named);
         self.add_generated(target.database, table, &mut columns, has_rowid)?;
-        let changed = ChangedColumns::new(Some(table), columns, has_rowid);
+        let changed = ChangedColumns::new(columns, has_rowid, names_key);
         let rewrites_for_keys = self.rewrites_for_keys(target.database, table, &changed);
         Ok(changed.with_key_rewrites(rewrites_for_keys))
     }
@@ -337,26 +341,30 @@ impl<'a> Binder<'a> {
             // SQLite returns before it counts.
             Permission::Ignored => 0,
         };
+        // SQLite writes nothing of a query that is ignored, and so asks for nothing there but the names and finds no
+        // late fault in it.
+        let has_program = permission == Permission::Granted;
         let (joined, late_fault) = self.bind_apart(|binder| {
-            binder.with_expansion(
-                |binder| {
-                    binder.expand_joined_rows(target, from, filter, result_count)?;
-                    binder.expand_inner_queries(|found| {
-                        let mut values = computed.iter().map(|assignment| assignment.written.value);
-                        values.try_for_each(|value| walk_expression(value, found))?;
-                        walk_optional(filter, found)
-                    })
-                },
-                |binder| {
-                    let query = binder.expand_joined_rows(target, from, filter, result_count)?;
-                    binder.bind_joined_query(target, &query, computed)
-                },
-            )
+            binder.writing_program(has_program, |binder| {
+                binder.with_expansion(
+                    |binder| {
+                        binder.expand_joined_rows(target, from, filter, result_count)?;
+                        binder.expand_inner_queries(|found| {
+                            let mut values = computed.iter().map(|assignment| assignment.written.value);
+                            values.try_for_each(|value| walk_expression(value, found))?;
+                            walk_optional(filter, found)
+                        })
+                    },
+                    |binder| {
+                        let query = binder.expand_joined_rows(target, from, filter, result_count)?;
+                        binder.bind_joined_query(target, &query, computed)
+                    },
+                )
+            })
         });
         let (assignments, filter, rows) = joined?;
         if permission == Permission::Ignored {
-            // SQLite writes nothing of the query, and so finds no late fault in it. An aggregate would give a row where
-            // the condition keeps none, so no value may hold one.
+            // An aggregate would give a row where the condition keeps none, so no value may hold one.
             let literal = |value| BoundExpression::plain(BoundExpressionKind::Literal(value));
             let assignments = fields_of(&assignments).map(|field| BoundAssignment {
                 columns: vec![Some(field)],
@@ -593,7 +601,7 @@ pub(crate) fn assignments_to_each(
 }
 
 /// The fields that assignments give a value.
-fn fields_of(assignments: &[BoundAssignment]) -> impl Iterator<Item = RowField> {
+pub(crate) fn fields_of(assignments: &[BoundAssignment]) -> impl Iterator<Item = RowField> {
     assignments.iter().flat_map(|assignment| &assignment.columns).filter_map(|column| *column)
 }
 

@@ -1,7 +1,9 @@
 import { askForValue } from '../../bench.mjs';
 import { createStatementCheck } from '../../connection/sessions.mjs';
+import { parseRunAnswer } from '../../planner/sessions.mjs';
+import { askSqlite } from '../../syntax/judging.mjs';
 import {
-  addAccesses, buildRunQuestion, decodeHex, encodeStatement, normalizeShownText, parseAccesses, statementToHex,
+  addAccesses, buildRunQuestion, encodeStatement, normalizeShownText, parseAccesses, statementToHex,
 } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
@@ -17,56 +19,88 @@ const loadedStatisticsPattern = /^READ 'sqlite_stat1' '(?:idx|stat)' /u;
 // How SQLite fills the new database, behind the ATTACH of it.
 const copiedByVacuumPattern = /^(?!ATTACH )/u;
 
-// The tables in turn that stand around the INTEGER PRIMARY KEY of p: keys that hold and do something, one that does not
-// fit it, one of its own that a row breaks, and one of its own to a table that is missing.
-const keysAroundPrimaryKey = [
-  [
+// The foreign keys that stand around the primary key of p, where that is the rowid and where p has none.
+const keysAroundRowid = {
+  'keys that act': [
     'CREATE TABLE p(id INTEGER PRIMARY KEY, b UNIQUE)',
     'CREATE UNIQUE INDEX i ON p(id)',
     'CREATE TABLE other(a REFERENCES p ON UPDATE CASCADE, b REFERENCES p ON UPDATE SET NULL)',
   ],
-  [
+  'a key that does not fit': [
     'CREATE TABLE p(id INTEGER PRIMARY KEY, b)',
     'CREATE TABLE other(a, b, FOREIGN KEY (a, b) REFERENCES p)',
   ],
-  [
+  'a broken key of its own': [
     'CREATE TABLE p(id INTEGER PRIMARY KEY REFERENCES other, b)',
     'CREATE TABLE other(a PRIMARY KEY, b)',
   ],
-  [
+  'a key to a missing table': [
     'CREATE TABLE p(id INTEGER PRIMARY KEY REFERENCES missing, b)',
     'CREATE TABLE other(a, b)',
   ],
-];
+};
+const keysWithoutRowid = {
+  'a key that acts, WITHOUT ROWID': [
+    'CREATE TABLE p(id PRIMARY KEY, b UNIQUE ON CONFLICT REPLACE) WITHOUT ROWID',
+    'CREATE TABLE other(a REFERENCES p ON DELETE CASCADE, b)',
+  ],
+  'a key that does not fit, WITHOUT ROWID': [
+    'CREATE TABLE p(id PRIMARY KEY, b UNIQUE) WITHOUT ROWID',
+    'CREATE TABLE other(a, b, FOREIGN KEY (a, b) REFERENCES p)',
+  ],
+};
 
-// Without an upsert, whose foreign keys the package asks for in another order, as the README of sqlite_schema has it.
 const changesOfPrimaryKey = [
   'UPDATE p SET id = 5 WHERE id = 1',
-  'UPDATE p SET rowid = 5 WHERE id = 1',
-  'UPDATE p SET id = 6, rowid = 7 WHERE id = 2',
-  'UPDATE p SET rowid = 8, id = 9 WHERE id = 3',
   'UPDATE p SET id = 5, b = 6 WHERE 0',
   'UPDATE OR REPLACE p SET id = 4 WHERE id = 3',
   'UPDATE p SET id = 7 FROM other WHERE p.id = other.a',
+  'INSERT INTO p VALUES (4, 5) ON CONFLICT (id) DO UPDATE SET id = 10',
+  'INSERT INTO p VALUES (11, NULL) ON CONFLICT (id) DO UPDATE SET id = 12',
+  'INSERT INTO p VALUES (15, NULL), (16, NULL) ON CONFLICT (id) DO UPDATE SET id = 17',
+];
+const changesOfRowid = [
+  'UPDATE p SET rowid = 5 WHERE id = 1',
+  'UPDATE p SET id = 6, rowid = 7 WHERE id = 2',
+  'UPDATE p SET rowid = 8, id = 9 WHERE id = 3',
+  'INSERT INTO p VALUES (13, NULL) ON CONFLICT (id) DO UPDATE SET rowid = 14',
 ];
 
-const topics = [
-  // The authorizer calls the column by its name, and the rowid by this one.
-  ...['id', 'ROWID'].map((name) => ({
-    name: `an ignored change of ${name}`,
-    setup: [],
-    statements: keysAroundPrimaryKey.flatMap((tables) => [
+// The authorizer calls a column by its name, and the rowid ROWID.
+const buildIgnoredChangeTopics = (column, tablesByKeys, changes) =>
+  Object.entries(tablesByKeys).map(([keys, tables]) => ({
+    name: `an ignored change of ${column} with ${keys}`,
+    setup: [
       ...tables,
       'INSERT INTO other VALUES (1, 2)',
       'INSERT INTO p VALUES (1, 1), (2, 2), (3, 3), (4, 4)',
-      'PRAGMA foreign_keys = ON',
-      ...changesOfPrimaryKey,
-      'PRAGMA foreign_keys = OFF',
-      'DROP TABLE other',
-      'DROP TABLE p',
-    ]),
-    ignored: `UPDATE 'p' '${name}' 'main' NULL`,
-  })),
+    ],
+    statements: ['PRAGMA foreign_keys = ON', ...changes],
+    ignored: `UPDATE 'p' '${column}' 'main' NULL`,
+  }));
+
+const topics = [
+  ...['id', 'ROWID'].flatMap((column) =>
+    buildIgnoredChangeTopics(column, keysAroundRowid, [...changesOfPrimaryKey, ...changesOfRowid])),
+  ...buildIgnoredChangeTopics('id', keysWithoutRowid, changesOfPrimaryKey),
+  {
+    name: 'an ignored query that gives columns their values',
+    setup: [
+      'CREATE TABLE t(a, b, c)',
+      'INSERT INTO t VALUES (1, 2, 3)',
+      'CREATE TABLE u(x, y)',
+      'INSERT INTO u VALUES (4, 5)',
+    ],
+    statements: [
+      'UPDATE t SET b = (SELECT 5)',
+      'UPDATE t SET (b) = (SELECT 5)',
+      'UPDATE t SET (b, c) = (SELECT 5, 6)',
+      'UPDATE t SET (b, c) = (SELECT x, y FROM u)',
+      'UPDATE t SET (b, c) = (SELECT 5, 6) FROM u',
+      'INSERT INTO t(rowid, a) VALUES (1, 2) ON CONFLICT (rowid) DO UPDATE SET (b, c) = (SELECT 5, 6)',
+    ],
+    ignored: 'SELECT NULL NULL NULL NULL',
+  },
   {
     name: 'rows and triggers',
     setup: [
@@ -238,14 +272,14 @@ const sortAccesses = (accesses, unasked) =>
 
 // The package can ask more for the tables that a module keeps for itself: SQLite prepares the statements over them once
 // for a connection, and reads the node of an R*Tree without one.
-const compareAccesses = async ({ sqlite, packageProgram }, statement, { unasked, ignored = '' }) =>
+const compareAccesses = async (session, statement, { unasked, ignored = '' }) =>
 {
   const encoded = encodeStatement(statement);
-  const { command, parseAnswer } = addAccesses(buildRunQuestion(encoded), ignored);
-  const sqliteAnswer = parseAnswer(`${await sqlite.ask(command)}\n`);
-  const operands = [encoded, ...(ignored === '' ? [] : [encodeStatement(ignored)])];
-  const packageAnswer = await askForValue(packageProgram, `heard ${operands.map(statementToHex).join(' ')}`);
-  const [accesses, , , ...failure] = packageAnswer.split(' ');
+  const sqliteAnswer = await askSqlite(session, addAccesses(buildRunQuestion(encoded), ignored));
+  const operands = [encoded, encodeStatement(ignored)].map(statementToHex).join(' ');
+  const packageAnswer = await askForValue(session.packageProgram, `heard ${operands}`);
+  const [accesses, ...ran] = packageAnswer.split(' ');
+  const { failure } = parseRunAnswer(ran);
   const [heard, asked] = [
     sortAccesses(sqliteAnswer.accesses, unasked),
     sortAccesses(parseAccesses(accesses)),
@@ -259,8 +293,7 @@ const compareAccesses = async ({ sqlite, packageProgram }, statement, { unasked,
     [
       ...asked.ofStatement,
       ...heard.ofModule.filter((access) => asked.ofModule.includes(access)),
-      // The message is the last word of a failure.
-      failure.length === 0 ? 'taken' : `refused: ${normalizeShownText(decodeHex(failure.at(-1)))}`,
+      failure === null ? 'taken' : `refused: ${normalizeShownText(failure.message)}`,
     ],
   ].map((lines) => lines.join('\n'));
 
