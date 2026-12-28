@@ -11,7 +11,8 @@ use rattlebell__sqlite_syntax::{
 use crate::bind::access::Permission;
 use crate::bind::foreign_key::KeyChange;
 use crate::bind::target::{is_before, ChangeEvent, Target};
-use crate::bind::upsert::Replacement;
+use crate::bind::trigger::REPLACED;
+use crate::bind::upsert::{BoundUpserts, Replacement};
 use crate::binder::{Binder, Place, Scope};
 use crate::bound::change::{BoundInsert, InsertedRows, InsertedValue, RowEffects};
 use crate::bound::expression::{RowField, RowReference};
@@ -100,26 +101,40 @@ impl<'a> Binder<'a> {
             && !self.row_work.is_in_program()
             && triggers.is_empty()
             && returning.is_empty();
-        let replaces = clauses.replacement.is_some();
-        let mut changes_one_row = is_single_row && !replaces;
-        for clause in &clauses.applied {
-            changes_one_row = changes_one_row && !self.upsert_sets_off(&target, clause)?;
-        }
         self.refuse_returned_star(returning)?;
-        let mut effects = self.affected_keys(&target, KeyChange::Insert { is_alone: changes_one_row })?;
-        let mut replaced = if replaces { self.replaced_keys(&target)? } else { RowEffects::default() };
-        self.end_late_faults()?;
 
+        // SQLite looks at the keys of the row behind a fault too, but at no clause.
+        let mut fault = self.end_late_faults().err();
         // Unlike the other two statements, SQLite writes each program where it runs.
         let (before, after): (Vec<_>, Vec<_>) = triggers.into_iter().partition(|(_, trigger)| is_before(trigger));
-        self.request_triggers(&target, before, conflict, &mut effects)?;
-        if clauses.replacement == Some(Replacement::BeforeUpserts) {
-            self.request_replaced(&target, &mut replaced)?;
+        let mut effects = RowEffects::default();
+        if fault.is_none() {
+            self.request_triggers(&target, before, conflict, &mut effects)?;
         }
-        let upserts = self.within_whole_copy(|binder| binder.bind_upserts(&target, clauses.applied))?;
-        // The authorizer has left out by now what it hides of the updates.
-        let mut updates = upserts.iter().filter_map(|upsert| upsert.update.as_ref());
-        let is_alone = is_single_row && updates.all(|update| update.effects.is_empty());
+        let mut replaced = RowEffects::default();
+        if clauses.replacement == Some(Replacement::BeforeUpserts) {
+            replaced = self.keys_of_insert(&target, REPLACED, &mut fault);
+            if fault.is_none() {
+                self.request_replaced(&target, &mut replaced)?;
+            }
+        }
+        let applied = if fault.is_none() { clauses.applied } else { Vec::new() };
+        let BoundUpserts { clauses: upserts, sets_off_more } =
+            self.within_whole_copy(|binder| binder.bind_upserts(&target, applied));
+        let upserts = upserts.unwrap_or_else(|refusal| {
+            fault = Some(refusal);
+            Vec::new()
+        });
+        if clauses.replacement == Some(Replacement::BehindUpserts) {
+            replaced = self.keys_of_insert(&target, REPLACED, &mut fault);
+        }
+        let is_alone = is_single_row && !sets_off_more;
+        let change = KeyChange::Insert { is_alone: is_alone && clauses.replacement.is_none() };
+        let keys = self.keys_of_insert(&target, change, &mut fault);
+        if let Some(fault) = fault {
+            return Err(fault);
+        }
+        effects = RowEffects { triggers: effects.triggers, ..keys };
         if clauses.replacement == Some(Replacement::BehindUpserts) {
             self.request_replaced(&target, &mut replaced)?;
         }
@@ -141,6 +156,27 @@ impl<'a> Binder<'a> {
             replaced,
             returning,
         }))
+    }
+
+    /// The keys that a change of an INSERT can break. One that cannot be bound becomes the fault of the statement: it
+    /// takes the place of the one before, and goes before any in the programs that are noted so far. Behind a fault
+    /// nobody is asked.
+    fn keys_of_insert(
+        &mut self,
+        target: &Target<'a>,
+        change: KeyChange<'_>,
+        fault: &mut Option<SchemaError>,
+    ) -> RowEffects {
+        let affected = if fault.is_some() {
+            self.without_asking(|binder| binder.affected_keys(target, change))
+        } else {
+            self.affected_keys(target, change)
+        };
+        affected.unwrap_or_else(|mismatch| {
+            *fault = Some(mismatch);
+            self.row_work.requests.clear();
+            RowEffects::default()
+        })
     }
 
     /// The rows with how many values each has.

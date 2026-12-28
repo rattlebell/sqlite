@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rattlebell__sqlite_syntax::{ConflictAction, Upsert, UpsertAction, UpsertTarget};
 
 use crate::bind::target::{ChangeEvent, Target};
-use crate::bind::update::{split_assignments, written_names, UpdateParts};
+use crate::bind::update::{fields_of, split_assignments, written_names, UpdateParts};
 use crate::binder::Binder;
 use crate::bound::change::{BoundUpdate, BoundUpsert, BoundUpsertUpdate, UniqueKey};
 use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowField};
@@ -44,6 +44,15 @@ pub(crate) struct AppliedUpsert<'a> {
     action: &'a UpsertAction,
     /// Whether it is for the rowid too, whose conflicts SQLite looks at first.
     has_rowid: bool,
+}
+
+/// The ON CONFLICT clauses of an INSERT with their names bound.
+pub(crate) struct BoundUpserts {
+    /// The clauses in their order, or the first fault in one.
+    pub(crate) clauses: Result<Vec<BoundUpsert>, SchemaError>,
+    /// Whether an update of them sets off a trigger, or a foreign key looks at it, also where the fault comes behind
+    /// its assignments: what they set `isMultiWrite` in `sqliteInt.h` to.
+    pub(crate) sets_off_more: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -154,45 +163,29 @@ impl<'a> Binder<'a> {
         Ok(None)
     }
 
-    /// Whether a clause can change more than its row: it sets off a trigger, or a foreign key looks at the change.
-    pub(crate) fn upsert_sets_off(
-        &mut self,
-        target: &Target<'a>,
-        clause: &AppliedUpsert<'a>,
-    ) -> Result<bool, SchemaError> {
-        let UpsertAction::Update { assignments, .. } = clause.action else {
-            return Ok(false);
-        };
-        let names = written_names(assignments);
-        // Whatever the authorizer says to each: nobody is asked yet.
-        let fields = names.iter().filter_map(|name| target.find_written(name)).map(|place| place.field);
-        let changed = self.changed_columns(target, &names, fields)?;
-        let has_triggers = !target.triggers_for(ChangeEvent::Update(&names)).is_empty();
-        Ok(has_triggers || self.needs_keys_for_update(target, &changed))
-    }
-
-    /// What the clauses do, that for the rowid first.
-    pub(crate) fn bind_upserts(
-        &mut self,
-        target: &Target<'a>,
-        clauses: Vec<AppliedUpsert<'a>>,
-    ) -> Result<Vec<BoundUpsert>, SchemaError> {
+    /// What the clauses do, that for the rowid first. Behind a fault in one SQLite looks at none of the others.
+    pub(crate) fn bind_upserts(&mut self, target: &Target<'a>, clauses: Vec<AppliedUpsert<'a>>) -> BoundUpserts {
+        let mut sets_off_more = false;
         let mut upserts: Vec<(usize, BoundUpsert)> = Vec::with_capacity(clauses.len());
         let (first, others): (Vec<_>, Vec<_>) =
             clauses.into_iter().enumerate().partition(|(_, clause)| clause.has_rowid);
         for (place, clause) in first.into_iter().chain(others) {
-            let update = self.bind_upsert_update(target, clause.action)?;
-            upserts.push((place, BoundUpsert { target: clause.target, update }));
+            match self.bind_upsert_update(target, clause.action, &mut sets_off_more) {
+                Ok(update) => upserts.push((place, BoundUpsert { target: clause.target, update })),
+                Err(fault) => return BoundUpserts { clauses: Err(fault), sets_off_more },
+            }
         }
         upserts.sort_by_key(|(place, _)| *place);
-        Ok(upserts.into_iter().map(|(_, upsert)| upsert).collect())
+        BoundUpserts { clauses: Ok(upserts.into_iter().map(|(_, upsert)| upsert).collect()), sets_off_more }
     }
 
-    /// `DO UPDATE SET …`, or `None` for `DO NOTHING`. `sqlite3UpsertDoUpdate`.
+    /// `DO UPDATE SET …`, or `None` for `DO NOTHING`. `sets_off_more` is that of `BoundUpserts`.
+    /// `sqlite3UpsertDoUpdate`.
     fn bind_upsert_update(
         &mut self,
         target: &Target<'a>,
         action: &'a UpsertAction,
+        sets_off_more: &mut bool,
     ) -> Result<Option<BoundUpsertUpdate>, SchemaError> {
         let UpsertAction::Update { assignments, filter } = action else {
             return Ok(None);
@@ -206,6 +199,10 @@ impl<'a> Binder<'a> {
         let written = split_assignments(assignments, self.text.bytes);
         let ((assignments, filter), common_tables) = self.with_separate_uses(|binder| {
             let assignments = binder.bind_assignments(target, &written, scope)?;
+            // `sqlite3Update` calls `sqlite3BeginWriteOperation` before it looks at WHERE.
+            let changed = binder.changed_columns(target, &names, fields_of(&assignments))?;
+            *sets_off_more |= !target.triggers_for(ChangeEvent::Update(&names)).is_empty()
+                || binder.needs_keys_for_update(target, &changed);
             Ok((assignments, binder.bind_filter(scope(), filter.as_ref())?))
         })?;
         let BoundUpdate { assignments, changed, filter, effects, .. } = self.finish_update(UpdateParts {

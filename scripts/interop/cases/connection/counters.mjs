@@ -1,6 +1,8 @@
 import { askForValue, expectAnswer } from '../../bench.mjs';
 import { createStatementCheck } from '../../connection/sessions.mjs';
-import { askPackage, askSqlite, findAnswerDifferences, isInTransaction } from '../../planner/sessions.mjs';
+import {
+  askPackage, askSqlite, findAnswerDifferences, isInTransaction, parseRunAnswer,
+} from '../../planner/sessions.mjs';
 import { MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { buildRunQuestion, decodeHex, encodeStatement, statementToHex } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
@@ -161,7 +163,7 @@ const compareLimited = async (session, statement) =>
   await expectAnswer(sqlite, '.progress 0', '');
   const sqliteAnswer = question.parseAnswer(`${shown.replace(limitPattern, '')}\n`);
   const answer = await askForValue(packageProgram, `limited ${INTERVAL} ${statementToHex(encoded)}`);
-  const [, , , , , code, message] = answer.split(' ');
+  const { failure } = parseRunAnswer(answer.split(' '));
 
   const sqliteText = [
     limitPattern.test(shown) ? 'is asked' : 'is not asked',
@@ -169,8 +171,8 @@ const compareLimited = async (session, statement) =>
     (await isInTransaction(session)) ? 'transaction' : 'autocommit',
   ].join(', ');
   const packageText = [
-    code === INTERRUPTED ? 'is asked' : 'is not asked',
-    message === undefined ? 'takes it' : `fails: ${decodeHex(message)}`,
+    failure?.code === INTERRUPTED ? 'is asked' : 'is not asked',
+    failure === null ? 'takes it' : `fails: ${failure.message}`,
     await askForValue(packageProgram, 'state'),
   ].join(', ');
 
