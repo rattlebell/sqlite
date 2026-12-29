@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! The count of all rows of a compound with UNION ALL, as a sum over its queries: `SELECT count(*) FROM (SELECT x FROM
+//! a UNION ALL SELECT y FROM b)` is `SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM b)`, and an index counts
+//! the rows of each table. `countOfViewOptimization` in `select.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundAggregate, BoundCore, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect, BoundSource,
+    BoundSourceKind, BoundSubquery, Numbering, OrderedValue, QueryId, QueryOrigin, ResultOrder, RowForm, TreePart,
+};
+use rattlebell__sqlite_vm::BinaryOperator;
+
+use crate::depth::{deepest_levels, levels_behind_from};
+use crate::error::PlanError;
+use crate::expression::allowance::PASSED_PARTS;
+use crate::expression::compound::compares_rows;
+use crate::expression::condition::OptionalRows;
+use crate::rewrite::around::{numbers_within, order_compounds_outside, plain_column, read_routine};
+use crate::rewrite::flatten::conditions::is_window_query;
+use crate::rewrite::open_query::{height_around, OpenQuery};
+use crate::rewrite::Rewriting;
+
+/// Makes a sum of a query that only counts the rows of such a compound.
+pub(crate) fn count_apart(open: &mut OpenQuery, rewriting: &mut Rewriting<'_>) -> Result<(), PlanError> {
+    let Some((count, source, subquery)) = counted_compound(open) else { return Ok(()) };
+    // All that stands in it is looked at for its depth.
+    let passed_count = subquery.descent().count() / PASSED_PARTS;
+    let copied_count: usize = subquery.cores().map(copied_parts).sum();
+    if !rewriting.limits.copies.take_if_left(copied_count.saturating_add(passed_count)) {
+        return Ok(());
+    }
+    // What the statement hears of only once it is sure that the sum takes the place of the count.
+    let mut numbers_outside =
+        open.origins.is_of_view(source).then(|| rewriting.view_numbers.outside.clone());
+    let mut terms = Vec::with_capacity(subquery.compounds.len() + 1);
+    for (place, core) in subquery.cores().enumerate() {
+        for query in counting_queries(core, place, subquery, rewriting.numbering)? {
+            terms.push(count_of(query, count));
+        }
+    }
+    check_sum_height(subquery, terms.len(), rewriting.limits.expression_depth)?;
+    let Some(mut sum) = BoundExpression::joined(BinaryOperator::Add, terms) else { return Ok(()) };
+    if let Some(numbers_outside) = &mut numbers_outside {
+        order_compounds_outside(&mut sum, rewriting.numbering, numbers_outside)?;
+    }
+    let growth = deepest_levels([TreePart::Expression(&sum)])?.saturating_sub(levels_behind_from(subquery)?);
+    if !rewriting.limits.take_levels_if_left(growth) {
+        return Ok(());
+    }
+    if let Some(numbers_outside) = numbers_outside {
+        rewriting.view_numbers.outside = numbers_outside;
+        rewriting.view_numbers.raised.extend(numbers_within(&sum));
+    }
+    // The query still gathers its rows, of which there is one now: SQLite has looked at that before. `isAgg` in
+    // `sqlite3Select`.
+    open.query.results = vec![sum];
+    open.query.sources.clear();
+    open.optional = OptionalRows::default();
+    Ok(())
+}
+
+/// Refuses a sum that is too high for SQLite, which puts the count of each query before the sum of those behind it. Here
+/// the sum is as flat as it can be, since no value of it depends on that.
+fn check_sum_height(compound: &BoundSelect, term_count: usize, maximum: u32) -> Result<(), PlanError> {
+    // The last query keeps the ORDER BY, whose terms are numbers of results by now.
+    let is_collated = |term: &ResultOrder| matches!(term.value, OrderedValue::Result { is_collated: true, .. });
+    let mut height = 2 + u32::from(compound.order_by.iter().any(is_collated));
+    for _ in 1..term_count {
+        height = height_around(&[height], maximum)?;
+    }
+    Ok(())
+}
+
+/// The count that is all a query has, with its source and the compound behind that, where the sum says the same.
+fn counted_compound(open: &OpenQuery) -> Option<(&BoundAggregate, &BoundSource, &BoundSelect)> {
+    let OpenQuery { query, conditions, order_by, .. } = open;
+    let BoundQuery { sources, results, group_by, having, gives_other_rows, .. } = query;
+    // One that can give other rows for each row around it keeps them in a table for all of these.
+    if !conditions.is_empty() || !group_by.is_empty() || having.is_some() || !order_by.is_empty() || *gives_other_rows {
+        return None;
+    }
+    let ([source], [result]) = (&sources[..], &results[..]) else { return None };
+    let BoundExpressionKind::Aggregate(count) = &result.kind else { return None };
+    let is_count = count.function.name().eq_ignore_ascii_case("count");
+    if !is_count || !count.arguments.is_empty() || count.filter.is_some() {
+        return None;
+    }
+    let BoundSourceKind::Query { query: subquery, origin, .. } = &source.kind else { return None };
+    let is_compound = match &subquery.first {
+        BoundCore::Values { form: RowForm::Queries, rows, .. } if rows.len() > 1 => true,
+        _ => !subquery.compounds.is_empty(),
+    };
+    let is_common_table = matches!(origin, QueryOrigin::CommonTable(_));
+    let is_plain =
+        is_compound && !compares_rows(&subquery.compounds) && !is_common_table && subquery.limit.is_none();
+    (is_plain && subquery.cores().all(gives_every_row)).then_some((&**count, source, &**subquery))
+}
+
+/// Whether a query gives a row for each one of its sources, or for each one that VALUES has.
+fn gives_every_row(core: &BoundCore) -> bool {
+    match core {
+        BoundCore::Query(query) => {
+            let has_on = query.sources.iter().any(|source| !source.conditions.is_empty());
+            let has_condition = query.filter.is_some() || has_on;
+            !has_condition && !query.is_aggregate && !query.is_distinct && !is_window_query(core, &[])
+        }
+        // An authorizer took away what has none.
+        BoundCore::Values { rows, .. } => !rows.is_empty(),
+    }
+}
+
+fn copied_parts(core: &BoundCore) -> usize {
+    match core {
+        BoundCore::Query(query) => query.sources.len() + query.results.len(),
+        BoundCore::Values { rows, .. } => rows.iter().map(|row| row.len() + 1).sum(),
+    }
+}
+
+/// The queries that count the rows of the one at a place of a compound, whose results are still to come. SQLite has one
+/// for each row of VALUES in front, and reads several rows behind a UNION ALL through a query of their own.
+fn counting_queries(
+    core: &BoundCore,
+    place: usize,
+    compound: &BoundSelect,
+    numbering: &mut Numbering,
+) -> Result<Vec<BoundQuery>, PlanError> {
+    let rows = match core {
+        BoundCore::Query(query) => return Ok(vec![BoundQuery::clone(query)]),
+        BoundCore::Values { form: RowForm::Queries, rows, .. } if place == 0 || rows.len() == 1 => rows,
+        BoundCore::Values { .. } => return Ok(vec![read_routine(core, numbering)?]),
+    };
+    let ends_values = |row: usize| rows.len() > 1 && row + 1 == rows.len() && compound.compounds.is_empty();
+    let query_of = |row: usize| -> Result<BoundQuery, PlanError> {
+        let query = BoundQuery::of_sources(numbering.next_query()?, Vec::new(), Vec::new(), None);
+        Ok(BoundQuery { ends_values: ends_values(row), ..query })
+    };
+    (0..rows.len()).map(query_of).collect()
+}
+
+/// `(SELECT count(*) …)` over the sources of a query.
+fn count_of(query: BoundQuery, count: &BoundAggregate) -> BoundExpression {
+    let owner: QueryId = query.id;
+    let count = BoundExpressionKind::Aggregate(Arc::new(BoundAggregate { owner, ..count.clone() }));
+    let query = BoundQuery { results: vec![BoundExpression::plain(count)], is_aggregate: true, ..query };
+    let query = BoundSelect::of_core(vec![plain_column(0)], BoundCore::Query(Arc::new(query)));
+    BoundExpression::plain(BoundExpressionKind::Subquery(Arc::new(BoundSubquery { query, is_correlated: false })))
+}

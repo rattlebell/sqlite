@@ -420,8 +420,14 @@ const equivalences = {
     "INSERT INTO g VALUES ('x', 'x'), ('X', 'X'), ('q', 'Q')",
     'CREATE TABLE h(s TEXT, t TEXT COLLATE nocase)',
     "INSERT INTO h VALUES ('x', 'X'), ('X', 'x')",
+    'CREATE VIEW computed AS SELECT DISTINCT +p AS y, +r AS z FROM f',
+    'CREATE VIEW collated AS SELECT y COLLATE binary AS y, z FROM computed',
   ],
   statements: [
+    // The COLLATE around a column of a view goes up with it, and the column below has no affinity as the other one.
+    ...['o.y ISNULL', 'o.y = 2', 'c.y = 2', 'c.y IN (1, 2)', 'o.y > 1'].flatMap((condition) =>
+      ['=', 'IS'].map((operator) =>
+        `SELECT * FROM computed AS c JOIN collated AS o ON c.y ${operator} o.y WHERE ${condition} ORDER BY c.y, o.y`)),
     // What follows compares by the collation of its own column, and by that of the value where the value came first.
     ...["n = 'X'", "'X' = n", "n IS 'X'", "n IN ('X', 'q')", "(n = 'X' OR n = 'q')", "+n = 'X'"].map((condition) =>
       `SELECT h.s COLLATE nocase AS n, g.s FROM g CROSS JOIN h WHERE g.s = h.s AND ${condition}`),

@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+//! Results of a query behind FROM that the query around it does not read, so that nobody computes them.
+//! `disableUnusedSubqueryResultColumns` in `select.c`, `tag-select-0440`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCore, BoundExpression, BoundExpressionKind, BoundSelect, BoundSource, BoundSourceKind, ColumnIndex,
+    QueryOrigin, RowForm,
+};
+
+use crate::expression::sort_term::result_of_term;
+use crate::expression::sources::is_late;
+use crate::expression::written_results::WrittenResults;
+use crate::rewrite::flatten::conditions::{is_window_query, leaves_out_equal_rows};
+use crate::rewrite::open_query::leave_out;
+use crate::rewrite::Rewriting;
+
+/// The query of a source with a NULL for each result that nobody reads, or `None` where there is none to leave out.
+pub(crate) fn leave_out_unused(
+    source: &BoundSource,
+    subquery: &BoundSelect,
+    rewriting: &mut Rewriting<'_>,
+) -> Option<BoundSelect> {
+    if !can_lose_results(source, subquery) {
+        return None;
+    }
+    let of_order = subquery.order_by.iter().filter_map(result_of_term);
+    let used: BTreeSet<ColumnIndex> = source.named_columns.iter().copied().chain(of_order).collect();
+    // Where one of those from the 64th on is read, all are.
+    let is_late_used = used.iter().copied().any(is_late);
+    let is_unused = |place: usize, result: &BoundExpression| {
+        let column = ColumnIndex::new(place);
+        let is_used = if is_late(column) { is_late_used } else { used.contains(&column) };
+        !is_used && !is_null(result)
+    };
+    if !subquery.cores().flat_map(results_of).any(|(place, result)| is_unused(place, result)) {
+        return None;
+    }
+    let mut cut = subquery.clone();
+    for core in cut.cores_mut() {
+        match core {
+            BoundCore::Query(query) => {
+                let written = WrittenResults::of(query, rewriting.known_rows);
+                let query = Arc::make_mut(query);
+                let unread = leave_out(&mut query.results, is_unused);
+                rewriting.known_rows.take_in_cut_query(query.id, written);
+                let unread = unread.into_iter().map(|(_, result)| result).collect();
+                rewriting.narrowed.unread_results.insert(query.id, unread);
+            }
+            BoundCore::Values { form: RowForm::Queries, rows, .. } => {
+                for row in rows {
+                    leave_out(row, is_unused);
+                }
+            }
+            BoundCore::Values { form: RowForm::Routine, .. } => {}
+        }
+    }
+    Some(cut)
+}
+
+/// Whether nobody but the one that names the columns of a query sees whether it has them.
+fn can_lose_results(source: &BoundSource, subquery: &BoundSelect) -> bool {
+    let BoundSourceKind::Query { is_correlated, origin, .. } = &source.kind else { return false };
+    let is_blocked = [
+        *is_correlated,
+        // Another read of it can name others.
+        matches!(origin, QueryOrigin::CommonTable(_)),
+        // Rows that differ in such a result are not the same.
+        leaves_out_equal_rows(subquery),
+        subquery.cores().any(|core| matches!(core, BoundCore::Query(query) if query.is_aggregate)),
+        subquery.cores().any(|core| is_window_query(core, &subquery.order_by)),
+    ]
+    .contains(&true);
+    !is_blocked
+}
+
+/// The results that one query of a compound can lose, or each row of VALUES, each with its place. The rows of a routine
+/// are computed whole: SQLite has written it by then.
+fn results_of(core: &BoundCore) -> impl Iterator<Item = (usize, &BoundExpression)> {
+    let rows: Vec<&[BoundExpression]> = match core {
+        BoundCore::Query(query) => vec![&query.results],
+        BoundCore::Values { form: RowForm::Queries, rows, .. } => rows.iter().map(|row| &row[..]).collect(),
+        BoundCore::Values { form: RowForm::Routine, .. } => Vec::new(),
+    };
+    rows.into_iter().flat_map(|row| row.iter().enumerate())
+}
+
+fn is_null(result: &BoundExpression) -> bool {
+    matches!(result.kind, BoundExpressionKind::Literal(Value::Null))
+}

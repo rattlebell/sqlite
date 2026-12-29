@@ -23,3 +23,12 @@ export const loadCases = async (casesFolder) =>
 
   return groups.flat();
 };
+
+// The cases of one of the processes that divide them among each other, where share is `2/4` for the second of four. It
+// takes every fourth then, so that long cases that stand together, one for each encoding, go to different processes.
+export const takeShare = (cases, share) =>
+{
+  const [place, processCount] = share.split('/').map(Number);
+
+  return cases.filter((_, i) => i % processCount === place - 1);
+};

@@ -17,6 +17,17 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
     `Limit::ExpressionDepth` for the conditions together, else `ExpressionTooDeep`.
   - An automatic index over a common table holds only the columns that the statement reads, as in SQLite, so that equal
     keys can come in another order than before.
+- pass conditions into queries behind FROM and join the table of an EXISTS (#116)
+  - A view with GROUP BY, DISTINCT, or UNION, or with a window that has PARTITION BY, searches an index by a condition
+    of the query around it.
+  - A result of a query behind FROM that nobody reads is not computed, also where the query stays there, and one that is
+    read is not computed for a row that a condition around the query leaves out. A value that fails for such a row alone
+    ends the statement no more.
+  - An EXISTS over one table is a loop of the join, so the table of the EXISTS can come before the others.
+  - `a = 5 AND b = a` looks for 5 in `b`, and `SELECT count(*)` over a UNION ALL counts each of its queries by itself.
+  - Without ORDER BY the rows can come in another order than before, as in SQLite.
+  - The conditions that come together so, and the sum of the counts, count against `Limit::ExpressionDepth`, else
+    `ExpressionTooDeep`.
 
 ### Fixes
 

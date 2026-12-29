@@ -12,9 +12,11 @@ mod having;
 mod recursion;
 mod windows;
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_schema::{
-    limit_to_one, BoundCore, BoundExpression, BoundLimit, BoundQuery, BoundSelect, BoundSourceKind, QueryId,
-    ResultOrder, RowForm, TreePart,
+    limit_to_one, BoundCore, BoundExpression, BoundLimit, BoundQuery, BoundSelect, QueryId, ResultOrder, RowForm,
+    TreePart,
 };
 
 use crate::access::row_limits::{known_limit, rows_before_loops, LimitReach, ASSUMED_RESULT_ROWS};
@@ -27,6 +29,7 @@ use crate::cost::table::assumed_row_count;
 use crate::depth::{deepest_levels, MAXIMUM_DEPTH};
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::ExpressionPlace;
+use crate::expression::fixed_rows::{FixedColumn, FixedRow};
 use crate::expression::inner_query::places_of_rows;
 use crate::expression::written_results::WrittenResults;
 use crate::plan::derived::DerivedPlan;
@@ -152,9 +155,11 @@ impl Chooser<'_> {
         wanted: WantedRows,
         part: QueryPart,
     ) -> Result<(SelectPlan, LogEstimate), PlanError> {
-        let InnerQueries { is_in_view, view_numbers, .. } = &mut self.inner_queries;
-        let numbers_outside = is_in_view.then_some(&mut view_numbers.outside);
-        let query = ordered_outside(compound, &mut self.numbering, numbers_outside)?;
+        let view_numbers = &mut self.inner_queries.view_numbers;
+        let is_of_view = view_numbers.is_of_view(compound.last_core().original());
+        let numbers_outside = is_of_view.then_some(&mut view_numbers.outside);
+        // No condition goes into it any more.
+        let query = ordered_outside(compound, true, &mut self.numbering, numbers_outside)?;
         self.ordered_select(&query, wanted, part)
     }
 
@@ -202,8 +207,7 @@ impl Chooser<'_> {
         limit: CoreLimit<'_>,
         (wanted, part): (WantedRows, QueryPart),
     ) -> Result<Box<OpenQuery>, PlanError> {
-        let surroundings =
-            Surroundings { has_limit: !matches!(limit, CoreLimit::Never), part, is_of_update: false };
+        let surroundings = Surroundings { limit: limit.around(), part, is_of_update: false };
         let open = match core {
             BoundCore::Query(core) => {
                 let mut query = BoundQuery::clone(core);
@@ -212,7 +216,7 @@ impl Chooser<'_> {
             }
             BoundCore::Values { .. } => {
                 let query = read_routine(core, &mut self.numbering)?;
-                let known = (&self.known_rows, &self.numbering);
+                let known = (&self.known_rows, &self.inner_queries.narrowed, &self.numbering);
                 OpenQuery::over_routine(query, order_by.to_vec(), surroundings, known)
             }
         };
@@ -228,13 +232,15 @@ impl Chooser<'_> {
         surroundings: Surroundings,
         wanted: WantedRows,
     ) -> Result<OpenQuery, PlanError> {
-        if let Some(windowed) = self.over_window(&query, &order_by, wanted)? {
+        let windowed = self.over_window(&query, &order_by, wanted)?;
+        let known = (&self.known_rows, &self.inner_queries.narrowed, &self.numbering);
+        if let Some(windowed) = windowed {
             let WindowedQuery { query, order_by, step, .. } = *windowed;
-            let open = OpenQuery::of(query, order_by, surroundings, (&self.known_rows, &self.numbering));
+            let open = OpenQuery::of(query, order_by, surroundings, known);
             return Ok(OpenQuery { window: Some(step), ..open });
         }
         let is_below_window = self.inner_queries.below_windows.contains(&query.original);
-        let mut open = OpenQuery::of(query, order_by, surroundings, (&self.known_rows, &self.numbering));
+        let mut open = OpenQuery::of(query, order_by, surroundings, known);
         if is_below_window {
             open.written_results = WrittenResults::BELOW_WINDOW;
         }
@@ -263,30 +269,34 @@ impl Chooser<'_> {
     /// The queries that a query is by then. All but the last one can be there only for a UNION ALL that went up.
     #[inline(never)]
     fn rewritten(&mut self, open: Box<OpenQuery>) -> Result<Vec<OpenQuery>, PlanError> {
-        let InnerQueries { is_in_one, is_in_view, view_numbers, are_raised, rewrites, .. } = &mut self.inner_queries;
-        let has_queries = |open: &OpenQuery| {
-            open.query.sources.iter().any(|source| matches!(source.kind, BoundSourceKind::Query { .. }))
-        };
-        if !*is_in_one && has_queries(&open) {
+        if !self.inner_queries.is_in_one {
             // What stands right in the outermost query was not looked at yet.
             let levels = deepest_levels(open.expressions().map(TreePart::Expression))?;
-            rewrites.spare_levels = MAXIMUM_DEPTH.saturating_sub(levels);
+            self.inner_queries.rewrites.spare_levels = MAXIMUM_DEPTH.saturating_sub(levels);
         }
+        self.rewriting(|rewriting| rewrite(*open, rewriting))
+    }
+
+    /// Has `change` rewrite something of the statement.
+    pub(crate) fn rewriting<T>(
+        &mut self,
+        change: impl FnOnce(&mut Rewriting<'_>) -> Result<T, PlanError>,
+    ) -> Result<T, PlanError> {
+        let InnerQueries { view_numbers, narrowed, may_grow, rewrites, .. } = &mut self.inner_queries;
         let mut rewriting = Rewriting {
             numbering: &mut self.numbering,
             known_rows: &mut self.known_rows,
             common_tables: self.shared_reads.common_tables(),
-            numbers_outside: &mut view_numbers.outside,
-            raised_from_views: &mut view_numbers.raised,
-            is_in_view: *is_in_view,
-            raises_queries: *are_raised,
+            view_numbers,
+            narrowed,
+            may_grow: *may_grow,
             limits: rewrites,
             copied_reads: Vec::new(),
         };
-        let rewritten = rewrite(*open, &mut rewriting)?;
+        let changed = change(&mut rewriting)?;
         let copied_reads = rewriting.copied_reads;
         self.shared_reads.count(&copied_reads);
-        Ok(rewritten)
+        Ok(changed)
     }
 
     /// How one `SELECT …` that nothing is left to rewrite of gives its rows, or that nothing leads to them, with about
@@ -396,7 +406,8 @@ impl Chooser<'_> {
                 let fills_table = question.wanted == WantedRows::Stored;
                 let sorted_results = question.sorted_results(&core.sorted_by);
                 let ends_values = question.query.ends_values && question.window.is_none();
-                let core = CorePlan { derived, fills_table, sorted_results, ends_values, ..core };
+                let fixed_rows = self.fixed_rows(question.fixed_rows)?;
+                let core = CorePlan { derived, fixed_rows, fills_table, sorted_results, ends_values, ..core };
                 Ok((SelectBody::Core(Box::new(core)), row_count))
             }
             // Nobody asks for the rows of a statement that is refused.
@@ -406,6 +417,15 @@ impl Chooser<'_> {
             }
             Err(other) => Err(other),
         }
+    }
+
+    /// The values that stand in the place of columns. None of them holds a query.
+    fn fixed_rows(&mut self, rows: &[FixedRow]) -> Result<Vec<Arc<FixedRow<SelectPlan>>>, PlanError> {
+        let planned = rows.iter().map(|FixedRow { row, original, columns }| {
+            let columns = FixedColumn::plan_all(columns, |value| self.expression(value))?;
+            Ok(Arc::new(FixedRow { row: *row, original: *original, columns }))
+        });
+        planned.collect()
     }
 
     /// `computeLimitRegisters` in `select.c`.

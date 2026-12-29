@@ -51,6 +51,15 @@ const twoLevels = [
   'SELECT a, (SELECT (SELECT 5) FROM j WHERE k = t.a), (SELECT (SELECT max(n) FROM i) FROM j WHERE k = t.a) FROM t',
 ];
 
+// A condition with a query that reads the rows around it is checked behind the others, wherever that query stands but in
+// a LIMIT.
+const count = '(SELECT count(*) FROM i WHERE EXISTS (SELECT 1 FROM u WHERE p = i.k LIMIT 1))';
+const checkOrders = [`k = 77 LIMIT ${count}`, `k = 77 LIMIT 1 OFFSET ${count}`, `k = 77 AND ${count}`, 'k = 77 LIMIT a']
+  .flatMap((rest) => [
+    `SELECT a FROM t WHERE (SELECT k FROM j WHERE ${rest}) AND abs(-9223372036854775807 - (a > 0))`,
+    `SELECT a FROM t WHERE (SELECT k FROM j WHERE ${rest}) IS NULL AND b IN (SELECT k FROM j)`,
+  ]);
+
 const existence = [
   'SELECT a FROM t WHERE EXISTS (SELECT 1 FROM j WHERE k = t.a)',
   'SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM j WHERE k = t.a)',
@@ -267,6 +276,7 @@ const nullTests = [
 export const plannerCorrelatedQueryCases = createPlannerCases([
   { name: 'correlated queries for a value', statements: values, setup: setup },
   { name: 'correlated queries over two levels', statements: twoLevels, setup: setup },
+  { name: 'the order of checks with correlated queries', statements: checkOrders, setup: setup },
   { name: 'correlated EXISTS', statements: existence, setup: setup },
   { name: 'IN over a correlated query', statements: membership, setup: setup },
   { name: 'functions of a query around', statements: functionsAround, setup: setup },

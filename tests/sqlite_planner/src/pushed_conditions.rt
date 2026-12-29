@@ -1,0 +1,173 @@
+//! Conditions on a query that stays behind FROM, by which that query then searches itself. The answers are those of
+//! sqlite3.
+
+use sqlite_test_support::pages::ENCODINGS;
+use sqlite_vm_tests::support::{integer, integers, NULL};
+
+use super::derived_queries::with_views;
+use super::flattening::filled;
+use super::support::{check, check_levels, check_rows, PlannedConnection};
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        let mut connection = filled(PlannedConnection::in_memory(encoding));
+        connection.create(&[
+            "CREATE VIEW sums(k, s) AS SELECT k, sum(n) FROM i GROUP BY k",
+            "CREATE VIEW ranked AS SELECT k, n, sum(n) OVER (PARTITION BY k ORDER BY n) AS s FROM i",
+        ]);
+        check_groups(&mut connection);
+        check_windows(&mut connection);
+        check_compounds(&mut connection);
+        check_staying(&mut connection);
+        check_orders(&mut connection);
+        check_outer_joins(&mut connection);
+        check_sets(&mut connection);
+    }
+    check_growth();
+    check_heights();
+}
+
+fn check_groups(connection: &mut PlannedConnection) {
+    let over = |way: &str| ["CO-ROUTINE sums".to_string(), format!("  {}", way), "SCAN sums".to_string()];
+    for (query, answers, way) in [
+        ("SELECT s FROM sums WHERE k = 2", &[5][..], "SEARCH i USING INDEX i_k (k=?)"),
+        ("SELECT k FROM sums WHERE k < 3 AND s > 1", &[2], "SEARCH i USING INDEX i_k (k<?)"),
+        ("SELECT k FROM sums WHERE s > 1 AND k > 0", &[2, 3], "SEARCH i USING INDEX i_k (k>?)"),
+    ] {
+        check(connection, query, answers, &over(way).each_ref().map(String::as_str));
+    }
+
+    // A value is not computed for a row that the condition leaves out, for which it would fail.
+    let failing = "SELECT k, abs(-9223372036854775807 - (k = 3)) AS e FROM i GROUP BY k";
+    let plan = ["CO-ROUTINE (subquery-1)", "  SEARCH i USING COVERING INDEX i_k (k=?)", "SCAN (subquery-1)"];
+    check(connection, &format!("SELECT e FROM ({}) WHERE k = 1", failing), &[i64::MAX], &plan);
+}
+
+/// A condition over the terms of PARTITION BY keeps whole partitions, and any other one would take rows out of them.
+fn check_windows(connection: &mut PlannedConnection) {
+    let over = |way: &str| {
+        [
+            "CO-ROUTINE ranked",
+            "  CO-ROUTINE (subquery-5)",
+            way,
+            "    USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
+            "  SCAN (subquery-5)",
+            "SCAN ranked",
+        ]
+        .map(str::to_string)
+    };
+    let search = over("    SEARCH i USING INDEX i_k (k=?)");
+    check(connection, "SELECT s FROM ranked WHERE k = 2", &[2, 5], &search.each_ref().map(String::as_str));
+    let scan = over("    SCAN i USING INDEX i_k");
+    check(connection, "SELECT s FROM ranked WHERE n = 3", &[5], &scan.each_ref().map(String::as_str));
+}
+
+fn check_compounds(connection: &mut PlannedConnection) {
+    let plan = [
+        "CO-ROUTINE (subquery-1)",
+        "  MERGE (UNION)",
+        "    LEFT",
+        "      SEARCH i USING COVERING INDEX i_k (k>?)",
+        "    RIGHT",
+        "      SEARCH w USING INTEGER PRIMARY KEY (rowid>?)",
+        "SCAN (subquery-1)",
+    ];
+    check(connection, "SELECT k FROM (SELECT k FROM i UNION SELECT p FROM w) WHERE k > 2", &[3], &plan);
+}
+
+fn check_staying(connection: &mut PlannedConnection) {
+    // A LIMIT counts the rows that the condition would leave out.
+    let plan = ["CO-ROUTINE (subquery-1)", "  SCAN i USING COVERING INDEX i_k", "SCAN (subquery-1)"];
+    let query = "SELECT k FROM (SELECT k FROM i ORDER BY k LIMIT 3) WHERE k = 1";
+    check(connection, query, &[1, 1], &plan);
+
+    let query = "WITH c AS MATERIALIZED (SELECT DISTINCT k FROM i) SELECT k FROM c WHERE k = 1";
+    check(connection, query, &[1], &["MATERIALIZE c", "  SCAN i USING COVERING INDEX i_k", "SCAN c"]);
+
+    // Of the values that DISTINCT takes for the same one, only the first is there to be asked for more.
+    let query = "SELECT count(*) FROM (SELECT DISTINCT c FROM t) WHERE c COLLATE BINARY = 'B'";
+    assert_eq!(connection.rows(query), integers([0]));
+}
+
+/// What a query keeps of an ORDER BY that nobody sees, and what one is that orders a compound outside.
+fn check_orders(connection: &mut PlannedConnection) {
+    // The partitions of the ORDER BY are others than those of the results, so the condition stays outside.
+    let query = "SELECT s FROM (SELECT k, sum(n) OVER (PARTITION BY k) AS s FROM i ORDER BY max(n) OVER ()) AS o \
+        WHERE k = 1 ORDER BY s";
+    let plan = [
+        "CO-ROUTINE o",
+        "  CO-ROUTINE (subquery-4)",
+        "    SCAN i USING INDEX i_k",
+        "  SCAN (subquery-4)",
+        "SCAN o",
+        "USE TEMP B-TREE FOR ORDER BY",
+    ];
+    check(connection, query, &[1, 1], &plan);
+
+    // The rows of the compound are the same for each row of `w`, so an index over them is worth it.
+    let query = "SELECT (SELECT count(*) FROM (SELECT a FROM t UNION SELECT 3 ORDER BY 1 COLLATE rtrim) AS o \
+        WHERE a = 5) FROM w";
+    let plan = connection.plan_of(query);
+    assert_eq!(connection.rows(query), integers([1, 1, 1]));
+    let is_searched = |line: &&String| line.trim_start().starts_with("SEARCH (subquery-");
+    assert_eq!(plan.iter().filter(is_searched).count(), 1, "{:?}", plan);
+}
+
+/// WHERE judges the rows of a LEFT JOIN behind it, and ON those of its right side.
+fn check_outer_joins(connection: &mut PlannedConnection) {
+    let over = |way: &'static str, index: &'static str| {
+        ["MATERIALIZE sums", way, "SCAN t", "BLOOM FILTER ON sums (k=?)", index]
+    };
+    let index = "SEARCH sums USING AUTOMATIC COVERING INDEX (k=?) LEFT-JOIN";
+    let query = "SELECT a FROM t LEFT JOIN sums ON k = a WHERE s IS NULL";
+    check(connection, query, &[5, 9], &over("  SCAN i USING INDEX i_k", index));
+
+    let partial = "SEARCH sums USING AUTOMATIC PARTIAL COVERING INDEX (k=?) LEFT-JOIN";
+    let query = "SELECT a, s FROM t LEFT JOIN sums ON k = a AND k = 1";
+    let rows = [(1, integer(1)), (2, NULL), (5, NULL), (9, NULL)].map(|(a, s)| vec![integer(a), s]);
+    check_rows(connection, query, rows.to_vec(), &over("  SEARCH i USING INDEX i_k (k=?)", partial));
+}
+
+/// The query behind an IN goes down with it, and its rows are still gathered once.
+fn check_sets(connection: &mut PlannedConnection) {
+    let plan = [
+        "CO-ROUTINE sums",
+        "  SCAN i USING INDEX i_k",
+        "  LIST SUBQUERY 3",
+        "    SEARCH w USING INTEGER PRIMARY KEY (rowid<?)",
+        "    CREATE BLOOM FILTER",
+        "SCAN sums",
+        "REUSE LIST SUBQUERY 3",
+    ];
+    check(connection, "SELECT s FROM sums WHERE k IN (SELECT p FROM w WHERE p < 3)", &[1, 5], &plan);
+}
+
+/// A condition goes down as far as views may stand inside of each other, and stays where it would grow too large.
+fn check_growth() {
+    let mut connection = with_views("SELECT DISTINCT a FROM {}", 999);
+    assert_eq!(connection.rows("SELECT a FROM v999 WHERE a = 1"), integers([1]));
+    assert_eq!(connection.rows("SELECT a FROM v999 WHERE a = 2"), integers([]));
+    let mut connection = with_views("SELECT DISTINCT a + a AS a FROM {}", 40);
+    assert_eq!(connection.rows("SELECT a FROM v40 WHERE a > 5"), integers([1 << 40]));
+    let mut connection = with_views("SELECT a FROM {} UNION SELECT a + 1 FROM {}", 9);
+    assert_eq!(connection.rows("SELECT a FROM v9 WHERE a > 8"), integers([9, 10]));
+}
+
+/// Each condition that goes down puts an AND above those of WHERE or HAVING there.
+fn check_heights() {
+    let connection = &mut with_views("SELECT a FROM {}", 0);
+    let few = "(SELECT a FROM v0 WHERE a < 9 UNION ALL SELECT max(a) FROM v0)";
+    check_levels(connection, &format!("SELECT a FROM {} WHERE a ?", few), "+ 1 ", 998);
+    let grouped = "(SELECT a FROM v0 GROUP BY a HAVING count(*) > 0)";
+    check_levels(connection, &format!("SELECT a FROM {} WHERE a ?", grouped), "+ 1 ", 998);
+    check_levels(connection, &format!("SELECT a FROM {} WHERE a > 0 ?", grouped), "AND a > 0 ", 997);
+    check_levels(connection, &format!("SELECT a FROM {} AS s WHERE s.a > 0 ?", grouped), "AND s.a > 0 ", 996);
+    // One that is a column alone is as high as the value in its place, with a COLLATE around it.
+    let value = "(SELECT a ? AS n FROM v0 WHERE a < 9 UNION ALL SELECT max(a) FROM v0)";
+    check_levels(connection, &format!("SELECT 1 FROM {} WHERE n", value), "+ 1 ", 997);
+
+    // A query that stands in several places of a plan takes the conditions once at each.
+    let (high, many) = (" + 1".repeat(200), " AND a > 0".repeat(440));
+    let value = format!("SELECT a FROM (SELECT DISTINCT a FROM v0 WHERE a{}) WHERE a > 0{}", high, many);
+    assert_eq!(connection.rows(&format!("SELECT 1 FROM v0 WHERE ({}) BETWEEN a AND a", value)), integers([1]));
+}

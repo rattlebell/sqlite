@@ -3,7 +3,7 @@
 //! The queries behind a FROM, which SQLite writes before all else of the query that reads them. `tag-select-0480` in
 //! `sqlite3Select`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
@@ -24,11 +24,14 @@ use crate::expression::condition::{Condition, OptionalRows};
 use crate::plan::derived::{DerivedPlan, NamedQuery, RowPassage};
 use crate::plan::select::{QueryName, SelectPlan};
 use crate::plan::statement::PlannedExpression;
+use crate::rewrite::narrow;
 use crate::rewrite::open_query::{OpenQuery, QueryPart};
 
 /// The sources of a query as the loops go over them.
 pub(crate) struct JoinedSources<'q> {
     pub(crate) sources: &'q [BoundSource],
+    /// `SourceOrigins::of_exists`.
+    pub(crate) of_exists: &'q BTreeSet<SourceId>,
     /// All that the query asks of their rows.
     pub(crate) conditions: &'q [Condition],
     pub(crate) optional: &'q OptionalRows,
@@ -96,6 +99,8 @@ impl Chooser<'_> {
         let sources = &open.query.sources[..];
         let mut derived = BTreeMap::new();
         let mut plans = Vec::new();
+        // The sources whose queries give other rows than what they are named after. `SF_PushDown` in `sqliteInt.h`.
+        let mut narrowed = BTreeSet::new();
         for (place, source) in sources.iter().enumerate() {
             if open.origins.routines.contains(&source.id) {
                 let (rows, planned) = self.routine_rows(source)?;
@@ -109,15 +114,20 @@ impl Chooser<'_> {
                 plans.push(DerivedPlan { source: source.id, passage: RowPassage::LastRow(*id) });
                 continue;
             }
-            let Some(source_query) = SourceQuery::of(open, source) else { continue };
+            let Some(written) = SourceQuery::of(open, source) else { continue };
+            let takes_conditions = self.shared_reads.takes_conditions(written.origin);
+            let changed = self.rewriting(|rewriting| narrow(open, place, takes_conditions, rewriting))?;
+            if changed.is_some() {
+                narrowed.insert(source.id);
+            }
+            let source_query = SourceQuery { query: changed.as_deref().unwrap_or(written.query), ..written };
             // An UPDATE keeps the rows behind its FROM in tables, and its target comes first. Its only source is the query
             // within one that has a window. `SF_UpdateFrom` in `fromClauseTermCanBeCoroutine`.
             let can_be_coroutine = !open.surroundings.is_of_update || sources.len() == 1;
-            let is_coroutine = can_be_coroutine && self.can_be_coroutine(sources, place);
-            let reading = if is_coroutine {
+            let reading = if can_be_coroutine && self.can_be_coroutine(sources, place, &narrowed) {
                 SourceReading::Coroutine
             } else {
-                self.reading_of_table(&source_query, sources, place)
+                self.reading_of_table(&source_query, sources, place, &narrowed)
             };
             let (rows, passage) = match reading {
                 SourceReading::Coroutine => self.rows_of_coroutine(source_query)?,
@@ -140,9 +150,9 @@ impl Chooser<'_> {
                 rows.row_count = last;
             }
         }
-        let OpenQuery { query, conditions, optional, .. } = open;
-        let gives_other_rows = query.gives_other_rows;
-        Ok((JoinedSources { sources, conditions, optional, gives_other_rows, derived }, plans))
+        let OpenQuery { query, conditions, optional, origins, .. } = open;
+        let (of_exists, gives_other_rows) = (&origins.of_exists, query.gives_other_rows);
+        Ok((JoinedSources { sources, of_exists, conditions, optional, gives_other_rows, derived }, plans))
     }
 
     /// The constant rows of a source that SQLite reads from the routine it made of VALUES, with what a search for loops
@@ -170,12 +180,18 @@ impl Chooser<'_> {
     }
 
     /// How the source at a place, which is this query, is read where its rows stand in a table.
-    fn reading_of_table(&self, read: &SourceQuery<'_>, sources: &[BoundSource], place: usize) -> SourceReading {
+    fn reading_of_table(
+        &self,
+        read: &SourceQuery<'_>,
+        sources: &[BoundSource],
+        place: usize,
+        narrowed: &BTreeSet<SourceId>,
+    ) -> SourceReading {
         if read.common_table().is_some_and(|id| self.shared_reads.is_filled(id)) {
             return SourceReading::FilledTable;
         }
         let mut before = sources.iter().take(place);
-        let earlier = before.find(|earlier| self.reads_same_rows(earlier, read.source));
+        let earlier = before.find(|earlier| reads_same_rows(earlier, read.source, narrowed));
         earlier.map_or(SourceReading::OwnTable, |earlier| SourceReading::TableOf(earlier.id))
     }
 
@@ -240,7 +256,7 @@ impl Chooser<'_> {
 
     /// Whether the rows of the source at a place can come one at a time: where nobody else reads them, and its loop is
     /// the outermost one for sure, so that it goes through them once. `fromClauseTermCanBeCoroutine` in `select.c`.
-    fn can_be_coroutine(&self, sources: &[BoundSource], place: usize) -> bool {
+    fn can_be_coroutine(&self, sources: &[BoundSource], place: usize, narrowed: &BTreeSet<SourceId>) -> bool {
         // The last pass of a RIGHT JOIN goes on without a row of the sources before it.
         if last_right(sources.iter().map(|source| source.join)).is_some_and(|right| right > 0) {
             return false;
@@ -259,27 +275,7 @@ impl Chooser<'_> {
         };
         let stays_before = |source: &BoundSource| is_query(source) || keeps_place(source);
         let is_outermost = before.is_empty() || !keeps_place(own) && !before.iter().any(stays_before);
-        is_outermost && !is_shared && !behind.iter().any(|other| self.reads_same_rows(own, other))
-    }
-
-    /// Whether two sources of one query read the same view or the same common table. In a view SQLite does not see that
-    /// of a common table, since it numbers the queries of each use there. One that stands in the WITH of another common
-    /// table is the same also where each use of that has brought its own. `isSelfJoinView` in `select.c`.
-    fn reads_same_rows(&self, one: &BoundSource, other: &BoundSource) -> bool {
-        let (
-            BoundSourceKind::Query { query, origin, .. },
-            BoundSourceKind::Query { query: other_query, origin: other_origin, .. },
-        ) = (&one.kind, &other.kind)
-        else {
-            return false;
-        };
-        match (origin, other_origin) {
-            (QueryOrigin::View { .. }, _) => origin == other_origin,
-            (QueryOrigin::CommonTable(_), QueryOrigin::CommonTable(_)) => {
-                query.last_core().original() == other_query.last_core().original()
-            }
-            _ => false,
-        }
+        is_outermost && !is_shared && !behind.iter().any(|other| reads_same_rows(own, other, narrowed))
     }
 
     /// The plan of a query behind FROM, whose parts count like those of one in an expression, and about how many rows
@@ -290,13 +286,13 @@ impl Chooser<'_> {
         wanted: WantedRows,
     ) -> Result<(Box<SelectPlan>, LogEstimate), PlanError> {
         self.charge(own_part_count(query).saturating_add(1))?;
-        let is_in_view = self.inner_queries.is_in_view;
-        self.inner_queries.is_in_view |= is_of_view;
+        let is_in_view = self.inner_queries.view_numbers.is_in_view;
+        self.inner_queries.view_numbers.is_in_view |= is_of_view;
         let planned = self.within_query(query, |chooser| match read_columns {
             Some(read_columns) => chooser.joined_in_parentheses(query, read_columns, wanted),
             None => chooser.boxed_select(query, wanted, QueryPart::Alone),
         });
-        self.inner_queries.is_in_view = is_in_view;
+        self.inner_queries.view_numbers.is_in_view = is_in_view;
         planned
     }
 
@@ -314,6 +310,28 @@ impl Chooser<'_> {
         let (plan, row_count) = self.select_open(open, limit, wanted)?;
         Ok((Box::new(plan), row_count))
     }
+}
+
+/// Whether two sources of one query read the same view or the same common table, and none of them is one of `narrowed`.
+/// In a view SQLite does not see that of a common table, since it numbers the queries of each use there. One that
+/// stands in the WITH of another common table is the same also where each use of that has brought its own.
+/// `isSelfJoinView` in `select.c`.
+fn reads_same_rows(one: &BoundSource, other: &BoundSource, narrowed: &BTreeSet<SourceId>) -> bool {
+    let (
+        BoundSourceKind::Query { query, origin, .. },
+        BoundSourceKind::Query { query: other_query, origin: other_origin, .. },
+    ) = (&one.kind, &other.kind)
+    else {
+        return false;
+    };
+    let is_same = match (origin, other_origin) {
+        (QueryOrigin::View { .. }, _) => origin == other_origin,
+        (QueryOrigin::CommonTable(_), QueryOrigin::CommonTable(_)) => {
+            query.last_core().original() == other_query.last_core().original()
+        }
+        _ => false,
+    };
+    is_same && !narrowed.contains(&one.id) && !narrowed.contains(&other.id)
 }
 
 /// What a search for loops knows of rows that stand in a table already. All uses of a view have one table in the

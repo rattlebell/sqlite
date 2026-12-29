@@ -237,7 +237,11 @@ Before `plan` chooses the loops of a query, the modules of `rewrite` turn it int
 choose, by its text alone and in the order of SQLite. An ORDER BY that nobody sees goes. A query behind FROM goes up
 into the one around it where none of the conditions of `flattenSubquery` in `select.c` is against it, and each query of a
 UNION ALL into a copy of its own. So `SELECT * FROM v WHERE a = 1` over a view `v` searches the index of its table, and
-EXPLAIN QUERY PLAN has no line for the view.
+EXPLAIN QUERY PLAN has no line for the view. An EXISTS over one table becomes a source of the join, whose loop ends at
+the first row that it finds. Where WHERE asks for `column = constant`, its other conditions get the constant in the
+place of the column. `SELECT count(*)` over a UNION ALL becomes the sum of the counts of its queries. A query that stays
+behind FROM gets the conditions that the one around it has for it alone, so that it searches by them itself, and
+computes no result that nobody reads.
 
 A statement over a damaged schema can have several faults, such as generated columns that name each other. SQLite goes
 on behind some of them, and the last one that it comes to counts. `compile` therefore writes the whole statement, and a
@@ -327,19 +331,32 @@ changes neither a plan nor an answer.
 Two limits of SQLite count once more for what goes up from behind FROM, with its messages: a FROM that would get 200
 sources is refused with `TooManySources`, and conditions that come together to more levels than `Limit::ExpressionDepth`
 with `ExpressionTooDeep`, and so is a value that goes up and gets one level too many by the COLLATE around it. As in
-SQLite, 200 sources fit where there is room for them already. Two things at the very edge count for less than there, so
-that a statement can run here that SQLite refuses: a list of sources that SQLite copied, as that of a view, has no room
-left there, and a term of HAVING that moves to WHERE is one more level.
+SQLite, 200 sources fit where there is room for them already. The second limit holds as well for each condition that
+goes into a query behind FROM, or comes out of an EXISTS that joins, and for `SELECT count(*)` over a UNION ALL, whose
+sum has one level more for each query of it. An EXISTS never comes to the first one, since it joins fewer than 64
+sources. Three things at the very edge count for less than there, so that a statement can run here that SQLite refuses:
+a list of sources that SQLite copied, as that of a view, has no room left there, a term of HAVING that moves to WHERE is
+one more level, and what a query with a window behind FROM computes counts once more, to the expressions of the query
+around it.
+
+Of several conditions the package knows the height of all together alone. It counts that of one that goes into a query
+behind FROM from its form, and so that of a HAVING which others come to. The name of a table before a column is a level
+in the text that the form does not show, and a value in the place of a column is one that SQLite does not count. So with
+conditions that are not alike, a statement some levels from the limit can run here that SQLite refuses, or be refused
+where SQLite takes it.
 
 What goes up is copied for each place that reads it, so views over each other can double an expression with each one.
 The copies of a statement have 1,000,000 expressions at most. A query that needs more stays behind FROM, and so does one
-that would nest the expressions deeper than the 5,010 levels. Where a statement comes to another limit of this package
-for what went up, it is planned a second time, once, with every query where it is written. This bound ends no statement
-by itself, but past it the answer can be another one than that of SQLite, wherever that rests on a query going up:
+that would nest the expressions deeper than the 5,010 levels. The conditions that go into a query behind FROM, the
+constants in the place of columns, and the counts of the queries of a UNION ALL take from the same expressions and
+levels, and stay out where these do not suffice. Where a statement comes to another limit of this package for what the
+rewrites added, it is planned a second time, once, without them. This bound ends no statement by itself, but past it the
+answer can be another one than that of SQLite, wherever that rests on a rewrite:
 
 - A MATCH over a view of an fts5 table then has no table beside it that knows it, and the statement fails with `unable to
   use function MATCH in the requested context`.
-- A result that nobody reads can be computed, and ends the statement if it fails.
+- A result that nobody reads can be computed, and so can one for a row that a condition around its query leaves out. It
+  ends the statement if it fails.
 - A value that is another one each time, such as one of `random()`, is computed once for all places that read it, so
   that `x = x` over it gives 1 in place of 0.
 
@@ -372,17 +389,6 @@ page many times, which is damage, a walk can take very long, as in SQLite.
 
 ## What differs from SQLite
 
-- **This version** turns no EXISTS into a join. Where a query behind FROM, a view, or a common table does not go up into
-  the query around it, SQLite passes it conditions from there and computes no result that nobody reads, and it counts
-  the rows of a view over UNION ALL by those of its tables. Here such a query is planned as it is written, so a condition
-  on a view with GROUP BY can search an index there and is held to each row of the view here. The rows are the same, but
-  without ORDER BY they can come in another order, and with LIMIT they can be other ones. In these cases the answer
-  itself is another one, always for such a query:
-  - A result that nobody reads is computed here. If that fails, as `abs(-9223372036854775807 - 1)` does with
-    `integer overflow`, the statement fails. SQLite never computes it.
-  - A result that is read is computed here also for a row that a WHERE around the query leaves out. SQLite passes the
-    condition into the query, so a value that fails for such a row, such as `json_extract(b, '$.x')` for a text that is
-    no JSON, ends the statement here alone.
 - **The samples of `sqlite_stat4`** decide here wherever they are there. The `sqlite3` of sqlite.org does not read them,
   so over such a database this package plans as a build with `SQLITE_ENABLE_STAT4` does. That build also calls a
   function of constants while it plans, as in `x = abs(-5)`, to look for its value among the samples, and ends the
@@ -408,7 +414,11 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   gathered again where two loops, or a loop and a condition behind it, ask for the same ones, also for the value that
   they are in `x > (VALUES (1), (2))`, and by a search for each value of a row that it looks for, as in
   `(a, b) = (VALUES (1, 2), (3, 4))`. So are those that stand for a value in a result of the right side of a LEFT JOIN
-  over which rows are gathered. The answer is the same.
+  over which rows are gathered. And a condition such as `a IN (SELECT …)` that goes into each query of a UNION ALL
+  behind FROM has its rows gathered once here, where SQLite gathers them again for a query whose `a` has another
+  affinity, as a constant between columns does. Where SQLite finds the rows of a set again, it does not plan the query
+  of that set once more, and here it is planned. Both take the number of rows of a view from the last plan of it, so
+  behind such a set over a view two loops that cost the same can stand the other way round. The answer is the same.
 - **A row of values without a row.** Where OFFSET skips every row of a query for a row of values, all its values are
   NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the
   others of the last row, if DISTINCT dropped that one. So over a table with two rows
@@ -418,7 +428,8 @@ page many times, which is damage, a walk can take very long, as in SQLite.
 - **A row in front of IN and a compound that ends in VALUES.** Over `(a, b) IN (SELECT … EXCEPT VALUES (1, 4))` SQLite
   3.55.0 searches by some of the values with fewer results of the queries, by which EXCEPT and INTERSECT compare other
   rows, and loses rows such as `(1, 2)` once an index has `a`. Here the queries behind such an IN keep all results, so
-  no such search is chosen, also for UNION, where SQLite still gives the right rows.
+  no such search is chosen, also for UNION, where SQLite still gives the right rows. Several rows of VALUES of which one
+  computes a window are such a UNION ALL too, as in `(1, b) IN (VALUES (1, count(*) OVER ()), (1, 2))`.
 - **A whole number in the GROUP BY of a query with windows.** SQLite 3.55.0 looks at the terms once more in the query
   that it makes for the windows. If a term names a result such as `1`, that counts as the place of a result again, and
   now one of that other query. So `SELECT 1, b, sum(2) OVER () FROM t GROUP BY 1` is grouped by `b` there, and
@@ -428,6 +439,12 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   aggregate stands, once a query with windows holds a compound that has the aggregate in another query than its last
   one. As in `SELECT (SELECT max(t.a) UNION SELECT 1), sum(t.a) OVER () FROM t GROUP BY t.b`, it refuses that with
   `misuse of aggregate: max()`. Here the statement runs.
+- **An aggregate of the query around beside a window.** In `SELECT (SELECT count(k.c) + sum(1) OVER () FROM u) FROM k
+  GROUP BY k.c` the count is one of the outer query. If `k` is a view that goes up and its `c` is a constant, the
+  argument names no column of `k` any more. As SQLite 3.55.0 writes the query with the window then, it takes that query
+  for one with an aggregate of its own, so it has one row, also over an empty `u`. Here it has the rows of `u`. Beside
+  several windows such an aggregate also keeps a view with an ORDER BY a query of its own there, as in
+  `SELECT last_value((SELECT count(t.a) FROM v)) OVER (), ntile(2) OVER () FROM t`, with the same rows.
 - **FILTER over a frame that begins behind its row.** For a frame such as `ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED
   FOLLOWING`, without EXCLUDE, SQLite 3.55.0 has a function pass over the first two rows of a partition, which are in no
   frame, but does not count those that FILTER leaves out. So it passes over later rows in their place, which belong to
@@ -458,10 +475,6 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   trigger keeps by `RAISE(IGNORE)`: SQLite takes the change, and the index has the value twice.
 - **Faults of an upsert.** Where the query of an INSERT has no solution for its INDEXED BY, and an ON CONFLICT clause is
   wrong too, the clause is named first, and SQLite names the query first.
-- **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
-  place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
-  function can be called more or less often, and one side can fail where the other gives an answer, as with
-  `rowid = 1 AND json_extract(+oid, 'bad')`.
 - **COLLATE in an aggregate.** Where a query with GROUP BY reads a value such as `typeof(a) COLLATE NOCASE` from an
   index over it, as in `sum(typeof(a) COLLATE NOCASE = 'REAL')`, SQLite 3.55.0 loses the collation and compares by
   BINARY, so that the index changes the answer. Here the comparison goes by the collation that the statement names.
@@ -474,6 +487,12 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   the queries behind the FROM around it go up. So over `(SELECT a AS v, a AS y FROM t)` the calls in `(SELECT sum(1)
   OVER (PARTITION BY v) - count(1) OVER (PARTITION BY y) FROM u)` go through the rows one after the other there. Here
   both windows read `a` by then, so the calls go through them together.
+- **A value with a query beside an OR.** In `SELECT (SELECT count(*) FROM (SELECT (SELECT p.c * 10) AS y FROM p WHERE
+  a = 1 OR b = 2) WHERE y = q.y) FROM q` the inner query goes up, and SQLite 3.55.0 does not see any more that the
+  condition on `y` holds one. So it checks it within the search for each side of the OR, and writes the query in it for
+  the first side alone. That one reads `c` from the index of the first side then, also where the other side searches
+  another index, and rows are lost if `c` has another place there. Here each side has the query for itself. Where it
+  reads nothing of `p`, the rows are the same, and only the plan of SQLite says `REUSE SUBQUERY`.
 - **A value of a LEFT JOIN that is a query or random.** Where `v` of `(SELECT a, (SELECT 7) AS v FROM t)` comes from the
   right side of a LEFT JOIN over which rows are gathered, a query within an expression can read it, as in
   `SELECT (SELECT sum(1) OVER w - count(v) OVER w FROM u WINDOW w AS (PARTITION BY v)) … GROUP BY p`. SQLite takes the
@@ -482,14 +501,21 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   SQLite in turn sorts the one row of `SELECT DISTINCT v … ORDER BY v` once more. The answers are the same but for
   `random()`.
 - **Conditions over the rows of a RIGHT JOIN without a match.** SQLite checks a condition with a query that reads the row
-  around it behind the others. It decides that for these rows once it has written the join, when a query in a condition
-  has already lost what nobody reads of it. In `WHERE (SELECT t.a) AND (SELECT 1 FROM (SELECT (SELECT y) FROM q))` the
-  second query reads no row around any more by then, so it is checked first there. Here both keep the order of the
-  statement. The rows are the same.
-- **A fault in an order that nobody sees.** Where the rows of a query behind FROM are joined to others, SQLite leaves out
-  its ORDER BY before it looks for a misused aggregate or a row value out of place in it. So `SELECT 1 FROM v, t` over
-  `CREATE VIEW v AS SELECT 1 AS y FROM t ORDER BY avg(c)` runs there. Here `sqlite_schema` refuses it with
-  `misuse of aggregate: avg()`, as its README says under "A fault in a value nobody needs".
+  around it behind the others. For these rows, and for the sides of an OR over them, it decides that once it has written
+  the join. A rewrite can have taken that query out of the condition by then: an EXISTS that joined the rows around it, or
+  a result or an ORDER BY that nobody reads. Here it is decided before the queries in the conditions are rewritten. So
+  `(SELECT 1 FROM t WHERE a = 77 AND EXISTS (SELECT 1 FROM u WHERE x = a))` is checked at its place there, and behind the
+  others here, which the plan shows. The rows are the same, but the order can decide between an answer and an error. With
+  that condition in the place of `…`, `SELECT t.a FROM u RIGHT JOIN t ON u.x = t.a + 1000 WHERE … AND
+  json_extract(coalesce(u.y, t.b), '$.x') IS NULL` gives no row in SQLite. Here it ends with `malformed JSON` where a `b`
+  is no JSON.
+- **A fault in an order or a result that nobody sees.** Where the rows of a query behind FROM are joined to others,
+  SQLite leaves out its ORDER BY before it looks for a misused aggregate or a row value out of place in it. So
+  `SELECT 1 FROM v, t` over `CREATE VIEW v AS SELECT 1 AS y FROM t ORDER BY avg(c)` runs there. Here `sqlite_schema`
+  refuses it with `misuse of aggregate: avg()`, as its README says under "A fault in a value nobody needs". So it does
+  with a result that nobody reads, as in `SELECT b FROM (SELECT b, (SELECT 1, 2) FROM t LIMIT 9)`, which SQLite leaves
+  out before it counts the results of the inner query, and here ends with
+  `sub-select returns 2 columns - expected 1`.
 - **A list for a virtual table.** A module can take the whole list of any IN at once. SQLite lets it do so only for the
   first 32 constraints of a question.
 - **LIMIT for a virtual table beside a long ORDER BY.** Neither side tells a module of an ORDER BY of more than 63 terms.

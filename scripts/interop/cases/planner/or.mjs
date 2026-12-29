@@ -1,3 +1,4 @@
+import { createBothAnswersCases } from '../../planner/both-answers.mjs';
 import { createPlannerCases } from '../../planner/sessions.mjs';
 import { buildNumbers, createChain, MANY_ROWS } from '../../planner/sql-parts.mjs';
 
@@ -345,3 +346,27 @@ export const plannerOrCases = createPlannerCases([
   { name: 'an OR of many sides', setup: setup, statements: manySides },
   { name: 'an OR beside an alias', setup: aliasSetup, statements: aliasStatements },
 ]);
+
+// SQLite reads c for both sides from the index of the first one, where it has another place than in that of the second.
+export const plannerOrBesideQueryCases = createBothAnswersCases({
+  subject: 'planner: an OR beside a value with a query',
+  commandSet: 'planner',
+  setup: [
+    'CREATE TABLE p(a INT, b INT, c INT)',
+    'CREATE INDEX pa ON p(a, b, c)',
+    'CREATE INDEX pb ON p(b, c)',
+    'INSERT INTO p VALUES (1, 7, 1), (5, 9, 1), (8, 2, 2)',
+    'CREATE TABLE q(y INT)',
+    'INSERT INTO q VALUES (10), (20)',
+  ],
+  topics: [
+    {
+      name: 'a value that goes up',
+      statements: [
+        'SELECT (SELECT count(*) FROM (SELECT (SELECT p.c * 10) AS y FROM p WHERE a = 1 OR b = 2) WHERE y = q.y) FROM q',
+      ],
+      sqliteAnswer: ['i:1', 'i:0'],
+      packageAnswer: ['i:1', 'i:1'],
+    },
+  ],
+});

@@ -67,21 +67,9 @@ export const openSession = (bench, commandSet) => openSessionBeside(bench, bench
 export const openSamplingSession = (bench, commandSet) =>
   openSessionBeside(bench, bench.startSamplingSqlite(), commandSet);
 
-// Lines of the shell by which sqlite3 answers as the package does. It goes without the optimizations that the package
-// does not have yet, since each of them can take another loop, show another line, or compute a call that fails. Each
-// switch goes from here with the rewrite of the package that does the same.
-const settings = [
-  // The constants of equalities in the other terms, and EXISTS as a join.
-  '.testctrl optimizations -PropagateConst -ExistsToJoin',
-  // That a query behind FROM gets conditions from the one around it.
-  '.testctrl optimizations -PushDown',
-  // Of a query behind FROM: that it computes no result that nobody reads, and that the count of its rows is one of a
-  // table.
-  '.testctrl optimizations -NullUnusedCols -CountOfView',
-  // A name in double quotes that nothing has is a string for the library and the package, and not for the shell.
-  '.dbconfig dqs_ddl on',
-  '.dbconfig dqs_dml on',
-];
+// Lines of the shell by which sqlite3 answers as the library does, and with it the package: a name in double quotes
+// that nothing has is a string for these, and not for the shell. No optimization is switched off.
+const settings = ['.dbconfig dqs_ddl on', '.dbconfig dqs_dml on'];
 
 // Has a sqlite3 of a session leave its file for another one, by a connection of its own with the settings above.
 export const openSqliteFile = async (sqlite, databaseName) =>

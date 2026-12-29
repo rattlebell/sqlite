@@ -4,7 +4,7 @@
 
 use rattlebell__sqlite_schema::{
     BoundExpression, BoundExpressionKind, BoundSource, BoundSourceKind, BoundTable, Column, ColumnIndex, IndexOrigin,
-    RowReference, SourceId, TreePart,
+    RowField, TreePart,
 };
 use rattlebell__sqlite_vm::BinaryOperator;
 
@@ -17,8 +17,10 @@ use crate::access::{LoopPurpose, TableSource};
 use crate::expression::definition::{
     columns_of, filter_parts_on_the_right, is_defined_as, is_same_place, sides_of,
 };
+use crate::expression::fixed_rows::SourceRow;
 use crate::expression::limit::limit_expressions;
 use crate::expression::shared_row::with_rows_once;
+use crate::expression::sources::is_late;
 
 /// How many parts of the queries behind a FROM are looked at for an index. SQLite looks at all of them, for each level
 /// of such queries once more.
@@ -36,12 +38,6 @@ pub(crate) enum Coverage {
     Entries,
     /// So it does if each expression of the index is read where the statement has it. `WHERE_EXPRIDX`.
     Expressions,
-}
-
-/// Whether a column is one from the 64th on. SQLite counts them all as one, of which it never knows whether an entry
-/// holds it. `colUsed` in `sqliteInt.h`.
-pub(crate) fn is_late(column: ColumnIndex) -> bool {
-    column.position() >= 63
 }
 
 /// The columns that a statement reads of a source. Of a table where it reads a generated column it reads all.
@@ -74,7 +70,8 @@ pub(crate) fn coverage_of(
     if let Some(filter) = tree.filter.filter(|_| !matches!(purpose, LoopPurpose::Side)) {
         // Those that the filter fixes are known without the row.
         let fixed = fixed_columns(table, filter);
-        missing.retain(|column| is_late(*column) || !fixed.iter().any(|fixed| fixed.column == *column));
+        let is_fixed = |column: ColumnIndex| fixed.iter().any(|fixed| fixed.field == RowField::Column(column));
+        missing.retain(|column| is_late(*column) || !is_fixed(*column));
     }
     let is_query = matches!(purpose, LoopPurpose::Query { .. });
     if missing.is_empty() {
@@ -164,12 +161,13 @@ fn coverage_by_expressions(
     let mut looks: Vec<(TreePart<'_>, Option<&BoundExpression>)> = outside.map(|whole| (whole, None)).collect();
     // SQLite looks at the conditions of the statement, in which it changed the terms, not at what follows from those.
     let definitions = || tree.columns.iter().filter_map(|column| column.definition);
-    let is_held = |expression: &BoundExpression| {
-        definitions().any(|definition| is_defined_as(expression, definition, source.id))
-    };
+    let row = terms.context.row_of(source.id);
+    let is_held =
+        |expression: &BoundExpression| definitions().any(|definition| is_defined_as(expression, definition, row));
     // An index can hold the AND that SQLite makes of several of them.
     let is_joined = |count: &usize| {
-        definitions().any(|definition| is_and_of(definition, conditions.get(..*count).unwrap_or_default(), source.id))
+        let joined = conditions.get(..*count).unwrap_or_default();
+        definitions().any(|definition| is_and_of(definition, joined, row))
     };
     let joined_count = (2..=conditions.len()).rev().find(is_joined).unwrap_or_default();
     // The look goes into the queries behind FROM too, where only an expression without a column can be of the index.
@@ -185,7 +183,7 @@ fn coverage_by_expressions(
         matches!(&term.kind, BoundExpressionKind::Comparison(comparison) if asks_for_equal_rows(comparison))
     };
     let is_implied = |term: &&BoundExpression| {
-        !is_split(term) && filter_parts.iter().any(|part| is_defined_as(term, part, source.id))
+        !is_split(term) && filter_parts.iter().any(|part| is_defined_as(term, part, row))
     };
     let mut conditions: Vec<&BoundExpression> = conditions.iter().skip(joined_count).collect();
     while let Some(condition) = conditions.pop() {
@@ -213,7 +211,7 @@ fn coverage_by_expressions(
             if implied.is_some_and(|term| is_same_place(term, expression)) {
                 implied = None;
             } else if let BoundExpressionKind::Column(column) = &expression.kind {
-                if column.row == RowReference::Source(source.id) && !tree.holds(column.field) {
+                if row.has(column) && !tree.holds(column.field) {
                     return Coverage::Rows;
                 }
             } else if is_held(expression) {
@@ -240,18 +238,18 @@ fn parts_behind_from(sources: &[BoundSource]) -> impl Iterator<Item = &BoundExpr
     })
 }
 
-/// Whether a definition is the AND of some conditions, each on the right of those before it. `sqlite3ProcessJoin` in
-/// `select.c` puts each ON behind WHERE so.
-fn is_and_of(mut definition: &BoundExpression, conditions: &[BoundExpression], source: SourceId) -> bool {
+/// Whether a definition is the AND of some conditions for the row of a source, each on the right of those before it.
+/// `sqlite3ProcessJoin` in `select.c` puts each ON behind WHERE so.
+fn is_and_of(mut definition: &BoundExpression, conditions: &[BoundExpression], row: SourceRow<'_>) -> bool {
     let Some((first, others)) = conditions.split_first() else { return false };
     for condition in others.iter().rev() {
         let Some([left, right]) = sides_of(definition, BinaryOperator::And) else { return false };
-        if !is_defined_as(condition, right, source) {
+        if !is_defined_as(condition, right, row) {
             return false;
         }
         definition = left;
     }
-    is_defined_as(first, definition, source)
+    is_defined_as(first, definition, row)
 }
 
 /// The filter of a partial index where each row of the source fulfills it. Beside an outer join a row without a match
@@ -260,8 +258,7 @@ pub(crate) fn applied_filter<'q>(tree: &SearchedTree<'q>, source: &TableSource<'
     tree.filter.filter(|_| !source.finds_matches_alone())
 }
 
-/// Whether the entries hold each column that an expression reads. `sqlite3ExprCoveredByIndex` in `expr.c`.
-pub(crate) fn is_covered(expression: &BoundExpression, tree: &SearchedTree<'_>, source: &TableSource<'_>) -> bool {
-    let mut columns = columns_of(expression).filter(|column| column.row == RowReference::Source(source.id));
-    columns.all(|column| tree.holds(column.field))
+/// Whether the entries hold each column of a row that an expression reads. `sqlite3ExprCoveredByIndex` in `expr.c`.
+pub(crate) fn is_covered(expression: &BoundExpression, tree: &SearchedTree<'_>, row: SourceRow<'_>) -> bool {
+    columns_of(expression).filter(|column| row.has(column)).all(|column| tree.holds(column.field))
 }

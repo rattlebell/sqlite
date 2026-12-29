@@ -43,7 +43,8 @@ const hasWindow = (statement) => /\bOVER\b/u.test(statement);
 // "Two faults in a query with windows".
 const isFaultOfWindows = (message) => isMisusedAggregate(message) || message.startsWith('HAVING clause on a');
 
-const isFaultOfChange = (message) => isMisusedAggregate(message) || /^\d+ columns assigned 1 values$/u.test(message);
+const isFaultOfChange = (message) =>
+  isMisusedAggregate(message) || message === 'row value misused' || /^\d+ columns assigned 1 values$/u.test(message);
 
 // The common tables of the random statements alone have such names. Within a view the database stands in front.
 const isMissedCommonTable = (message) => /^no such table: (?:main\.)?\w*c\d+$/u.test(message);
@@ -54,8 +55,9 @@ const isMissedCommonTable = (message) => /^no such table: (?:main\.)?\w*c\d+$/u.
 // writes the program, which it does in the order of its plan. And where a statement has another fault beside too many
 // sources, either side can report the one or the other, as the README of sqlite_schema says under "Of two faults in one
 // statement". So it says there of a common table that sqlite3 misses behind a fault in a recursion.
-// A change with several queries can have a misused aggregate beside one of these faults too. And behind any fault in a
-// query that gives several values to SET, sqlite3 says that it gives only one.
+// A change with several queries can have a misused aggregate beside one of these faults too. Behind any fault in a
+// query that gives several values to SET, sqlite3 says that it gives only one. And it writes a constant row value
+// last, so that it reports a misuse of one in RETURNING rather than a fault in ON CONFLICT.
 const adaptFailureOf = (statement) => (sqliteFailure, packageFailure) =>
 {
   if (sqliteFailure.stage !== 'preparing' || packageFailure?.stage !== 'preparing')
@@ -99,9 +101,9 @@ const isAggregateMissedInCompound = (statement, { packageAnswer, differences: [d
     hasWindow(statement) && /\b(?:UNION|INTERSECT|EXCEPT)\b/u.test(statement);
 };
 
-// sqlite3 leaves out the ORDER BY of a query behind FROM that nobody sees before it looks for such a fault in it. The
-// README of the planner tells of it under "A fault in an order that nobody sees". The order can stand in a view, so this
-// goes by the message alone.
+// sqlite3 leaves out what nobody sees of a query behind FROM before it looks for such a fault in it. The README of the
+// planner tells of it under "A fault in an order or a result that nobody sees". That can stand in a view, so this goes
+// by the message alone.
 const isUnseenFault = ({ isTaken, packageAnswer: { failure } }) =>
   isTaken && failure?.stage === 'preparing' && isOfUnneededValue(failure.message);
 
