@@ -121,13 +121,15 @@ export const buildRunQuestion = (statement) =>
   };
 };
 
-const heardAccessPattern = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
+const heardAccessPattern = /^authorizer: (?<access>.*?) -> (?:OK|IGNORE|DENY)\n/gmsu;
 
-// The same question, whose value has accesses too: what the authorizer of the shell hears of until it is answered.
-export const addAccesses = ({ command, parseAnswer }) =>
+// The same question, whose value has accesses too: what the authorizer of the shell hears of until it is answered. It
+// allows every access but ignored, the one that it ignores, and denied, the one that it denies.
+export const addAccesses = ({ command, parseAnswer }, { ignored = '', denied = '' } = {}) =>
 {
   return {
-    command: `.auth on\n${command}\n.auth off`,
+    // Without these two the shell keeps what the .auth before named.
+    command: `.auth on --ignore "${ignored}" --deny "${denied}"\n${command}\n.auth off`,
     // An error stands before or behind these lines.
     parseAnswer: (answer) => ({
       ...parseAnswer(answer.replaceAll(heardAccessPattern, '')),

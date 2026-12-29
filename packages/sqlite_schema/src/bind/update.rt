@@ -18,6 +18,7 @@ use crate::bind::foreign_key::KeyChange;
 use crate::bind::from::{ExpandedSource, ExpandedSourceKind};
 use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested};
 use crate::bind::target::{ChangeEvent, Target};
+use crate::bind::trigger::REPLACED;
 use crate::binder::{Binder, Cause, Scope};
 use crate::bound::change::{
     AssignedValue, BoundAssignment, BoundJoinedRows, BoundUpdate, BoundViewRows, ChangedColumns, RowEffects,
@@ -122,7 +123,7 @@ impl<'a> Binder<'a> {
                         // `sqlite3Update` in `update.c` does not ask whether `updateFromSelect` had a fault. It goes on
                         // to `sqlite3GenerateConstraintChecks` in `insert.c` and to `sqlite3FkCheck` in `fkey.c`, and a
                         // fault of these takes the place of the one before.
-                        self.bind_changed(&target, kept_fields(&assigned).flatten(), conflict, returning)?;
+                        self.bind_changed(&target, &names, kept_fields(&assigned).flatten(), conflict, returning)?;
                         return Err(*fault);
                     }
                 }
@@ -182,7 +183,10 @@ impl<'a> Binder<'a> {
         }
         let height = self.clause_height(assignment.value)?;
         let value = *self.within_height(height, |binder| binder.bind_row(assignment.value))?;
-        let (columns, values) = (assignment.columns.len(), value.value_count());
+        // `sqlite3CodeSubselect` in `expr.c` makes an error of a query that is ignored, which counts as one value.
+        let is_ignored_query =
+            matches!(value.kind, BoundExpressionKind::Subquery(_)) && self.queries.is_last_query_ignored;
+        let (columns, values) = (assignment.columns.len(), if is_ignored_query { 1 } else { value.value_count() });
         if columns != values {
             self.note_late_fault(ParseErrorKind::AssignmentSizeMismatch { columns, values }.into());
         }
@@ -210,53 +214,59 @@ impl<'a> Binder<'a> {
         Ok(AssignedField { field: place.field, permission })
     }
 
-    /// What an UPDATE changes that assigns these fields. `table` is `None` for a view and for a virtual table.
-    /// `bind_changed` has the foreign keys with it.
+    /// What an UPDATE changes that names these columns and assigns these fields, which are those that the authorizer
+    /// leaves of them. `bind_changed` has the foreign keys with it.
     pub(crate) fn changed_columns(
         &mut self,
-        database: DatabaseId,
-        table: Option<&'a Arc<Table>>,
+        target: &Target<'a>,
+        names: &[&Text],
         fields: impl IntoIterator<Item = RowField>,
     ) -> Result<ChangedColumns, SchemaError> {
         let mut columns = BTreeSet::new();
         let mut has_rowid = false;
         for field in fields {
             match field {
-                RowField::Rowid => {
-                    has_rowid = true;
-                    columns.extend(table.and_then(|table| table.rowid_alias()));
-                }
+                RowField::Rowid => has_rowid = true,
                 RowField::Column(column) => {
                     columns.insert(column);
                 }
             }
         }
-        let Some(table) = table else {
-            return Ok(ChangedColumns::new(None, columns, has_rowid));
+        let Some(table) = target.table() else {
+            return Ok(ChangedColumns::new(columns, has_rowid, false));
         };
-        self.add_generated(database, table, &mut columns, has_rowid)?;
-        let changed = ChangedColumns::new(Some(table), columns, has_rowid);
-        let rewrites_for_keys = self.rewrites_for_keys(database, table, &changed);
+        let named: BTreeSet<ColumnIndex> =
+            names.iter().filter_map(|name| target.find_written(name)).filter_map(|place| place.column).collect();
+        // An ignored change of the rowid takes back `chngRowid` alone, and leaves the column in `aXRef`. One of a key
+        // without a rowid takes the column out of `aXRef`, and leaves `chngPk`.
+        columns.extend(table.rowid_alias().filter(|alias| has_rowid || named.contains(alias)));
+        let is_named = |field: &RowField| matches!(field, RowField::Column(column) if named.contains(column));
+        let names_key = table.key_fields().iter().any(is_named);
+        self.add_generated(target.database, table, &mut columns, has_rowid)?;
+        let changed = ChangedColumns::new(columns, has_rowid, names_key);
+        let rewrites_for_keys = self.rewrites_for_keys(target.database, table, &changed);
         Ok(changed.with_key_rewrites(rewrites_for_keys))
     }
 
-    /// What an UPDATE changes that assigns these fields, with the foreign keys that this can break, and with those of
-    /// the rows that a constraint of `REPLACE` takes away, or `None` where it takes none. It ends with the first fault
-    /// of `table.*` in RETURNING, of a foreign key that cannot be bound, and of what SQLite finds as it writes the
-    /// statement, such as in the DEFAULT that takes the place of a NULL.
+    /// What an UPDATE changes that names these columns and assigns these fields, with the foreign keys that this can
+    /// break, and with those of the rows that a constraint of `REPLACE` takes away, or `None` where it takes none. It
+    /// ends with the first fault of `table.*` in RETURNING, of a foreign key that cannot be bound, and of what SQLite
+    /// finds as it writes the statement, such as in the DEFAULT that takes the place of a NULL.
     fn bind_changed(
         &mut self,
         target: &Target<'a>,
+        names: &[&Text],
         fields: impl IntoIterator<Item = RowField>,
         conflict: Option<ConflictAction>,
         returning: &[ResultColumn],
     ) -> Result<(ChangedColumns, RowEffects, Option<RowEffects>), SchemaError> {
-        let changed = self.changed_columns(target.database, target.table(), fields)?;
+        let changed = self.changed_columns(target, names, fields)?;
         self.refuse_returned_star(returning)?;
-        let effects = self.affected_keys(target, KeyChange::Update(&changed))?;
+        let effects = self.affected_keys(target, KeyChange::Update(&changed), self.has_late_fault())?;
         self.require_replaced_nulls(target, conflict, |column| changed.has(column));
         let replaces = self.replaces_on_update(target, &changed, conflict)?;
-        let replaced = if replaces { Some(self.replaced_keys(target)?) } else { None };
+        let replaced =
+            if replaces { Some(self.affected_keys(target, REPLACED, self.has_late_fault())?) } else { None };
         self.end_late_faults()?;
         Ok((changed, effects, replaced))
     }
@@ -333,26 +343,30 @@ impl<'a> Binder<'a> {
             // SQLite returns before it counts.
             Permission::Ignored => 0,
         };
+        // SQLite writes nothing of a query that is ignored, and so asks for nothing there but the names and finds no
+        // late fault in it.
+        let has_program = permission == Permission::Granted;
         let (joined, late_fault) = self.bind_apart(|binder| {
-            binder.with_expansion(
-                |binder| {
-                    binder.expand_joined_rows(target, from, filter, result_count)?;
-                    binder.expand_inner_queries(|found| {
-                        let mut values = computed.iter().map(|assignment| assignment.written.value);
-                        values.try_for_each(|value| walk_expression(value, found))?;
-                        walk_optional(filter, found)
-                    })
-                },
-                |binder| {
-                    let query = binder.expand_joined_rows(target, from, filter, result_count)?;
-                    binder.bind_joined_query(target, &query, computed)
-                },
-            )
+            binder.writing_program(has_program, |binder| {
+                binder.with_expansion(
+                    |binder| {
+                        binder.expand_joined_rows(target, from, filter, result_count)?;
+                        binder.expand_inner_queries(|found| {
+                            let mut values = computed.iter().map(|assignment| assignment.written.value);
+                            values.try_for_each(|value| walk_expression(value, found))?;
+                            walk_optional(filter, found)
+                        })
+                    },
+                    |binder| {
+                        let query = binder.expand_joined_rows(target, from, filter, result_count)?;
+                        binder.bind_joined_query(target, &query, computed)
+                    },
+                )
+            })
         });
         let (assignments, filter, rows) = joined?;
         if permission == Permission::Ignored {
-            // SQLite writes nothing of the query, and so finds no late fault in it. An aggregate would give a row where
-            // the condition keeps none, so no value may hold one.
+            // An aggregate would give a row where the condition keeps none, so no value may hold one.
             let literal = |value| BoundExpression::plain(BoundExpressionKind::Literal(value));
             let assignments = fields_of(&assignments).map(|field| BoundAssignment {
                 columns: vec![Some(field)],
@@ -445,7 +459,7 @@ impl<'a> Binder<'a> {
         let UpdateParts { target, names, assignments, view_rows, from, filter, conflict, returning } = parts;
         let named_columns = from.is_none().then(|| self.take_named_columns(target.id));
         let (changed, mut effects, mut replaced) =
-            self.bind_changed(target, fields_of(&assignments), conflict, returning)?;
+            self.bind_changed(target, names, fields_of(&assignments), conflict, returning)?;
 
         self.request_triggers(target, target.triggers_for(ChangeEvent::Update(names)), conflict, &mut effects)?;
         if let Some(replaced) = &mut replaced {
@@ -589,7 +603,7 @@ pub(crate) fn assignments_to_each(
 }
 
 /// The fields that assignments give a value.
-fn fields_of(assignments: &[BoundAssignment]) -> impl Iterator<Item = RowField> {
+pub(crate) fn fields_of(assignments: &[BoundAssignment]) -> impl Iterator<Item = RowField> {
     assignments.iter().flat_map(|assignment| &assignment.columns).filter_map(|column| *column)
 }
 

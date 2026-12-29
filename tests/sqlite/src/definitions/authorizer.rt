@@ -4,14 +4,12 @@
 use std::sync::{Arc, Mutex};
 
 use rattlebell__sqlite::{
-    Access, Action, Authorization, Connection, ErrorKind, MemoryVfs, TransactionMode, TransactionOperation,
-    TransactionOptions, Vfs,
+    Access, Action, Authorization, ErrorKind, MemoryVfs, TransactionMode, TransactionOperation, TransactionOptions,
+    Vfs,
 };
-use rattlebell__sqlite_schema::Authorizer;
-use sqlite_schema_tests::support::TestAuthorizer;
 
 use super::ledger::Ledger;
-use crate::support::{connect, connect_to, failure, hardened_settings, message, open_on, rows};
+use crate::support::{connect, connect_to, failure, hardened_settings, hear, message, open_on, rows};
 
 const SHOP: &str = "CREATE TABLE t(a, b DEFAULT (abs(-1))); CREATE TABLE log(a); \
     CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END";
@@ -20,6 +18,12 @@ pub fn run() {
     each_access_is_heard_in_the_order_of_sqlite();
     an_answer_refuses_or_leaves_out();
     a_key_with_a_hidden_column_finds_no_row();
+    an_ignored_primary_key_counts_for_its_keys();
+    an_ignored_key_without_rowid_moves_the_row();
+    an_ignored_change_of_an_upsert_leaves_its_row_alone();
+    an_ignored_query_gives_one_value();
+    an_ignored_query_ends_its_insert();
+    a_fault_of_an_insert_asks_for_the_parents_of_its_row();
     a_statement_is_heard_once_per_preparation();
     the_first_statement_over_a_file_is_heard_once();
     a_table_that_is_connected_first_is_heard_once();
@@ -32,14 +36,6 @@ pub fn run() {
     the_check_of_a_file_is_not_heard();
     nobody_is_asked_any_more();
     a_closure_can_keep_a_count();
-}
-
-/// Has every access allowed but those that get one of these answers, and written down.
-pub fn hear(connection: &Connection, answers: &[(&'static str, Authorization)]) -> Arc<TestAuthorizer> {
-    let authorizer = TestAuthorizer::new(answers);
-    let asked = Arc::clone(&authorizer);
-    connection.set_authorizer(Some(Box::new(move |access| asked.authorize(access)))).unwrap();
-    authorizer
 }
 
 fn each_access_is_heard_in_the_order_of_sqlite() {
@@ -145,6 +141,261 @@ fn a_key_with_a_hidden_column_finds_no_row() {
             assert_eq!(rows(&connection, "SELECT a, b FROM child"), ["1|1"], "{statement} {action}");
         }
     }
+}
+
+/// The row keeps its INTEGER PRIMARY KEY then, but the foreign keys over that are looked at as for a new one. By a name
+/// that is the rowid alone nothing is.
+fn an_ignored_primary_key_counts_for_its_keys() {
+    let ignored = [
+        ("UPDATE 't' 'id' 'main' NULL", Authorization::Ignore),
+        ("UPDATE 't' 'ROWID' 'main' NULL", Authorization::Ignore),
+    ];
+    let changes = [
+        "UPDATE t SET id = 5",
+        "UPDATE t SET id = 5, rowid = 6",
+        "UPDATE t SET id = 5 FROM (SELECT 1)",
+        "INSERT INTO t VALUES(1, 2) ON CONFLICT(id) DO UPDATE SET id = 5",
+    ];
+    for (tables, code, text) in [
+        (
+            "CREATE TABLE t(id INTEGER PRIMARY KEY REFERENCES other, b); CREATE TABLE other(a PRIMARY KEY)",
+            787,
+            "FOREIGN KEY constraint failed",
+        ),
+        ("CREATE TABLE t(id INTEGER PRIMARY KEY REFERENCES other, b)", 1, "no such table: main.other"),
+        (
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, b); CREATE TABLE other(a, c, FOREIGN KEY(a, c) REFERENCES t)",
+            1,
+            "foreign key mismatch - \"other\" referencing \"t\"",
+        ),
+    ] {
+        let connection = connect_to(&format!("{tables}; INSERT INTO t VALUES(1, 1); PRAGMA foreign_keys = ON"));
+        hear(&connection, &ignored);
+        for change in changes {
+            assert_eq!(message(&connection, change), (code, String::from(text)), "{change} over {tables}");
+        }
+        connection.execute("UPDATE t SET rowid = 5", ()).unwrap();
+        assert_eq!(rows(&connection, "SELECT id, b FROM t"), ["1|1"], "{tables}");
+    }
+
+    // A whole key holds, and what it does finds the same key as before.
+    for action in ["", "ON UPDATE CASCADE", "ON UPDATE RESTRICT", "ON UPDATE SET NULL"] {
+        let connection = connect_to(&format!(
+            "PRAGMA foreign_keys = ON; CREATE TABLE t(id INTEGER PRIMARY KEY, b); INSERT INTO t VALUES(1, 1); \
+                CREATE TABLE other(a REFERENCES t {action}); INSERT INTO other VALUES(1)"
+        ));
+        hear(&connection, &ignored);
+        for change in changes {
+            connection.execute(change, ()).unwrap();
+            assert_eq!(rows(&connection, "SELECT id, a FROM t, other"), ["1|1"], "{change} {action}");
+        }
+    }
+}
+
+/// The row keeps its key then, but every entry of it counts as written again, so that a constraint of REPLACE looks at
+/// the foreign keys of a row that it could remove.
+fn an_ignored_key_without_rowid_moves_the_row() {
+    let ignored = [("UPDATE 't' 'id' 'main' NULL", Authorization::Ignore)];
+    let mismatch = "foreign key mismatch - \"other\" referencing \"t\"";
+    for (constraint, change, is_taken) in [
+        ("UNIQUE", "UPDATE OR REPLACE t SET id = 3", false),
+        ("UNIQUE", "UPDATE OR REPLACE t SET id = 3 FROM (SELECT 1)", false),
+        ("UNIQUE ON CONFLICT REPLACE", "UPDATE t SET id = 3", false),
+        ("UNIQUE", "UPDATE t SET id = 3", true),
+    ] {
+        let connection = connect_to(&format!(
+            "CREATE TABLE t(id PRIMARY KEY, b {constraint}) WITHOUT ROWID; INSERT INTO t VALUES(1, 1); \
+                CREATE TABLE other(a, b, FOREIGN KEY(a, b) REFERENCES t); PRAGMA foreign_keys = ON"
+        ));
+        hear(&connection, &ignored);
+        if is_taken {
+            connection.execute(change, ()).unwrap();
+        } else {
+            assert_eq!(message(&connection, change), (1, String::from(mismatch)), "{change} over {constraint}");
+        }
+        assert_eq!(rows(&connection, "SELECT id, b FROM t"), ["1|1"], "{change} over {constraint}");
+    }
+
+    for (change, left) in [
+        ("UPDATE t SET id = 3, b = 4 WHERE id = 1", &["1|4", "2|2"][..]),
+        ("UPDATE OR REPLACE t SET id = 2 WHERE id = 1", &["1|1", "2|2"]),
+        ("UPDATE OR REPLACE t SET id = 3, b = 2 WHERE id = 1", &["1|2"]),
+    ] {
+        let connection = connect_to(
+            "CREATE TABLE t(id PRIMARY KEY, b UNIQUE) WITHOUT ROWID; INSERT INTO t VALUES(1, 1), (2, 2); \
+                PRAGMA foreign_keys = ON",
+        );
+        hear(&connection, &ignored);
+        connection.execute(change, ()).unwrap();
+        assert_eq!(rows(&connection, "SELECT id, b FROM t ORDER BY id"), left, "{change}");
+    }
+}
+
+/// A row that is inserted alone looks at no key that points to its table. Whether it is alone depends on what the
+/// authorizer leaves of the update of its ON CONFLICT, and on how far that comes before a fault.
+fn an_ignored_change_of_an_upsert_leaves_its_row_alone() {
+    let with_rowid = "CREATE TABLE t(id INTEGER PRIMARY KEY, b UNIQUE REFERENCES other, c UNIQUE); \
+        CREATE TABLE other(a PRIMARY KEY)";
+    let without_rowid = "CREATE TABLE t(id PRIMARY KEY, b UNIQUE, c) WITHOUT ROWID";
+    let open = |tables: &str| {
+        connect_to(&format!(
+            "{tables}; CREATE TABLE child(x, y, FOREIGN KEY(x, y) REFERENCES t); PRAGMA foreign_keys = ON"
+        ))
+    };
+    let mismatch = "foreign key mismatch - \"child\" referencing \"t\"";
+    let missing = "no such column: nosuch";
+    for (tables, column, assignment) in [
+        (with_rowid, "b", "b = 5"),
+        (with_rowid, "ROWID", "rowid = 5"),
+        (without_rowid, "id", "id = 5"),
+    ] {
+        let connection = open(tables);
+        let change = format!("INSERT INTO t VALUES(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET {assignment}");
+        assert_eq!(message(&connection, &change), (1, String::from(mismatch)), "{change}");
+        hear(&connection, &[(&format!("UPDATE 't' '{column}' 'main' NULL"), Authorization::Ignore)]);
+        connection.execute(&change, ()).unwrap();
+        assert_eq!(rows(&connection, "SELECT id, b, c FROM t"), ["1|NULL|2"], "{change}");
+    }
+
+    let connection = open(with_rowid);
+    for (change, text) in [
+        ("(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET id = 5, nosuch = 6", missing),
+        ("(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET id = nosuch", missing),
+        ("(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET c = 5 WHERE nosuch", missing),
+        ("(1, NULL, 2) ON CONFLICT(b) DO UPDATE SET c = nosuch ON CONFLICT(c) DO UPDATE SET id = 5", missing),
+        // Here the update counts by the time of the fault.
+        ("(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET id = 5 WHERE nosuch", mismatch),
+        ("(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET (id, b) = (SELECT 1, 2, 3)", mismatch),
+        ("(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET id = 5 ON CONFLICT(b) DO UPDATE SET c = nosuch", mismatch),
+        // SQLite writes the clause for the rowid first.
+        ("(1, NULL, 2) ON CONFLICT(b) DO UPDATE SET c = nosuch ON CONFLICT(id) DO UPDATE SET id = 5", mismatch),
+        ("(1, NULL, 2), (2, NULL, 3) ON CONFLICT(id) DO UPDATE SET c = nosuch", mismatch),
+    ] {
+        let change = format!("INSERT INTO t VALUES{change}");
+        assert_eq!(message(&connection, &change), (1, String::from(text)), "{change}");
+    }
+
+    // The programs that the row sets off are written before the clause, and the keys of the row behind it.
+    connection.run_script("CREATE TRIGGER r BEFORE INSERT ON t BEGIN SELECT gone FROM t; END").unwrap();
+    let change = "INSERT INTO t VALUES(1, NULL, 2) ON CONFLICT(id) DO UPDATE SET c = nosuch";
+    assert_eq!(message(&connection, change), (1, String::from(mismatch)));
+    connection.run_script("DROP TABLE child").unwrap();
+    assert_eq!(message(&connection, change), (1, String::from("no such column: gone")));
+
+    // A fault in a program behind the clause does not count.
+    connection
+        .run_script("DROP TRIGGER r; CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT gone FROM t; END")
+        .unwrap();
+    assert_eq!(message(&connection, change), (1, String::from(missing)));
+}
+
+/// For SQLite it has one value then, whatever its columns are.
+fn an_ignored_query_gives_one_value() {
+    let connection = connect_to(
+        "CREATE TABLE t(a, b, c); INSERT INTO t VALUES(1, 2, 3); CREATE TABLE u(x, y); INSERT INTO u VALUES(5, 6)",
+    );
+    let ignored = [("SELECT NULL NULL NULL NULL", Authorization::Ignore)];
+    let left = |sql: &str| {
+        connection.set_authorizer(None).unwrap();
+        let left = rows(&connection, sql);
+        hear(&connection, &ignored);
+        left
+    };
+    hear(&connection, &ignored);
+    for change in [
+        "UPDATE t SET (b, c) = (SELECT 5, 6)",
+        "UPDATE t SET (b, c) = (SELECT 5, 6, 7)",
+        "UPDATE t SET (b, c) = (SELECT x, y FROM u)",
+        "UPDATE t SET (b, c) = (SELECT 5, 6 UNION SELECT 7, 8)",
+        "INSERT INTO t(rowid) VALUES(1) ON CONFLICT(rowid) DO UPDATE SET (b, c) = (SELECT 5, 6)",
+    ] {
+        assert_eq!(message(&connection, change), (1, String::from("2 columns assigned 1 values")), "{change}");
+        assert_eq!(left("SELECT * FROM t"), ["1|2|3"], "{change}");
+    }
+    for (change, row) in [
+        ("UPDATE t SET (b, c) = (SELECT 5, 6) FROM u", "1|2|3"),
+        ("UPDATE t SET (b, c) = (SELECT 5, 6), b = 7, c = 8", "1|7|8"),
+        ("UPDATE t SET b = (SELECT 5)", "1|NULL|8"),
+        ("UPDATE t SET (c) = (SELECT 5, 6)", "1|NULL|NULL"),
+    ] {
+        connection.execute(change, ()).unwrap();
+        assert_eq!(left("SELECT * FROM t"), [row], "{change}");
+    }
+}
+
+/// SQLite has begun to write then, and looks at nothing behind the query.
+fn an_ignored_query_ends_its_insert() {
+    let connection = connect_to(
+        "CREATE TABLE t(a, b UNIQUE, c DEFAULT (nosuch())); INSERT INTO t VALUES(1, 2, 3); CREATE TABLE u(a, b, c); \
+            CREATE TABLE child(a REFERENCES t(c), b NOT NULL ON CONFLICT REPLACE DEFAULT (nosuch()) REFERENCES no); \
+            CREATE VIEW v AS SELECT a FROM u; \
+            CREATE TRIGGER i INSTEAD OF INSERT ON v BEGIN INSERT INTO u(b) VALUES(new.a); END; \
+            CREATE TABLE log(a); CREATE TRIGGER r AFTER INSERT ON log BEGIN \
+            INSERT INTO u SELECT 7, 8; INSERT INTO u(a, b) VALUES(new.a, changes()); END; PRAGMA foreign_keys = ON",
+    );
+    let queries = ["SELECT NULL NULL NULL NULL", "SELECT NULL NULL NULL 'r'"];
+    let ignored = queries.map(|query| (query, Authorization::Ignore));
+    for change in [
+        "INSERT INTO t SELECT 1, 2, 3",
+        "INSERT INTO t(rowid, a) SELECT 1, 2 WHERE 1 ON CONFLICT(rowid) DO UPDATE SET (b, c) = (SELECT 5, 6)",
+        "INSERT INTO t(a) SELECT 1 WHERE 1 ON CONFLICT(nosuch) DO UPDATE SET nosuch = 1",
+        "INSERT INTO t(a, b) SELECT 1",
+        "INSERT INTO t(a) SELECT 1 RETURNING nosuch",
+        "REPLACE INTO t SELECT * FROM t",
+        "INSERT INTO child SELECT 1, 2 UNION SELECT 3, 4",
+        "INSERT INTO u SELECT * FROM t",
+        "INSERT INTO u VALUES(1, 2, 3), (4, 5, 6)",
+        "INSERT INTO v SELECT 1",
+    ] {
+        connection.set_authorizer(None).unwrap();
+        connection.execute("UPDATE t SET a = 1", ()).unwrap();
+        assert_eq!(connection.changes(), Ok(1));
+        hear(&connection, &ignored);
+        let insert = connection.prepare(change).unwrap();
+        assert!(!insert.is_read_only(), "{change}");
+        insert.execute(()).unwrap();
+        assert_eq!(connection.changes(), Ok(0), "{change}");
+        connection.set_authorizer(None).unwrap();
+        let left = "SELECT * FROM t UNION ALL SELECT * FROM u UNION ALL SELECT a, b, 0 FROM child";
+        assert_eq!(rows(&connection, left), ["1|2|3"], "{change}");
+    }
+
+    hear(&connection, &ignored);
+    let missing = "table t has no column named nosuch";
+    assert_eq!(message(&connection, "INSERT INTO t(nosuch) SELECT 1"), (1, String::from(missing)));
+    // As a step of a trigger it changes no row either, and the steps behind it run.
+    connection.execute("INSERT INTO log VALUES(9)", ()).unwrap();
+    connection.set_authorizer(None).unwrap();
+    assert_eq!(rows(&connection, "SELECT * FROM u"), ["9|0|NULL"]);
+}
+
+/// SQLite looks for the parents of a row behind a fault too, and no more for its children. The last refusal counts.
+fn a_fault_of_an_insert_asks_for_the_parents_of_its_row() {
+    let connection = connect_to(
+        "CREATE TABLE p(a PRIMARY KEY); CREATE TABLE t(a REFERENCES p, b UNIQUE, c DEFAULT (nosuch())); \
+            CREATE TABLE child(a REFERENCES t(b)); PRAGMA foreign_keys = ON",
+    );
+    let parent = "READ 'p' 'a' 'main' NULL";
+    let child = "READ 'child' 'a' 'main' NULL";
+    let function = "unknown function: nosuch()";
+    let column = "no such column: nosuch";
+    for (change, code, text) in [
+        ("INSERT INTO t(a) VALUES(1)", 1, function),
+        ("INSERT OR REPLACE INTO t(a) VALUES(1)", 1, function),
+        ("INSERT INTO t VALUES(1, 2, ('x' COLLATE nosuch) = 'y')", 257, "no such collation sequence: nosuch"),
+        ("INSERT INTO t VALUES(1, 2, 3) ON CONFLICT(b) DO UPDATE SET c = nosuch", 1, column),
+        ("INSERT INTO t VALUES(1, 2, 3), (4, 5, 6) ON CONFLICT(b) DO UPDATE SET b = 7 WHERE nosuch", 1, column),
+        ("INSERT OR REPLACE INTO t VALUES(1, 2, 3) ON CONFLICT(b) DO UPDATE SET c = nosuch", 1, column),
+    ] {
+        hear(&connection, &[(parent, Authorization::Deny)]);
+        assert_eq!(message(&connection, change), (23, String::from("access to p.a is prohibited")), "{change}");
+        let heard = hear(&connection, &[(child, Authorization::Deny)]);
+        assert_eq!(message(&connection, change), (code, String::from(text)), "{change}");
+        let accesses = heard.take_heard();
+        assert!(accesses.contains(&String::from(parent)) && !accesses.contains(&String::from(child)), "{change}");
+    }
+    let change = "INSERT OR REPLACE INTO t VALUES(NULL, 2, 3)";
+    assert_eq!(message(&connection, change), (23, String::from("access to child.a is prohibited")));
 }
 
 /// A text that runs again is prepared again, as each call of a program that has no statement of its own is one of

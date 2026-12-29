@@ -203,19 +203,24 @@ const bindParameters = async ({ sqlite }, parameters) =>
   await expectAnswer(sqlite, ['.parameter clear', '.parameter init', ...commands].join('\n'), '');
 };
 
-// The answer of a set of commands to a text as it stands there: { rows, failure }, where a row is a text with a word
-// for each value, and failure is null or { stage, start, offset, code, message }: where in the text the statement
+// What the words say that the test program answers to a text it ran: { rows, failure }, where a row is a text with a
+// word for each value, and failure is null or { stage, start, offset, code, message }: where in the text the statement
 // begins that failed, and where in that the fault is, or null.
-export const askPackageForRawAnswer = async ({ packageProgram }, statement, parameters = []) =>
+export const parseRunAnswer = ([, rows, ...failure]) =>
 {
-  const answer = await askForValue(packageProgram, `run ${formatOperands(statement, parameters)}`);
-  const [, rows, ...failure] = answer.split(' ');
-
   return {
     // A row of no values does not exist, so an empty text is none.
     rows: rows.split(';').filter((row) => row !== ''),
     failure: failure.length === 0 ? null : parsePackageFailure(failure),
   };
+};
+
+// The answer of a set of commands to a text as it stands there, as parseRunAnswer gives it.
+export const askPackageForRawAnswer = async ({ packageProgram }, statement, parameters = []) =>
+{
+  const answer = await askForValue(packageProgram, `run ${formatOperands(statement, parameters)}`);
+
+  return parseRunAnswer(answer.split(' '));
 };
 
 // The same answer as askSqlite gives that of sqlite3.
@@ -253,9 +258,9 @@ const askPackageForPlan = async ({ packageProgram }, statement, parameters) =>
 export const askForMissingPart = async ({ packageProgram }, statement) =>
 {
   const answer = await askForValue(packageProgram, `plan ${statementToHex(statement)}`);
-  const [stage, , , , message] = answer.split(' ');
+  const words = answer.split(' ');
 
-  return stage === 'unsupported' ? decodeHex(message) : '';
+  return words[0] === 'unsupported' ? parsePackageFailure(words).message : '';
 };
 
 // Whether sqlite3 has a transaction open.
