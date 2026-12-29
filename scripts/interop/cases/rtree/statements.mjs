@@ -23,6 +23,9 @@ const damages = [
   ['null_root', 'UPDATE null_root_node SET data = NULL'],
   ['other_node', 'DROP TABLE other_node_node; CREATE TABLE other_node_node(nodeno INTEGER PRIMARY KEY, bytes)'],
   ['other_rowid', 'DROP TABLE other_rowid_rowid; CREATE TABLE other_rowid_rowid(rowid INTEGER PRIMARY KEY, node)'],
+  ['wide_node', 'ALTER TABLE wide_node_node ADD COLUMN more'],
+  ['wide_rowid', 'ALTER TABLE wide_rowid_rowid ADD COLUMN more'],
+  ['wide_parent', 'ALTER TABLE wide_parent_parent ADD COLUMN more'],
   ['deep_root', "UPDATE deep_root_node SET data = CAST(x'ffff' || substr(data, 3) AS BLOB)"],
   ['many_cells', "UPDATE many_cells_node SET data = CAST(x'0000ffff' || substr(data, 5) AS BLOB)"],
 ];
@@ -232,6 +235,26 @@ const topics = [
     ]),
   },
   {
+    name: 'a column too many beside the auxiliary ones',
+    options: { writesShadowTables: true },
+    statements: [
+      'SELECT * FROM r WHERE id < 5',
+      "SELECT rtreecheck('r')",
+      'PRAGMA integrity_check',
+      "INSERT INTO r VALUES (1000, 1, 2, 'new')",
+      'UPDATE r SET a = 0 WHERE id = 3',
+      'SELECT * FROM r WHERE a < 2',
+      'SELECT * FROM r_rowid',
+      'DROP TABLE r',
+      NAMES,
+    ],
+    setup: [
+      'CREATE VIRTUAL TABLE r USING rtree(id, a, b, +c)',
+      `INSERT INTO r VALUES ${buildBoxes(60)}`,
+      'ALTER TABLE r_rowid ADD COLUMN more',
+    ],
+  },
+  {
     name: 'functions over the nodes',
     statements: withoutPlans([
       'SELECT nodeno, rtreedepth(data), rtreenode(1, data) FROM r_node',
@@ -249,6 +272,12 @@ const topics = [
       "SELECT rtreecheck('nothing', 'r')",
       "SELECT rtreecheck('nothing')",
       'SELECT rtreecheck(NULL)',
+      "SELECT rtreecheck('p')",
+      // Tables with the names of a tree alone, of which two lack the key of theirs.
+      "CREATE TABLE p_node(nodeno INTEGER PRIMARY KEY, data); INSERT INTO p_node VALUES (1, x'00000000')",
+      'CREATE TABLE p_rowid(k PRIMARY KEY, nodeno) WITHOUT ROWID; CREATE TABLE p_parent(x)',
+      "SELECT rtreecheck('p')",
+      'INSERT INTO p_rowid VALUES (1, 2); INSERT INTO p_parent VALUES (3), (4)',
       "SELECT rtreecheck('p')",
     ]),
     setup: [

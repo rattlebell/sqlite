@@ -2,6 +2,19 @@
 
 What changed for a user of `rattlebell__sqlite_rtree` in each release, the newest first.
 
+## 0.1.1
+
+### Fixes
+
+- check and write the shadow tables as SQLite does (#118)
+  - `rtreecheck` counts the rows of `_rowid` and `_parent` by `count(*)`. It failed where one of the two has no key
+    column, and tells now what is wrong with the tree.
+  - `PRAGMA integrity_check` takes the dimensions of a table from the columns of `_rowid`, as `rtreecheck` does. A table
+    whose `_rowid` has a column too many was sound for it.
+  - A table without auxiliary columns is refused as it is connected where a shadow table has a column too many. One with
+    auxiliary columns is refused for `_node` and `_parent` only, where SQLite connects it and leaves the rows of
+    `_parent` out.
+
 ## 0.1.0
 
 ### Features

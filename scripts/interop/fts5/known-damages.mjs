@@ -363,4 +363,14 @@ export const knownDamages = [
     )],
     statements: ["SELECT rowid FROM t WHERE t MATCH '{a d} : apple'"],
   },
+  // From here on the databases are of this repository, since no test of SQLite has them.
+  {
+    name: 'a table of sizes without its key',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable(), ...insertTexts('one two', 'one')],
+    damages: [[], ["INSERT INTO t_docsize VALUES(1, x'00')"]].map((rows) => [
+      'DELETE FROM t', 'DROP TABLE t_docsize', 'CREATE TABLE t_docsize(k, sz)', ...rows,
+    ]),
+  },
 ];

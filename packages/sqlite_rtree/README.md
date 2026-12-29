@@ -120,11 +120,14 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
   with `Several cells of the tree lead to the same nodes`, where SQLite goes on for longer than anybody waits.
 - `rtreecheck` says of a node that is NULL or empty that it is `too small (0 bytes)`, and SQLite that it is out of
   memory. Where the table cannot be read at all, it fails with the extended code of that.
-- A table whose shadow table is missing or lacks a column is refused as it is connected. SQLite connects one that has
-  auxiliary columns, and fails later. A `sqlite_stat1` without the columns of ANALYZE counts as none here, and keeps
-  SQLite from connecting the table.
+- A table whose shadow table is missing or lacks a column is refused as it is connected, and so is one whose `_node` or
+  `_parent` has a column too many. SQLite connects one that has auxiliary columns, and fails later, or leaves the rows
+  of `_parent` out without a word. A `sqlite_stat1` without the columns of ANALYZE counts as none here, and keeps SQLite
+  from connecting the table.
 - No statement of the module takes a shadow table that is a virtual table itself, whatever the settings of the
-  connection say.
+  connection say, so a file cannot have it run another module. SQLite refuses to connect an R-tree with such a shadow
+  table too. Its `rtreecheck` reads the rows of the shadow table and counts them all the same, and where the connection
+  had the R-tree open before, a DROP and a RENAME of the R-tree take the shadow table along.
 - A node of more than 65,472 bytes is refused, which is the size for the largest page. The module makes no larger one.
 - `CREATE VIRTUAL TABLE` reads every argument before it looks at what they say, so a syntax error goes before another
   fault further ahead, such as a name that comes twice.
