@@ -1,4 +1,4 @@
-import { createCommandWriter } from '../../fts5/commands.mjs';
+import { createCommandWriter, putVirtualTable } from '../../fts5/commands.mjs';
 import { compareSearches } from '../../fts5/sessions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
@@ -21,6 +21,24 @@ const plainTable = ['CREATE VIRTUAL TABLE ft USING fts5(a, b, c)', `INSERT INTO 
 
 // A pattern above the limit of SQLite, which fails with the first row that it is held against.
 const failingPattern = `a LIKE '${'x'.repeat(50001)}'`;
+
+// The same rows in a table that stands last in the schema.
+const makeLast = (table) => [
+  ...[`ALTER TABLE ${table} RENAME TO aside`, `CREATE TABLE ${table}(id INTEGER PRIMARY KEY, block BLOB)`],
+  ...[`INSERT INTO ${table} SELECT * FROM aside`, 'DROP TABLE aside'],
+];
+
+// Tables that get the part of their name before the underscore, which gives a shadow table the name that they had.
+const shortenedTables = [
+  { table: 'a_content', damage: putVirtualTable('a_content_content', 'fts5(k, v)') },
+  { table: 'b_docsize', columns: "x, content=''", damage: putVirtualTable('b_docsize_docsize', 'fts5(k, v)') },
+  { table: 'c_idx', damage: putVirtualTable('c_idx_idx', 'fts5(k, v)') },
+  { table: 'd_data', damage: putVirtualTable('d_data_data', 'fts5(k, v)') },
+  { table: 'e_config', damage: putVirtualTable('e_config_config', 'fts5(k, v)') },
+  ...['f_idx', 'g_content', 'h_data'].map((table) => ({ table: table })),
+  { table: 'i_idx', damage: makeLast('i_idx_data') },
+  { table: 'j_content_content', damage: putVirtualTable('j_content_content_content', 'fts5(k, v)') },
+];
 
 const topics = [
   {
@@ -49,6 +67,18 @@ const topics = [
       'SELECT name FROM sqlite_schema ORDER BY name',
     ],
     tables: ['ft'],
+  },
+  {
+    name: 'names that a rename frees for the shadow tables',
+    writesShadowTables: true,
+    setup: shortenedTables.flatMap(({ table, columns = 'x', damage = [] }) => [
+      `CREATE VIRTUAL TABLE ${table} USING fts5(${columns})`, ...damage,
+    ]),
+    statements: shortenedTables.flatMap(({ table }) => [
+      `ALTER TABLE ${table} RENAME TO ${table.slice(0, 1)}`,
+      `SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name GLOB '${table.slice(0, 1)}*'`,
+    ]),
+    tables: [],
   },
   {
     name: 'special commands and settings',
@@ -439,6 +469,8 @@ export const fts5StatementCases = createTopicCases({
   subject: 'fts5',
   firstSeed: 93000,
   topics: topics,
-  check: (bench, { tables, statements, setup }, { encoding }) =>
-    compareSearches(bench, { encoding: encoding, tables: tables, statements: statements, setup: setup }),
+  check: (bench, { tables, statements, setup, writesShadowTables }, { encoding }) =>
+    compareSearches(bench, {
+      encoding: encoding, tables: tables, statements: statements, setup: setup, writesShadowTables: writesShadowTables,
+    }),
 });

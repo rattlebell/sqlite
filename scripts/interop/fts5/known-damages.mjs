@@ -1,5 +1,5 @@
 import { buildNumbers } from '../planner/sql-parts.mjs';
-import { createCommandWriter } from './commands.mjs';
+import { createCommandWriter, putVirtualTable } from './commands.mjs';
 
 // Damaged databases after those that SQL writes in fts5corrupt*.test in the sources of SQLite, some of them smaller
 // than there. The dumps of whole files and the random bytes of these tests are not here. A database has a table t that
@@ -87,6 +87,19 @@ const writeIndexLevels = (count) => `INSERT INTO t_data(id, block)
 const structureWith = (hex) => writeBlock(`x'${hex}'`, 'id = 10');
 
 const longWord = `printf('%.*c', 104, 'a')`;
+
+const putVirtualTables = (...shadowTables) => shadowTables.flatMap((name) =>
+  ['fts5(x)', 'fts5(k, v)'].map((module) => putVirtualTable(`t_${name}`, module)));
+
+const virtualIndex = putVirtualTable('t_idx', 'fts5(x)');
+const virtualIndexBelow = [...virtualIndex, ...putVirtualTable('t_idx_idx', 'fts5(x)')];
+
+const moveAndDrop = [
+  'ALTER TABLE t RENAME TO moved',
+  'SELECT name FROM sqlite_schema',
+  'DROP TABLE moved',
+  'SELECT name FROM sqlite_schema',
+];
 
 export const knownDamages = [
   {
@@ -372,5 +385,61 @@ export const knownDamages = [
     damages: [[], ["INSERT INTO t_docsize VALUES(1, x'00')"]].map((rows) => [
       'DELETE FROM t', 'DROP TABLE t_docsize', 'CREATE TABLE t_docsize(k, sz)', ...rows,
     ]),
+  },
+  {
+    name: 'a virtual table in the place of a shadow table',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable(), ...insertTexts('one two', 'two')],
+    damages: [
+      ...putVirtualTables('data', 'idx', 'content', 'docsize', 'config'),
+      // Without a row nothing but the count and what empties a shadow table comes to these.
+      ...putVirtualTables('idx', 'docsize').map((damage) => ['DELETE FROM t', ...damage]),
+    ],
+    statements: moveAndDrop,
+  },
+  {
+    name: 'a virtual table in the place of a shadow table without the text',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable("x, content=''"), ...insertTexts('one two', 'two')],
+    damages: putVirtualTables('data', 'idx', 'docsize'),
+    statements: [command('delete-all'), ...moveAndDrop],
+  },
+  {
+    name: 'names in the way of what a virtual table in the place of a shadow table keeps',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [createTable(), ...insertTexts('one two', 'two')],
+    damages: [
+      [...virtualIndex, 'CREATE VIEW v AS SELECT * FROM t_idx_data'],
+      [...virtualIndex, 'CREATE TABLE moved_idx_data(x)'],
+      [...virtualIndexBelow, 'CREATE VIEW v AS SELECT * FROM t_idx_idx_data'],
+      [...virtualIndexBelow, 'CREATE TABLE moved_idx_idx_data(x)'],
+    ],
+    statements: moveAndDrop,
+  },
+  {
+    name: 'a content table of the user under the name of a shadow table',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [
+      'CREATE TABLE t_content(id INTEGER PRIMARY KEY, x)', "INSERT INTO t_content VALUES(1, 'one two'), (2, 'two')",
+      createTable("x, content='t_content', content_rowid='id'"), command('rebuild'),
+      'CREATE VIEW v AS SELECT x FROM t_content',
+    ],
+    damages: ['UPDATE t_content SET x = NULL WHERE id = 2', 'CREATE TABLE moved_content(x)'],
+    statements: ['SELECT * FROM v', ...moveAndDrop, 'SELECT * FROM v'],
+  },
+  {
+    name: 'a table of the user under the name of the sizes that a table does not keep',
+    words: ['one', 'two'],
+    rowid: 1,
+    setup: [
+      'CREATE TABLE t_docsize(x)', "INSERT INTO t_docsize VALUES('one')", createTable('x, columnsize=0'),
+      ...insertTexts('one two', 'two'), 'CREATE VIEW v AS SELECT x FROM t_docsize',
+    ],
+    damages: ['UPDATE t_docsize SET x = NULL', 'CREATE TABLE moved_docsize(x)'],
+    statements: ['SELECT * FROM v', ...moveAndDrop, 'SELECT * FROM v'],
   },
 ];

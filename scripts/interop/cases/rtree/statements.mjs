@@ -30,6 +30,8 @@ const damages = [
   ['many_cells', "UPDATE many_cells_node SET data = CAST(x'0000ffff' || substr(data, 5) AS BLOB)"],
 ];
 
+const shortenedTables = ['a_node', 'b_parent', 'c_rowid'];
+
 const topics = [
   {
     name: 'names in every database',
@@ -84,6 +86,15 @@ const topics = [
       'SELECT * FROM a',
     ],
     setup: [],
+  },
+  {
+    // Each gives a shadow table the name that the tree had.
+    name: 'names that a rename frees for the shadow tables',
+    statements: shortenedTables.flatMap((table) => [
+      `ALTER TABLE ${table} RENAME TO ${table.slice(0, 1)}`,
+      NAMES,
+    ]),
+    setup: shortenedTables.map((table) => `CREATE VIRTUAL TABLE ${table} USING rtree(x, y, z)`),
   },
   {
     name: 'transactions and savepoints',
