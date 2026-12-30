@@ -87,6 +87,17 @@ Of the index beside the log, for any bytes that it holds:
 - A region that takes frames keeps those it had, and takes no more than it has room for. Each new one goes into the
   first empty hash slot from that of its page on (`index/slots.rt`). So the lookup that the format describes finds each
   frame of the region that holds a page, and ends.
+- The writes that turn the hash slots of a region from one table into another (`index/passes.rt`) end with the new table
+  and change nothing else in the index. Whatever bytes of a write another program sees before its others, each slot
+  holds its entry of before or of after, or where the two differ one above every entry that a region has, which a lookup
+  passes over.
+- So while a commit adds its frames, and before that while it takes out what a writer that crashed left, the lookup
+  finds each committed frame that holds a page, meets nothing else but entries behind the committed ones, and ends. For
+  what was left this assumes that it has the slots of the committed frames as they were, entries behind them alone in
+  others, and an empty slot.
+- A commit writes the numbers of its pages, then these slots, and then zeros over what a writer left behind them
+  (`index/segment.rt`). A recovery writes the same for all frames of a region, from the table that the index has to the
+  new one at once.
 
 None of these functions panics, and each ends.
 
@@ -105,10 +116,12 @@ Not proven, only tested:
 - The header that a recovery, a commit, and a new start of the log give the index, and whether two headers tell of the
   same commit (`core/index/header`). The marks that a recovery and a new start leave (`core/index/marks`), and the lock
   that keeps what a transaction reads in its place (`core/index/lock`).
-- The writes that bring the hash slots of the index from one table to the next, and what another program finds in them
-  between two of these writes (`core/index/slots`). Which tables a commit and a recovery go through, and the zeros they
-  write over page numbers that a crash left (`core/index/segment`). That the functions that give these writes end, and
-  do not panic.
+- That another program sees the writes of the index in the order that these functions give, which frames of which regions
+  a commit and a recovery hand to them, and that what they hand over as found has all the slots of a region
+  (`src/shared_index.rt`). That what a crash left in the hash slots is as the claim on them assumes. That during a
+  recovery, which goes from what it found to the new table at once, a region keeps an empty slot.
+- That the entries of a page rise from its own hash slot on. The C library relies on it: it takes the last one that it
+  meets, where the format asks for the greatest.
 - That a connection builds an index anew whose header does not count (`src/begin.rt`).
 - That the frame a checkpoint is given lies at or before the mark of each open transaction, that it writes each copy to
   the place of its page, and that it raises the count of the copied frames only once the copies are written
