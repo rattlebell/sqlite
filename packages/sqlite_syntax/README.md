@@ -21,9 +21,10 @@ the words of `specs/`:
   one limit it names to the smaller of the value and the default, and `get` returns what a limit holds.
 - These functions are total: none panics and each ends, so a `#[total]` caller can call them. For `Text::new` that rests
   on the conversion of its argument into bytes, which has to be total too.
-- The parts of the tokenizer that read a comment, a string or a quoted name, a blob, a decimal number, and a keyword are
-  total as well. Whatever the bytes are, each gives the kind and the length that the rules for the tokens of SQLite
-  give, written down in `specs/Tokens.antt` and `specs/Grammar.antt`.
+- Parts of the tokenizer are total as well and follow the rules of SQLite, written down in `specs/Tokens.antt` and
+  `specs/Grammar.antt`, whatever the bytes are. A string, a name between `"` or backticks, a blob, and a decimal number
+  get their kind and their length, a comment from `/*` on the place where it ends or `None` while it is open, and a word
+  its keyword, in either case of the letters, or the kind of a name.
 
 Not proven: every other public function is partial, so a `#[total]` caller cannot call it yet, and no contract says what
 the tokenizer as a whole, `is_complete`, the parser, and the printer return. That holds as well for what `Display` and
