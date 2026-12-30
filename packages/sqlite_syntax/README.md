@@ -10,8 +10,8 @@ log that may not hold the one may not hold the other.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/text.rt` and `src/settings.rt` state in the words of
-`specs/Text.antt` and `specs/Settings.antt`:
+`bell check` proves these claims, which the contracts in `src/text.rt`, `src/settings.rt`, and `src/tokens.rt` state in
+the words of `specs/`:
 
 - A `Text` never holds a NUL. `Text::new` returns `None` exactly for bytes that hold one, and else a text of exactly
   these bytes, which `as_bytes` returns.
@@ -21,10 +21,13 @@ log that may not hold the one may not hold the other.
   one limit it names to the smaller of the value and the default, and `get` returns what a limit holds.
 - These functions are total: none panics and each ends, so a `#[total]` caller can call them. For `Text::new` that rests
   on the conversion of its argument into bytes, which has to be total too.
+- The parts of the tokenizer that read a comment, a string or a quoted name, a blob, a decimal number, and a keyword are
+  total as well. Whatever the bytes are, each gives the kind and the length that the rules for the tokens of SQLite
+  give, written down in `specs/Tokens.antt` and `specs/Grammar.antt`.
 
 Not proven: every other public function is partial, so a `#[total]` caller cannot call it yet, and no contract says what
-the tokenizer, `is_complete`, the parser, and the printer return. That holds as well for what `Display` and `Debug`
-write.
+the tokenizer as a whole, `is_complete`, the parser, and the printer return. That holds as well for what `Display` and
+`Debug` write.
 
 ## Example
 
