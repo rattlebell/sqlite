@@ -21,13 +21,22 @@ path or content.
   exactly where there is one.
 - The locks 0 to 7 of `SharedMemory` stand for the bytes 120 to 127 of its file, one each, never for the byte 128, by
   which everybody who uses the memory counts. An empty range of locks, or one past the last, stands for none.
-- None of these functions panics, and each ends. A `#[total]` caller can call the four of `ByteRange`, which are public.
+- The bytes that a file of `MemoryVfs` keeps: a read gives those from its offset on, as many as the buffer takes and the
+  file has. After a write the file has the bytes written at their offset, zeros in a gap before them, and every other
+  byte as it was. A new size cuts the file or adds zeros. No file is longer than 2 GiB, so a write or a new size past
+  that fails. Where one fails, the file stays as it was, and only one that would make the file longer can fail.
+- The path by which `MemoryVfs` finds a file is absolute, and no name in it is empty, `.`, or `..`. So two spellings of
+  a path that lead over the same names name one file. A path that leads to the root is an error.
+- The walk by which `LinuxVfs` resolves a path keeps to such names too and follows at most 200 symbolic links, so links
+  in a circle end.
+- None of these functions panics, and each ends. A `#[total]` caller can call the four of `ByteRange`, and
+  `VfsError::without_errno`, which are public.
 
 Not proven: every other public function is partial and states no contract, so a `#[total]` caller cannot call it yet.
-That holds for `Vfs`, `VfsFile`, and `SharedMemory`. So the claims on locks end at the table: that the handles of a file
-in memory have numbers of their own and ask the table one at a time, and that the locks of Linux exclude each other as
-these do, is no part of them. What a file system reads and writes is not proven either, nor are the texts that `Display`
-and `Debug` write.
+That holds for `Vfs`, `VfsFile`, and `SharedMemory`. So the claims end at what stands behind the lock around a file in
+memory: that its handles have numbers of their own and take turns is no part of them, and neither is that a write below
+2 GiB succeeds, since memory can run out. Of `LinuxVfs` nothing is proven but the walk of a path: not what Linux reads,
+writes, locks, and answers for a link. The texts that `Display` and `Debug` write are not proven.
 
 ## Words for a crash
 
