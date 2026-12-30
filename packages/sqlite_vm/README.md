@@ -10,8 +10,21 @@ resolves no name, and chooses no plan: the planner builds programs with the buil
 
 `bell check` proves the claims below. They are about what the machine decides, over values alone, and not about how it
 carries that out. The decisions are functions within the package and no part of its API: their contracts stand beside
-them in `src/core/`, in the words of `specs/`. None of them panics, and each ends.
+them in `src/core/`, in the words of `specs/`. Each ends, and none panics but for the two that count the changes of a
+transaction, which do so past `u64::MAX` changes.
 
+- **A statement that ends** commits its transaction with what it changed only after no failure or `FAIL`, and only where
+  no foreign key is violated. It commits without that only where no key was violated before the statement. A transaction
+  that met damage is never committed, be it before the statement or by it, nor one whose statement runs within another.
+  What becomes of the transaction, what the statement is refused for, and whether the transaction counts as damaged from
+  then on is stated for every case.
+- **A `COMMIT`** goes through exactly where a transaction was begun by hand, no statement writes, no foreign key is
+  violated, and no damage was met. Else it names what is in the way, a violated key before the damage.
+- **The order of a commit** has each database that the transaction writes once: copies, then the durable ones with the
+  changed one in front, then the temporary one. Only the first durable one can fail the commit, so none fails it once a
+  durable one is committed.
+- **A statement that could not begin** rolls the transaction back exactly where its files failed or the failure costs
+  it. One that begins gets a savepoint exactly where its changes may have to be undone without those of others.
 - **A database for one call alone**, such as a checkpoint or a step of a backup, is given exactly where no transaction
   was begun by hand, no running statement names the database, nothing written to it waits for a commit, and no virtual
   table takes part in the transaction.
@@ -29,12 +42,12 @@ them in `src/core/`, in the words of `specs/`. None of them panics, and each end
   none has it. A release closes exactly that savepoint and the younger ones. A rollback to it closes the younger ones
   alone and brings back what was noted as it was opened.
 
-`DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one. It is
-total, so a `#[total]` caller can call it.
+`DatabaseId::number` answers the number that SQLite gives a database, and `DatabaseId::is_attached` `true` exactly for
+one that is neither the main nor the temporary one. Both are total, so a `#[total]` caller can call them.
 
-Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. Of the
-claims above it is not proven that the machine asks for each decision and does as it says, nor that the bytes it counts
-are the sum of all open temporary files, since each contract is about one call.
+Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. That the
+machine asks for each decision with what is true of the transaction, and does as it says, is tested and not proven. Nor
+is it proven that the bytes it counts are the sum of all open temporary files, since each contract is about one call.
 
 ## Example
 
