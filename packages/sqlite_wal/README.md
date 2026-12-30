@@ -107,7 +107,8 @@ Not proven, only tested:
   that keeps what a transaction reads in its place (`core/index/lock`).
 - The writes that bring the hash slots of the index from one table to the next, and what another program finds in them
   between two of these writes (`core/index/slots`). Which tables a commit and a recovery go through, and the zeros they
-  write over page numbers that a crash left (`core/index/segment`).
+  write over page numbers that a crash left (`core/index/segment`). That the functions that give these writes end, and
+  do not panic.
 - That a connection builds an index anew whose header does not count (`src/begin.rt`).
 - That the frame a checkpoint is given lies at or before the mark of each open transaction, that it writes each copy to
   the place of its page, and that it raises the count of the copied frames only once the copies are written
