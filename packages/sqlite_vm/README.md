@@ -381,9 +381,10 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   its file, that database is rolled back alone, the other statements over it end as below, and the commit stands. Where
   the temporary one fails, the answer is `VmError::TemporaryLost`: the durable changes stay, and those of the temporary
   database are gone.
-- A rollback of the whole transaction ends every other running statement that used what it undid. The next step of such
-  a statement is `VmError::AbortedByRollback`, once. `ROLLBACK TO` does so to each one that writes, and to those over a
-  database whose schema the transaction changed.
+- A rollback of the whole transaction ends every other running statement that used what it undid, or that counted a
+  violated key which waits for the end of the transaction, since the rollback forgets that. The next step of such a
+  statement is `VmError::AbortedByRollback`, once. `ROLLBACK TO` does so to each one that writes or counted such a key,
+  and to those over a database whose schema the transaction changed.
 - A transaction that met damage takes no change and no commit any more, only its rollback.
 - A statement that fails under autocommit as the last one that writes, while others read, is undone to its savepoint,
   and the rest of the transaction, which is empty then, is committed. SQLite rolls back there. `Btree::rollback` takes
