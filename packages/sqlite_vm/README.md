@@ -374,7 +374,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 - A transaction that met damage takes no change and no commit any more, only its rollback.
 - A statement that fails under autocommit as the last one that writes, while others read, is undone to its savepoint,
   and the rest of the transaction, which is empty then, is committed. SQLite rolls back there. `Btree::rollback` takes
-  the place of every cursor, so the statements that read would end.
+  the place of every cursor, so the statements that read would end. Only where one of these counted a violated key
+  before, the transaction is rolled back here too.
 - A full disk and a value that is too long undo the statement alone where SQLite keeps a journal of it, and else the
   whole transaction, also one begun by hand. Only a long value under a statement that just reads costs nothing. SQLite
   keeps a journal of a program that can write several rows and can fail by itself. The first is what
