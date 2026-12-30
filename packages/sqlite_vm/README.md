@@ -8,31 +8,33 @@ resolves no name, and chooses no plan: the planner builds programs with the buil
 
 ## What is proven
 
-`bell check` proves the claims below, which contracts beside the functions state in the words of `specs/`. They are about
-what the package decides, over values alone.
+`bell check` proves the claims below. They are about what the machine decides, over values alone, and not about how it
+carries that out. The decisions are functions within the package and no part of its API: their contracts stand beside
+them in `src/core/`, in the words of `specs/`. None of them panics, and each ends.
 
-- `DatabaseUsers::is_unused` answers `true` exactly where no transaction was begun by hand, no running statement names
-  the database, nothing written to it waits for a commit, and no virtual table takes part in the transaction.
-- `DatabaseUsers::is_detachable` answers `true` exactly for an attached database that no running statement names, that
-  the transaction does not write, and that a transaction begun by hand has not reached.
-- `decide_exchange` allows new pages exactly where a transaction begun by hand writes the database and no running
-  statement over either database, no savepoint, and no virtual table needs the old ones. Its two refusals say which of
-  the two is missing.
-- The compiler and the connection each hear of a change of a schema once. Only `outdate`, and `note_undoing` where it
-  answers `true`, give them something to hear. A call that takes the news for the compiler leaves it for the
-  connection, and one that takes it for the connection leaves it for neither.
-- `TemporarySpace::resize` counts a file with its new size, or answers `false` and changes neither the space nor the
-  file. A file that grows never takes the space past its limit, and one that does not grow is never refused by the space
-  that counts it. No sum overflows.
-- `SavepointNames::find` gives the youngest savepoint whose name is the same but for the case of A to Z, and `None` only
-  where none has it. `release` leaves exactly the ones before the place. `return_to` leaves also the one at the place
-  and answers its notes. Past the end neither changes anything.
-- These functions, the others of `SchemaChanges`, `TemporarySpace`, `FileShare`, and `SavepointNames`, and
-  `DatabaseId::is_attached` are total: none panics and each ends, so a `#[total]` caller can call them.
+- **A database for one call alone**, such as a checkpoint or a step of a backup, is given exactly where no transaction
+  was begun by hand, no running statement names the database, nothing written to it waits for a commit, and no virtual
+  table takes part in the transaction.
+- **A database can be detached** exactly where it is an attached one, no running statement names it, the transaction
+  does not write it, and none that was begun by hand has reached it.
+- **The pages of a database can be exchanged** exactly where a transaction begun by hand writes it and no running
+  statement over either database, no savepoint, and no virtual table needs the old ones. A refusal says which of the two
+  is missing.
+- **A change of a schema** is told to the compiler once and to the connection once. What the compiler heard the
+  connection still hears, and what the connection heard the compiler hears no more. A rollback tells both again exactly
+  where the last change of the transaction is among what it undoes.
+- **Temporary files** never grow past their limit together. Each is counted with its new size, or refused, and then
+  nothing changes. One that does not grow is refused only where its bytes were not counted before. No sum overflows.
+- **The name of a savepoint** means the youngest one that has it, but for the case of A to Z, and is unknown only where
+  none has it. A release closes exactly that savepoint and the younger ones. A rollback to it closes the younger ones
+  alone and brings back what was noted as it was opened.
+
+`DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one. It is
+total, so a `#[total]` caller can call it.
 
 Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. Of the
-ones above it is not proven that the bytes a `TemporarySpace` counts are the sum of all open files, since each contract
-is about one call.
+claims above it is not proven that the machine asks for each decision and does as it says, nor that the bytes it counts
+are the sum of all open temporary files, since each contract is about one call.
 
 ## Example
 
