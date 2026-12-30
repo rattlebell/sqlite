@@ -37,7 +37,7 @@ Those of `log/page_frames.rt`, the list of the pages that the frames of a log ho
 
 None of these functions panics, and each ends.
 
-The contracts and the lemmas behind these claims speak of the hidden module `core`, so they serve this package alone and
+The contracts behind these claims are those of the hidden module `core`, and the lemmas serve its proofs alone, so both
 may change with any version.
 
 Not proven, only tested:
@@ -46,8 +46,9 @@ Not proven, only tested:
 - The numbers of 16 bits in the index, which are its page size and its hash slots.
 - Which frames of a log count (`core/log`), and that a transaction looks up to the last frame of the commit it began
   with and to its own frames behind that one (`core/state`).
-- The rest of the index (`core/index`), what a checkpoint copies (`core/checkpoint_plan`), the pauses and the levels
-  (`core/retry`, `core/sync`), and everything that reads or writes a file.
+- What a checkpoint copies (`core/checkpoint_plan`, and `newest_frames` in `core/log/page_frames`).
+- The rest of the index (`core/index`), the pauses and the levels (`core/retry`, `core/sync`), and everything that reads
+  or writes a file.
 
 That the files of `specs/` say what the format says is for a reader to compare.
 
