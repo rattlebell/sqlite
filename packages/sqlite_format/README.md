@@ -11,8 +11,8 @@ content of a database.
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The words are written
 after the document of the file format. Where it says nothing, on how to read the reserved types of a record, its header
-alone, and the rowid of an index entry, and on how many cells a page can have and how few bytes one takes, they follow
-the function of SQLite that each one names.
+alone, and the rowid of an index entry, on how many cells a page can have and how few bytes one takes, and on a version
+of 0 and what the header of a new database states, they follow the function of SQLite that each one names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
@@ -39,13 +39,23 @@ the function of SQLite that each one names.
   a new cell and the part of the payload that its overflow chain has to hold.
 - **Overflow pages.** `OverflowPage::parse` gives exactly the next page and the content, or `PageLength` where the bytes
   are fewer than the usable ones of the page. `write_to` changes no byte behind the content.
-- **Schema formats.** A `SchemaFormat` is a number from 0 to 4.
+- **The database header.** `DatabaseHeader::parse` gives exactly the header in any bytes, or the first fault in it, and
+  `write_to` writes exactly its bytes but for the 20 that the format reserves. A `WriteVersion::Unknown` holds only the
+  number of a later version, and a `SchemaFormat` only one from 0 to 4: the types have no other value. The header of a
+  new database, what a commit changes, whether the page count is valid, and the modes of the write-ahead log and of the
+  auto-vacuum are exactly those of the format.
+- **The freelist.** `FreelistTrunk::parse` and `leaf` give exactly what a trunk page states, for any bytes. `add_leaf`
+  and `take_leaf` change the trunk and its page by exactly the one leaf, and change nothing where they answer `false` or
+  an `Err`.
+- **The pointer map.** `map_page_for` gives exactly the map page of a page, also around the lock bytes.
+  `PointerMapEntry::read` gives exactly the entry of a page in any bytes, or its fault, and `write_to` writes exactly
+  the 5 bytes of one.
 
-Some of these panic, and only where their contract says so: `write_to` and each `put_…` for a write past the end of the
-page or a number that does not fit into its bytes, `CellPayload::local_range` for an end that no `usize` holds, and
-`encode_record` for a text or a blob from 2^63 - 6 bytes on, whose type is no number of 64 bits. All the others are
-total: they never panic and always end, so a `#[total]` caller can call them. Each error is the one that the contract
-names, with what it holds.
+Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
+a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
+that no `usize` holds, and `encode_record` for a text or a blob from 2^63 - 6 bytes on, whose type is no number of 64
+bits. All the others are total: they never panic and always end, so a `#[total]` caller can call them. Each error is the
+one that the contract names, with what it holds.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
@@ -57,16 +67,20 @@ names, with what it holds.
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
 - A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
-- The header of a page, a cell pointer, a free block, a cell, and an overflow page read back as they were written. An
-  overflow page that was read stays as it was where that is written to it again.
-- No cell reaches behind the usable bytes of its page, whatever these are.
+- The header of a database, the header of a page, a cell pointer, a free block, a cell, an overflow page, the head of a
+  trunk, and an entry of the pointer map read back as they were written. An overflow page that was read stays as it was
+  where that is written to it again.
+- No cell reaches behind the usable bytes of its page, whatever these are, and no entry of the pointer map does.
 - A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
+- A leaf that is added is the last one of its trunk, the last one fills the place of one that is taken, and every other
+  leaf stays.
+- After a commit the header states the pages that the commit leaves.
 - A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
   the length of its header are numbers of 64 bits. That length counts itself.
 
 Not proven yet, so partial, and a `#[total]` caller cannot call them: the order of records, `read_damaged_value`,
-`Value` but for `nan_as_null`, the freelist, the pointer map, `PageSet`, the database header but for its `SchemaFormat`,
-and everything about texts. Tests alone hold these. No proof says that `specs/` says what the document of the format
+`Value` but for `nan_as_null`, `PageSet`, and everything about texts. The `Default` of `NewDatabase` is total, but no
+contract says what it holds. Tests alone hold these. No proof says that `specs/` says what the document of the format
 says, which a reader has to compare.
 
 ## Example
@@ -139,7 +153,8 @@ The database header:
 - `SchemaFormat`: `new(number)`, `UNSET`, which the header of a new database has, and `NEWEST`, which the first table
   gives it.
 - `FormatVersion`: `RollbackJournal` or `WriteAheadLog`, what a program has to know to read the file. `WriteVersion`,
-  what it has to know to write it: `Known(FormatVersion)`, or `Unknown(u8)` from a later SQLite.
+  what it has to know to write it: `Known(FormatVersion)`, or `Unknown(LaterVersion)` from a later SQLite.
+  `WriteVersion::from_number(number)` makes either, and nothing else makes a `LaterVersion`.
 - `HeaderFields { tree: TreeFields, caller: CallerFields }`: the fields above the pager, those the trees write and those
   their caller writes, with `auto_vacuum()`. The `encoding` of the latter is `None` while that is open, up to the first
   table: `DatabaseHeader::new` leaves it so, and the file holds a 0.
