@@ -9,8 +9,9 @@ content of a database.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`, written after the
-document of the file format:
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The words are written
+after the document of the file format. Where it says nothing, on how to read the reserved types of a record, its header
+alone, and the rowid of an index entry, they follow the function of SQLite that each one names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
