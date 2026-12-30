@@ -70,7 +70,7 @@ Of the index beside the log, for any bytes that it holds:
 
 - Its header (`index/header.rt`) counts only where the two copies of it are the same, somebody has written it, and its
   checksum is right. Nothing of any other is taken, which is `None`. One that counts and is of another version is
-  `WalFault::UnknownVersion`. One with a byte order, a page size, or a last page that
+  `WalFault::UnknownVersion`. One with an unused number, a flag, a page size, or a last page that
   [the format](https://sqlite.org/walformat.html#the_wal_index_header) does not have, or with a frame and no database,
   is `WalFault::DamagedIndex`.
 - What is written of a header reads back the same, where one with a frame states a database, as each commit does.
