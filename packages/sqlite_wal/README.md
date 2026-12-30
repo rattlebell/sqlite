@@ -71,11 +71,13 @@ file, where a write that no sync followed can be there, be missing, or be torn b
 
 - The commits that a sync of the log made durable are there whole, where every change since then stands behind them. A
   recovery finds them, and behind them only valid frames, up to one that commits.
-- A page of the database that no write since the last sync of the file was for has the bytes that it had, where each of
-  these writes is one of a whole page, and no change of the size cuts the page off. So whichever pages a checkpoint was
-  copying, the file has each other page as before, which is what the plan of the next checkpoint needs.
+- A page that the database file held whole at its last sync has the bytes that it had then, where each write since lies in
+  the place of one other page, whole or cut off, and no change of the size cuts the page off. So whichever pages a
+  checkpoint was copying, and wherever it ended, the file has each other page as before, which is what the plan of the
+  next checkpoint needs.
 
-A killed program leaves less open: its changes are all there, which a power loss can leave too.
+A killed program leaves less open: its changes are all there, the last one up to where the kill cut it off, which a power
+loss can leave too.
 
 Of the index beside the log, for any bytes that it holds:
 
@@ -140,8 +142,10 @@ Not proven, only tested:
   the place of its page, and that it raises the count of the copied frames only once the copies are written
   (`src/checkpoint.rt`). A commit that makes the database larger has to hold each page it adds, which is up to the
   caller: else the file keeps what it has of a page that an earlier commit cut off.
-- That above `WalSync::Never` a writer changes the log only behind the last commit that is durable, until the database
-  file durably has the whole log (`src/commit.rt`), and that a checkpoint syncs the log before it copies from it.
+- That above `WalSync::Never` a writer changes the log only behind the last commit that the index tells of, until the
+  database file durably has the whole log (`src/commit.rt`), and that a checkpoint syncs the log before it copies from
+  it. A commit that failed, or whose program was killed before the answer, can stand in the log and not in the index:
+  the next writer replaces it, also where it was durable.
 - The pauses and the levels (`core/retry`, `core/sync`), and everything that reads or writes a file.
 
 That the files of `specs/` say what the format says is for a reader to compare.
