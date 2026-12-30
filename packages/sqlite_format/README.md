@@ -11,7 +11,8 @@ content of a database.
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The words are written
 after the document of the file format. Where it says nothing, on how to read the reserved types of a record, its header
-alone, and the rowid of an index entry, they follow the function of SQLite that each one names.
+alone, and the rowid of an index entry, and on how many cells a page can have and how few bytes one takes, they follow
+the function of SQLite that each one names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
@@ -28,11 +29,21 @@ alone, and the rowid of an index entry, they follow the function of SQLite that 
   behind them the fault that ends it, where there is one. By the header alone, `RecordLayout` does the same with the
   places of the values, and its `header_length` gives exactly the length of the header, or the fault in it.
   `ValuePlace::read` gives exactly the value of a place, and `rowid_of_entry` the rowid of an index entry, or its fault.
+- **Pages of a tree.** `PageHeader::parse` gives exactly the header in any bytes, or the first number in it that the
+  page has no room for, and `write_to` writes exactly its bytes. `cell_offset` finds a cell only inside of the cell
+  content. `free_blocks` gives exactly the free blocks up to the first fault, and ends for every damaged page.
+- **Cells.** `Cell::parse` gives exactly the parts of the cell in any bytes, or `FormatError::CellLength` where one runs
+  past the usable bytes of the page. `NewCell` gives exactly the bytes of a new cell and the part of the payload that
+  its overflow chain has to hold.
+- **Overflow pages.** `OverflowPage::parse` gives exactly the next page and the content, and `write_to` changes no byte
+  behind the content.
 - **Schema formats.** A `SchemaFormat` is a number from 0 to 4.
 
-All of these but `put_u16`, `put_u32`, and `encode_record` are total: none panics and each ends, so a `#[total]` caller
-can call them. `encode_record` panics only for a text or a blob from 2^63 - 6 bytes on, whose type is no number of 64
-bits. Each error is the one that the contract names, with what it holds.
+All of these are total but `encode_record`, `CellPayload::local_range`, and those that write to a page, `write_to` and
+each `put_…`: none panics and each ends, so a `#[total]` caller can call them. The others panic only where their
+contract says so: a write past the end of the page or of a number that does not fit into its bytes, `local_range` for an
+end that no `usize` holds, and `encode_record` for a text or a blob from 2^63 - 6 bytes on, whose type is no number of
+64 bits. Each error is the one that the contract names, with what it holds.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
@@ -44,13 +55,16 @@ bits. Each error is the one that the contract names, with what it holds.
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
 - A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
+- The header of a page, a cell pointer, a free block, a cell, and an overflow page read back as they were written.
+- No cell reaches behind the usable bytes of its page, whatever these are.
+- A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
 - A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
   the length of its header are numbers of 64 bits. That length counts itself.
 
 Not proven yet, so partial, and a `#[total]` caller cannot call them: the order of records, `read_damaged_value`,
-`Value` but for `nan_as_null`, the cells, the headers of pages, overflow pages, the freelist, the pointer map,
-`PageSet`, the database header but for its `SchemaFormat`, and everything about texts. Tests alone hold these. No proof
-says that `specs/` says what the document of the format says, which a reader has to compare.
+`Value` but for `nan_as_null`, the freelist, the pointer map, `PageSet`, the database header but for its `SchemaFormat`,
+and everything about texts. Tests alone hold these. No proof says that `specs/` says what the document of the format
+says, which a reader has to compare.
 
 ## Example
 
