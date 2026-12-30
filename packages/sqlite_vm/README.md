@@ -18,8 +18,9 @@ Of the program that a builder makes:
   parameters, and as many routines as its builder was given.
 - **What an instruction names** is there: every register, cursor, label, coroutine, subroutine, row set, Bloom filter,
   accumulator, function, order, parameter, database, and virtual table. A cursor is of the kind it was declared as, and
-  a column is one of its cursor or of its virtual table. A database or a virtual table that an instruction changes is
-  one that the program may write.
+  a column is one of its cursor or of its virtual table. A database whose trees, header, or schema an instruction
+  changes itself is one that the program writes, and a virtual table whose rows it changes is one that can be written.
+  The database of an instruction over a virtual table only has to be named.
 - **A call** names a routine other than the main one and passes as many arguments as that one takes. Only the main
   routine gives rows.
 - **A cursor** stands on what is there, a tree of a database that the program names, one of its own, or a connected
@@ -28,6 +29,8 @@ Of the program that a builder makes:
 - **A Bloom filter** has 1 to 10,000,000 bytes, and what is put in or looked up has as many values as it was made for.
 - **A range of registers** gives registers of its own alone. `RegisterRange::get` and `RegisterRange::part` answer
   `None` exactly where it has fewer, and can panic only where an index overflows.
+- **A handle that becomes one of a wider kind** stands for the same thing: a register for the range of itself alone, and
+  a cursor for that same cursor.
 - **A ring of calls** in a program is found exactly where a routine can come back to itself, by its own call or by those
   of others. It is one of the reasons why a statement keeps a journal.
 
@@ -85,13 +88,16 @@ Of the machine. These decisions, and the search for a ring, are functions within
 `TableDeclaration::key_instead_of_rowid` answers `None` exactly for a table with a rowid. Both are total, as are
 `TableDeclaration::columns` and `RegisterRange::len`, so a `#[total]` caller can call them.
 
-Not proven: every function not named here is partial and states no contract, so a `#[total]` caller cannot call it yet.
-Of a built program it is not proven that a key has no more values than an order of `RoutineBuilder::key_order` has
-columns, that no database is named twice, that the limits on parameters and registers hold, or which of several faults
-`build` answers. That the machine asks for each decision with what is true of the transaction, and does as it says, is
-tested and not proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it
-proven that the bytes that the machine counts are the sum of all open temporary files, since each contract is about one
-call.
+Not proven: every other function is partial, and one not named here states no contract, so a `#[total]` caller cannot
+call it yet. `ProgramBuilder::build` is partial as well, and nothing is proven of an `Err` of it: neither that it
+refuses no sound program, nor which of several faults it answers. Of a built program it is not proven that no database
+is named twice, or that the limits on parameters and registers hold. Nor is it proven that the order a key in registers
+goes by, one of `RoutineBuilder::key_order`, has a column for each of its values, and that what is compared with that
+key has no more values than the order has columns.
+
+That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
+proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
+bytes that the machine counts are the sum of all open temporary files, since each contract is about one call.
 
 ## Example
 
