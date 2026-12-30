@@ -14,7 +14,8 @@ cannot call them yet.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/core/checksum.rt` state in the words of `specs/`:
+`bell check` proves these claims in the words of `specs/`. The contracts in `src/core/checksum.rt` state them, but for
+the bytes added in two parts and the numbers read back, which are lemmas in `lemmas/Checksum.antt`:
 
 - The checksum of any bytes, in either byte order and from any two sums on, is the one that
   [the format](https://sqlite.org/fileformat2.html#checksum_algorithm) states. The format has none for bytes whose count
