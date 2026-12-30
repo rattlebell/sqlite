@@ -77,7 +77,7 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `scripts/public-tests`            | the readers of the public tests, what runs them, and the lists of what fails and passes   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `scripts/rules`                   | the rules of CONTRIBUTING.md that `scripts/check.sh` holds, with their tests              |
-| `scripts/text`                    | how `rules` and `grammar` read a source, past comments and nested blocks, with its tests  |
+| `scripts/text`                    | how `rules`, `grammar`, and `public-tests` read past comments and blocks, with its tests  |
 | `scripts/test-folder.mjs`         | the folder that a test of the scripts works in                                            |
 | `package.json`                    | pins the bell that builds, tests, proves, and publishes, on every machine and in CI       |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |

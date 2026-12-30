@@ -141,20 +141,19 @@ has its place:
 git calls that a conflict, both sides stay. The proofs split in the same way, and so do the invariants: a file for each
 module below `proofs/Invariants/`, which `proofs/Invariants.antt` exports, as `packages/postgres` of `fundamentals` does.
 
-**What another package may name.** The proofs of a package name of another one its `specs`, its laws as
-`specs.Lemmas.Laws`, and its `types`, by whole paths such as `Rattle.rattlebell__sqlite_vfs.specs.ByteRange`. Everything
-else, such as its proofs and its other lemmas, may change freely.
+**What another package may name.** The proofs of a package name of another one the parts of its `specs`, its laws as
+`specs.Lemmas.Laws`, and its `types`, each by its name, as in `from Rattle.rattlebell__sqlite_vfs.specs use byte_range`
+or `use Rattle.rattlebell__sqlite_vfs.specs.ByteRange as byte_range`. No proof takes in `specs` as a whole, since its
+other lemmas would come along: these and the proofs of a package may change freely.
 
 **No proof takes an axiom**, and none leaves a hole. Before a contract is merged, plant a fault in the code or in the
 contract and see that `bell check` answers `refused`, be it for a goal left open or for a written proof that the fault
 breaks. The README of the package says what is proven, in words a caller reads without the specs, and names what is not.
 
 The verified build refuses an axiom, a hole, an unproven goal, and a proof file that no `mod` line names.
-`scripts/check.sh` refuses the first two as well, sooner, and a proof file outside of the three folders, any other line
-in `specs/Lib.antt`, and a path past what another package offers. It finds a contract by the words `ensures`, `ghost`,
-`panics_only_if`, `requires`, and `total_if`. The words `always`, `canceled`, and `spec` start a clause too, but can be
-names in the code, so it takes what they start for code: whoever writes the first such clause extends
-`contractStartPattern` in `scripts/text/blank-source.mjs`.
+`scripts/check.sh` refuses the first two as well, sooner, and what the verified build lets pass: a proof file outside of
+the three folders, any other line in `specs/Lib.antt`, a `requires` of a `pub fn`, and a name past what another package
+offers.
 
 ## The SQLite the port follows
 
