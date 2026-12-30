@@ -19,21 +19,24 @@ cannot call them yet.
 - The checksum of any bytes, in either byte order and from any two sums on, is the one that
   [the format](https://sqlite.org/fileformat2.html#checksum_algorithm) states. The format has none for bytes whose count
   is no multiple of 8: here the fewer than 8 at the end add nothing.
-- The numbers of a log and of its index are read from the bytes at their place, and written there without a change to
-  any other byte. Each call in this package stays within the bytes it is given.
+- It is the same for bytes added in two parts as for all at once, where the count of the first is a multiple of 8.
+- The numbers of 32 bits, in the log and in its index, are read as the bytes at the given offset state them, and written
+  there without a change to any other byte. They read back as they were written, and no such read or write goes past the
+  end of the bytes.
 - None of these functions panics, and each ends.
 
-`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
-`Rattle.rattlebell__sqlite_wal.specs.Lemmas.Laws`:
+The contracts and the lemmas behind these claims speak of the hidden module `core`, so they serve this package alone and
+may change with any version.
 
-- Bytes added in two parts give the checksum of all at once, where the count of the first is a multiple of 8.
-- Bytes read in two parts give the words of all at once, where the count of the first is a multiple of 4.
-- Numbers of 32 bits that are written as bytes read back as those numbers.
+Not proven, only tested:
 
-Not proven, only tested: which frames of a log count and which of them a transaction reads (`core/log`, `core/state`),
-the index (`core/index`), what a checkpoint copies (`core/checkpoint_plan`), the pauses and the levels (`core/retry`,
-`core/sync`), and everything that reads or writes a file. That `specs/Checksum.antt` says what the format says is for a
-reader to compare.
+- That each offset is the one the format names, and what the numbers there mean.
+- The numbers of 16 bits in the index, which are its page size and its hash slots.
+- Which frames of a log count, and which of them a transaction reads (`core/log`, `core/state`).
+- The rest of the index (`core/index`), what a checkpoint copies (`core/checkpoint_plan`), the pauses and the levels
+  (`core/retry`, `core/sync`), and everything that reads or writes a file.
+
+That `specs/Checksum.antt` says what the format says is for a reader to compare.
 
 What this README says of a whole log also rests on what no proof here can show: that a file gives back what was written
 to it, that it is durable once a sync of it succeeded, that every program that shares the log takes the locks, and that
