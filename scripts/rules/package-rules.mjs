@@ -1,72 +1,12 @@
 // The rules of CONTRIBUTING.md that no compiler holds, and the column "Builds on" of the README.
 
+import { anttWordBreaks, blankAntt, splitRattle } from '../text/blank-source.mjs';
 import { findNestedBlockEnd } from '../text/nested-block.mjs';
 import { parseMarkdownTable } from './markdown-table.mjs';
 
 const unconfinedFilePaths = ['packages/sqlite/src/connection.rt', 'packages/sqlite_vfs/src/linux.rt'];
-const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
 const CRATE_NAME_PREFIX = 'rattlebell__';
 const TABLE_NAME_PREFIX = 'sqlite_';
-
-// The first token of Rattle at a place, as compiler/syntax/src/scan.rt of the language reads it. A word is read whole,
-// so the r of a longer name starts no raw string. A quote that closes nothing, as in a lifetime, is a token alone.
-const rawStringPattern = /\b(?:r|br|cr)(?<hashes>#*)"[^]*?"\k<hashes>/u;
-const stringPattern = /"(?:[^"\\]|\\[^])*"/u;
-const characterPattern = /'(?:\\[^](?:[^'\\]|\\[^])*|[^'\\])'/u;
-const literalSource = [rawStringPattern, stringPattern, characterPattern].map((pattern) => pattern.source).join('|');
-const tokenPattern = new RegExp(
-  `(?<comment>//[^\\n]*)|(?<blockStart>/\\*)|(?<literal>${literalSource})|\\w+|[^]`,
-  'uy',
-);
-
-// Line breaks stay, so a place keeps its line.
-const blankText = (text) =>
-{
-  return text.replaceAll(/[^\n]/gu, ' ');
-};
-
-// Block comments nest.
-const blockCommentMarks = { pattern: /\/\*|\*\//gu, opening: '/*' };
-
-// A literal keeps its first and its last character, so it does not vanish from between two words.
-export const blankCommentsAndLiterals = (source) =>
-{
-  const parts = [];
-  let index = 0;
-
-  while (index < source.length)
-  {
-    tokenPattern.lastIndex = index;
-    const token = tokenPattern.exec(source);
-    const text = token[0];
-    const blockEnd =
-      token.groups.blockStart === undefined ? null : findNestedBlockEnd(source, index, blockCommentMarks);
-
-    if (blockEnd !== null)
-    {
-      parts.push(blankText(source.slice(index, blockEnd)));
-      index = blockEnd;
-      continue;
-    }
-
-    if (token.groups.comment !== undefined)
-    {
-      parts.push(blankText(text));
-    }
-    else if (token.groups.literal !== undefined)
-    {
-      parts.push(`${text[0]}${blankText(text.slice(1, -1))}${text.at(-1)}`);
-    }
-    else
-    {
-      parts.push(text);
-    }
-
-    index += text.length;
-  }
-
-  return parts.join('');
-};
 
 const formatBreach = (rule, place, fault) =>
 {
@@ -451,7 +391,7 @@ const buildHiddenModuleSearch = (files) =>
     .filter((file) => rootPathPattern.test(file.path))
     .map((file) =>
     {
-      const hiddenModules = blankCommentsAndLiterals(file.text).matchAll(hiddenModulePattern);
+      const hiddenModules = splitRattle(file.text).code.matchAll(hiddenModulePattern);
       const moduleNames = Array.from(hiddenModules, (match) => match.groups.moduleName);
 
       return buildHiddenModuleReachSource(rootPathPattern.exec(file.path).groups.packageName, ['core', ...moduleNames]);
@@ -466,46 +406,117 @@ const buildHiddenModuleSearch = (files) =>
   };
 };
 
+const anttWordStart = `(?<![^${anttWordBreaks}])`;
+const anttWordEnd = `(?![^${anttWordBreaks}])`;
+
+// What neither an .antt file nor a contract of an .rt file may hold. bell check refuses both too, but takes half an
+// hour longer.
+const proofSearches = [
+  {
+    rule: 'rule 5',
+    isSearchedIn: () => true,
+    pattern: new RegExp(`${anttWordStart}(?:axiom|Prim\\s*\\.\\s*Axiom)${anttWordEnd}`, 'gu'),
+    formatFault: () => 'a proof takes an axiom',
+  },
+  {
+    rule: 'rule 5',
+    isSearchedIn: () => true,
+    pattern: new RegExp(`${anttWordStart}\\?|\\{!`, 'gu'),
+    formatFault: () => 'a proof has a hole, so its goal is unproven',
+  },
+];
+
+// Holds the proofs of one package to what each other one offers them. A package names its own parts by whole paths too.
+const buildForeignPartSearch = (packageName) =>
+{
+  const otherCrateSource = `${CRATE_NAME_PREFIX}(?!${packageName}\\b)\\w+\\b`;
+  const privateLemmaSource = '\\s*\\.\\s*Lemmas\\b(?!\\s*\\.\\s*Laws\\b)';
+
+  return {
+    rule: 'rule 5',
+    isSearchedIn: (path) => path.startsWith(`packages/${packageName}/`),
+    pattern: new RegExp(
+      `\\bRattle\\s*\\.\\s*${otherCrateSource}(?!\\s*\\.\\s*(?:types\\b|specs\\b(?!${privateLemmaSource})))`,
+      'gu',
+    ),
+    formatFault: (cratePath) => `a proof names more of ${cratePath} than specs, specs.Lemmas.Laws, and types`,
+  };
+};
+
+const findSearchBreaches = (path, text, searches) =>
+{
+  return searches
+    .filter((search) => search.isSearchedIn(path))
+    .flatMap((search) =>
+      Array.from(text.matchAll(search.pattern), (match) =>
+        formatBreach(search.rule, formatPlace(path, text, match.index), search.formatFault(match[0])),
+      ),
+    );
+};
+
 const allowedRootLinesPattern = new RegExp(
-  `^(?:\\s*(?:mod\\s+\\w+\\s*;|${hiddenModulePattern.source}|pub\\s+use\\s[\\w\\s:{},*]+;))*\\s*`,
+  `^\\s*(?:#!\\[total\\])?(?:\\s*(?:mod\\s+\\w+\\s*;|${hiddenModulePattern.source}|pub\\s+use\\s[\\w\\s:{},*]+;))*\\s*`,
   'u',
 );
 
-// At most one breach, at the first place that is no mod line, no pub use line, and not a hidden public module.
-const findRootBreaches = (path, code) =>
+const proofFilePathPattern = /^packages\/[^/]+\/(?:lemmas|proofs|specs)\/.+\.antt$/u;
+
+const specExportsPathPattern = /^packages\/[^/]+\/specs\/Lib\.antt$/u;
+
+// The names that a pub from or a pub use line brings can go on in the indented lines behind it.
+const allowedSpecExportsPattern =
+  /^(?:(?:pub mod\b[^\n]*|pub (?:from|use)\b[^\n]*(?:\n[ \t]+[^\n]*)*|[ \t]*)(?:\n|$))*/u;
+
+// At most one breach, at the first place behind the allowed lines.
+const findOtherLineBreaches = ({ rule, path, text, allowedLinesPattern, fault }) =>
 {
-  const allowedLines = allowedRootLinesPattern.exec(code)[0];
+  const allowedLines = allowedLinesPattern.exec(text)[0];
 
-  if (allowedLines.length === code.length)
-  {
-    return [];
-  }
-
-  return [
-    formatBreach(
-      'rule 1',
-      formatPlace(path, code, allowedLines.length),
-      'the root holds more than doc comments, mod lines, and pub use lines',
-    ),
-  ];
+  return allowedLines.length === text.length
+    ? []
+    : [formatBreach(rule, formatPlace(path, text, allowedLines.length), fault)];
 };
 
 const findSourceBreaches = (file, searches) =>
 {
-  const code = blankCommentsAndLiterals(file.text);
-  const searchBreaches = searches
-    .filter((search) => search.isSearchedIn(file.path))
-    .flatMap((search) =>
-      Array.from(code.matchAll(search.pattern), (match) =>
-        formatBreach(search.rule, formatPlace(file.path, code, match.index), search.formatFault(match[0])),
-      ),
-    );
+  const { code, contracts } = splitRattle(file.text);
+  const rootBreaches = rootPathPattern.test(file.path)
+    ? findOtherLineBreaches({
+        rule: 'rule 1',
+        path: file.path,
+        text: code,
+        allowedLinesPattern: allowedRootLinesPattern,
+        fault: 'the root holds more than doc comments, #![total], mod lines, and pub use lines',
+      })
+    : [];
 
   return [
-    ...(rootPathPattern.test(file.path) ? findRootBreaches(file.path, code) : []),
-    ...searchBreaches,
+    ...rootBreaches,
+    ...findSearchBreaches(file.path, code, searches.code),
+    ...findSearchBreaches(file.path, contracts, searches.proof),
     ...findModuleEdgeBreaches(file.path, code),
   ];
+};
+
+const findProofBreaches = (file, searches) =>
+{
+  if (!proofFilePathPattern.test(file.path))
+  {
+    return [formatBreach('rule 5', file.path, 'a proof file outside of specs/, lemmas/, and proofs/ of a package')];
+  }
+
+  const proof = blankAntt(file.text);
+  const exportBreaches = specExportsPathPattern.test(file.path)
+    ? findOtherLineBreaches({
+        rule: 'rule 5',
+        path: file.path,
+        text: proof,
+        allowedLinesPattern: allowedSpecExportsPattern,
+        fault: 'the file holds more than pub mod, pub from, and pub use lines: a word stands in the file of its module',
+      })
+    : [];
+
+  return [...exportBreaches, ...findSearchBreaches(file.path, proof, searches.proof)];
 };
 
 const findFileBreaches = (file, searches) =>
@@ -520,12 +531,7 @@ const findFileBreaches = (file, searches) =>
     return [formatBreach('rule 1', file.path, 'a .rs file is in the Rust dialect without naming it: end its name in .rt')];
   }
 
-  if (file.path.endsWith('.antt') && file.path !== PROOF_FILE_PATH)
-  {
-    return [formatBreach('rule 5', file.path, `a proof file beside ${PROOF_FILE_PATH}`)];
-  }
-
-  return [];
+  return file.path.endsWith('.antt') ? findProofBreaches(file, searches) : [];
 };
 
 const refusedManifestKeys = [
@@ -756,7 +762,7 @@ export const findGrowthBreaches = (files, closedNamesByReason) =>
     return [];
   }
 
-  const rootCode = blankCommentsAndLiterals(root.text);
+  const rootCode = splitRattle(root.text).code;
   const exportedNames = parseExports(PROGRAM_PACKAGE_NAME, rootCode);
   const packageNames = new Set(exportedNames.map((entry) => entry.packageName));
   const definitionsByPackage = new Map(
@@ -764,7 +770,7 @@ export const findGrowthBreaches = (files, closedNamesByReason) =>
       packageName,
       files
         .filter((file) => file.path.startsWith(`packages/${packageName}/src/`) && file.path.endsWith('.rt'))
-        .flatMap((file) => parseDefinitions(file.path, blankCommentsAndLiterals(file.text))),
+        .flatMap((file) => parseDefinitions(file.path, splitRattle(file.text).code)),
     ]),
   );
   const exports = exportedNames.map((entry) => ({
@@ -859,7 +865,10 @@ const findPackageBreaches = (params) =>
 export const findRuleBreaches = (params) =>
 {
   const tableRows = parsePackageTable(params.readme);
-  const searches = [...sourceSearches, buildHiddenModuleSearch(params.files)];
+  const searches = {
+    code: [...sourceSearches, buildHiddenModuleSearch(params.files)],
+    proof: [...proofSearches, ...params.manifests.map((entry) => buildForeignPartSearch(entry.packageName))],
+  };
 
   return [
     ...Object.entries(packageModules).flatMap(([packageName, modules]) => findCycleBreaches(packageName, modules)),

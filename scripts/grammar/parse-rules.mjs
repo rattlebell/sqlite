@@ -1,17 +1,10 @@
 // Parses the rules of parse.y after its #if lines are resolved: Lemon numbers them in the C it writes, but their labels
 // and their actions stand here alone.
 
+import { blankC } from '../text/blank-source.mjs';
 import { findNestedBlockEnd } from '../text/nested-block.mjs';
 
 const blockMarks = { pattern: /[{}]/gu, opening: '{' };
-
-// A brace in a comment or in a string closes no block.
-const blankCommentsAndStrings = (source) =>
-{
-  const pattern = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'/gu;
-
-  return source.replaceAll(pattern, (match) => (match.startsWith('/') ? ' ' : '""'));
-};
 
 const findBlockEnd = (source, start) =>
 {
@@ -62,7 +55,8 @@ const parseSymbol = (text) =>
 // a token.
 export const parseRules = (grammar) =>
 {
-  const source = blankCommentsAndStrings(grammar);
+  // A brace in a comment or in a string closes no block.
+  const source = blankC(grammar);
   const tokenClasses = new Map();
   const rules = [];
   let position = skipSpace(source, 0);
