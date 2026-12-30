@@ -39,17 +39,21 @@ of 0 and what the header of a new database states, they follow the function of S
   a new cell and the part of the payload that its overflow chain has to hold.
 - **Overflow pages.** `OverflowPage::parse` gives exactly the next page and the content, or `PageLength` where the bytes
   are fewer than the usable ones of the page. `write_to` changes no byte behind the content.
-- **The database header.** `DatabaseHeader::parse` gives exactly the header in any bytes, or the first fault in it, and
-  `write_to` writes exactly its bytes but for the 20 that the format reserves. A `WriteVersion::Unknown` holds only the
-  number of a later version, and a `SchemaFormat` only one from 0 to 4: the types have no other value. The header of a
-  new database, what a commit changes, whether the page count is valid, and the modes of the write-ahead log and of the
-  auto-vacuum are exactly those of the format.
-- **The freelist.** `FreelistTrunk::parse` and `leaf` give exactly what a trunk page states, for any bytes. `add_leaf`
-  and `take_leaf` change the trunk and its page by exactly the one leaf, and change nothing where they answer `false` or
-  an `Err`.
+- **The database header.** `DatabaseHeader::parse` gives exactly the header in any bytes, or the first fault, in this
+  order: `HeaderLength`, `Magic`, `ReadVersion`, `PayloadFractions`, `PageSize`, `UsableSize`, `SchemaFormat`, and
+  `TextEncoding`. `write_to` writes exactly its bytes but for the 20 that the format reserves. A `WriteVersion::Unknown`
+  holds only the number of a later version, and a `SchemaFormat` only one from 0 to 4: the types have no other value.
+  The header of a new database, what a commit changes, whether the page count is valid, and the modes of the write-ahead
+  log and of the auto-vacuum are exactly those of the format.
+- **The freelist.** `FreelistTrunk::parse` gives exactly the head of the trunk in any bytes, or `PageLength` where they
+  are fewer than the usable bytes of the page, or `TrunkLeafCount` for more leaves than fit on it. `leaf` gives exactly
+  the leaf of an index, or `TrunkLeafIndex` where the trunk has none, `PageLength` where it lies behind the bytes, or
+  `MissingPage` where it is 0. `add_leaf` and `take_leaf` change the trunk and its page by exactly the one leaf, and
+  change nothing where they answer `false` or an `Err`.
 - **The pointer map.** `map_page_for` gives exactly the map page of a page, also around the lock bytes.
-  `PointerMapEntry::read` gives exactly the entry of a page in any bytes, or its fault, and `write_to` writes exactly
-  the 5 bytes of one.
+  `PointerMapEntry::read` gives exactly the entry of a page in any bytes, or `PointerMapPage` for a page that has none,
+  `PageLength` where the bytes are fewer than the usable ones of the map page, and `PointerMapKind` or
+  `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
