@@ -65,12 +65,13 @@ one that the contract names, with what it holds.
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
 
 - A number and a varint read back as they were written, every number of 64 bits among them. A varint takes 1 to 9 bytes,
-  and no bytes that read as its number are fewer.
+  and no bytes that read as its number are fewer. One that is read takes at least one byte, and none behind the end.
 - A write changes neither how many bytes a page has nor any byte or number beside its own.
 - The flags of a `PageKind` read back as that kind, and no other byte reads as a kind.
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
-- A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
+- The sizes of a page are the powers of two from 512 to 65536, and no others. A page ends before each later one begins,
+  and the lock-byte page begins at the byte 1073741824 for every page size.
 - The header of a database, the header of a page, a cell pointer, a free block, a cell, an overflow page, the head of a
   trunk, and an entry of the pointer map read back as they were written, also where the pages that a header or a cell
   names have to be pages. What stays of a payload in its cell stands where the cell says. An overflow page that was read
