@@ -30,7 +30,8 @@ log that may not hold the one may not hold the other.
 - What the parser reads out of a token that is a blob or a number follows `specs/Literals.antt`. A blob gives the bytes
   that its pairs of digits write. A number gives its form and its digits without the separators, or, exactly where a
   separator lacks a digit on one of its sides, the text that the message of SQLite shows. The digits are proven for a
-  token of ASCII, which each number is, though no proof says so yet.
+  token of ASCII, which each number is, though no proof says so yet. Both readings end, and only a token outside of
+  the text can make them panic, or, where a blob is due, a token that is none.
 
 Not proven: every other public function is partial, so a `#[total]` caller cannot call it yet, and no contract says what
 the tokenizer as a whole, `is_complete`, the parser, and the printer return. That holds as well for what `Display` and
