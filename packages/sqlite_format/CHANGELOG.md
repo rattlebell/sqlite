@@ -4,22 +4,6 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 
 ## 0.2.1
 
-### Breaking changes
-
-- prove the cells and the headers of pages (#137)
-  - `PageHeader::put_cell_offset` stands only on the header that names its right child by a `PageNumber`, no longer on
-    the `PageHeader<u32>` that `parse_unlinked` gives.
-- prove the database header, the freelist, and the pointer map (#143)
-  - `WriteVersion::Unknown` holds a `LaterVersion` in place of a `u8`. `WriteVersion::from_number` makes the version of
-    any number, and `LaterVersion::get` gives the number. `Unknown(1)` was written as a byte that reads back as `Known`.
-  - `FreelistTrunk::leaf` gives `FormatError::PageLength` for a leaf of any index behind the page, where a debug build
-    panicked on an overflow for one from about `usize::MAX / 4` on.
-
-### Features
-
-- prove the numbers, the varint, and the page sizes (#124)
-- prove how records are written and read (#136)
-
 ### Fixes
 
 - judge a damaged record by its layout as SQLite reads a column (#111)
