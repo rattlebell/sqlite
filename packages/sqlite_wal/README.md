@@ -9,8 +9,8 @@ never a panic, and no error holds a path or content.
 
 Most callers want `rattlebell__sqlite_pager`, which drives this package for a database in WAL mode.
 
-Its proofs cover the checksum, the recovery of a log, the lookup of a frame, and what a checkpoint copies so far. The
-functions of the API are partial, so a `#[total]` caller cannot call them yet.
+The section below says what its proofs cover. The functions of the API are partial, so a `#[total]` caller cannot call
+them yet.
 
 ## What is proven
 
