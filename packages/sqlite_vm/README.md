@@ -8,10 +8,10 @@ resolves no name, and chooses no plan: the planner builds programs with the buil
 
 ## What is proven
 
-`bell check` proves the claims below. They are about what the machine decides, over values alone, and not about how it
-carries that out. The decisions are functions within the package and no part of its API: their contracts stand beside
-them in `src/core/`, in the words of `specs/`. Each ends, and none panics but for the two that count the changes of a
-transaction, which do so past `u64::MAX` changes.
+`bell check` proves the claims below. They are about what the builder and the machine decide, over values alone, and not
+about how they carry that out. The decisions are functions within the package and no part of its API: their contracts
+stand beside them in `src/core/`, in the words of `specs/`. Each ends, and none panics but for the two that count the
+changes of a transaction, which do so past `u64::MAX` changes.
 
 - **A statement that ends** commits its transaction with what it changed only after no failure or `FAIL`, and only where
   no foreign key is violated. It commits without that only where no key was violated before the statement. A transaction
@@ -58,13 +58,16 @@ transaction, which do so past `u64::MAX` changes.
 - **The name of a savepoint** means the youngest one that has it, but for the case of A to Z, and is unknown only where
   none has it. A release closes exactly that savepoint and the younger ones. A rollback to it closes the younger ones
   alone and brings back what was noted as it was opened.
+- **A ring of calls** in a program is found exactly where a routine can come back to itself, by its own call or by those
+  of others. It is one of the reasons why a statement keeps a journal.
 
 `DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one. It is
 total, so a `#[total]` caller can call it.
 
 Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. That the
-machine asks for each decision with what is true of the transaction, and does as it says, is tested and not proven. Nor
-is it proven that the bytes it counts are the sum of all open temporary files, since each contract is about one call.
+machine asks for each decision with what is true of the transaction, and does as it says, is tested and not proven, and
+so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the bytes that
+the machine counts are the sum of all open temporary files, since each contract is about one call.
 
 ## Example
 
