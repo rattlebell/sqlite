@@ -6,9 +6,10 @@ use std::ops::RangeInclusive;
 
 use rattlebell__sqlite_format::{PageNumber, PAGE_NUMBER_LENGTH};
 
+use crate::core::checksum::ByteOrder;
 use crate::core::fault::WalFault;
 use crate::core::index::layout::{IndexWrite, FIRST_PAGE_NUMBERS_OFFSET, REGION_LENGTH, SLOTS_OFFSET_IN_REGION};
-use crate::core::index::slots::{fill_passes, slot_passes, HashSlots};
+use crate::core::index::slots::{parse_slots, slot_passes, HashSlots};
 
 /// The frames of a region, 4096, and of the first one, 4062, where the headers take the place of 34 of them
 /// (`HASHTABLE_NPAGE` and `HASHTABLE_NPAGE_ONE` of `wal.c`).
@@ -20,7 +21,7 @@ const FIRST_REGION_FRAMES: u32 = REGION_FRAMES - FIRST_PAGE_NUMBERS_OFFSET as u3
 pub struct Region {
     /// From 0, up to that of the frame 2^32 - 1.
     number: u32,
-    ghost has_frames: { number ≤ specs.segment.unit_of 4294967295 },
+    ghost is_unit: { specs.segment.is_unit number ≡ true },
 }
 
 /// A clause sees the number.
@@ -30,17 +31,6 @@ impl Model for Region {
 }
 
 impl Region {
-    /// The region `number`, or `None` behind that of the last frame a log can have.
-    #[total]
-    fn new(number: u32) -> Option<Region>
-        ensures { result ≡ specs.segment.unit_at number }
-    {
-        if number > Region::of_frame(u32::MAX).number {
-            return None;
-        }
-        Some(Region { number })
-    }
-
     /// The region that tells of `frame` (`walFramePage` of `wal.c`). It is the first one for 0, so that there is one
     /// also for a log without a frame.
     #[total]
@@ -68,7 +58,8 @@ impl Region {
         } else {
             Region::of_frame(*frames.start()).number..Region::of_frame(*frames.end()).number + 1
         };
-        numbers.filter_map(Region::new)
+        // The region n has the frame 4096 * n, and the last one that of `u32::MAX`, where the product goes past it.
+        numbers.map(|number| Region::of_frame(number.saturating_mul(REGION_FRAMES)))
     }
 
     /// The number of the region, from 0.
@@ -127,8 +118,7 @@ impl Region {
 pub struct Segment {
     /// The number of the page in each frame, in the order of the frames, and zeros behind the last one.
     pub page_numbers: Vec<u8>,
-    /// The hash slots: 0, or the entry of a frame counted from 1. A page is looked up from its own slot on, up to the
-    /// first that is 0.
+    /// The hash slots, as `HashSlots` has them.
     pub slots: Vec<u8>,
 }
 
@@ -175,24 +165,22 @@ impl GrowingSegment {
         (self.region.first_frame() - 1).saturating_add(self.pages.len() as u32)
     }
 
-    /// Adds the frames of `pages`, up to the last one of the region, and gives the slots they fill. Those past it
-    /// belong to the next region and are left out.
+    /// Adds the frames of `pages`, up to the last one of the region. Those past it belong to the next region and are
+    /// left out.
     ///
     /// The C library comes to the same table one frame at a time (`walIndexAppend` of `wal.c`): it only ever fills an
     /// empty slot, in the order of the frames, and takes out the later ones alone (`walCleanupHash`). So a table built
     /// anew has every older frame in the slot where a reader finds it now.
     #[total]
-    pub fn push(&mut self, pages: &[PageNumber]) -> Vec<usize>
+    pub fn push(&mut self, pages: &[PageNumber])
         ensures { specs.segment.Grows self.old pages.now self.new }
     {
         let room = self.region.capacity() as usize - self.pages.len();
         let pages = &pages[..pages.len().min(room)];
-        let mut filled = Vec::with_capacity(pages.len());
         for page in pages {
             self.pages.push(*page);
-            filled.push(self.slots.fill(*page, self.pages.len() as u16));
+            self.slots.fill(*page, self.pages.len() as u16);
         }
-        filled
     }
 
     /// Adds the frames of `pages` behind those that are committed, and gives the writes, in their order, that bring the
@@ -206,18 +194,16 @@ impl GrowingSegment {
         ensures { specs.segment.Grows self.old pages.now self.new }
     {
         let first_new = self.pages.len();
-        let Some(found) = found else {
-            let filled = self.push(pages);
-            let mut writes = self.page_number_writes(first_new);
-            writes.extend(fill_passes(self.region.slots_offset(), self.slots.as_slice(), filled));
-            return writes;
-        };
         let committed = self.slots.as_slice().to_vec();
         self.push(pages);
         let mut writes = self.page_number_writes(first_new);
-        writes.extend(slot_passes(self.region.slots_offset(), &parse_slots(&found.slots), &committed));
+        if let Some(found) = found {
+            writes.extend(slot_passes(self.region.slots_offset(), &parse_slots(&found.slots), &committed));
+        }
         writes.extend(slot_passes(self.region.slots_offset(), &committed, self.slots.as_slice()));
-        writes.extend(self.leftover_writes(found));
+        if let Some(found) = found {
+            writes.extend(self.leftover_writes(found));
+        }
         writes
     }
 
@@ -236,13 +222,12 @@ impl GrowingSegment {
         requires { first ≤ length self.now.pages }
         ensures { result ≡ specs.segment.page_number_writes self.now first }
     {
-        let mut bytes = Vec::with_capacity((self.pages.len() - first) * PAGE_NUMBER_LENGTH);
-        for page in &self.pages[first..] {
-            bytes.extend_from_slice(&page.get().to_ne_bytes());
-        }
-        if bytes.is_empty() {
+        let numbers: Vec<u32> = self.pages[first..].iter().map(|page| page.get()).collect();
+        if numbers.is_empty() {
             return Vec::new();
         }
+        let mut bytes = vec![0; numbers.len() * PAGE_NUMBER_LENGTH];
+        ByteOrder::NATIVE.put_words(&mut bytes, 0, &numbers);
         vec![IndexWrite { offset: self.region.page_number_offset(first as u32), bytes }]
     }
 
@@ -255,23 +240,17 @@ impl GrowingSegment {
     }
 }
 
-/// The slots in `bytes`.
-fn parse_slots(bytes: &[u8]) -> Vec<u16> {
-    bytes.as_chunks::<2>().0.iter().map(|slot| u16::from_ne_bytes(*slot)).collect()
-}
-
 /// The pages in `bytes`, the page numbers of frames that are committed. A frame without a page is
 /// `WalFault::DamagedIndex`, and so is a number that is cut off.
 #[total]
 pub fn parse_page_numbers(bytes: &[u8]) -> Result<Vec<PageNumber>, WalFault>
     ensures { result ≡ specs.segment.pages_in bytes.now }
 {
-    let (numbers, cut_off) = bytes.as_chunks::<PAGE_NUMBER_LENGTH>();
-    if !cut_off.is_empty() {
+    if bytes.len() % PAGE_NUMBER_LENGTH != 0 {
         return Err(WalFault::DamagedIndex);
     }
-    let mut pages = Vec::with_capacity(numbers.len());
-    for number in numbers {
+    let mut pages = Vec::with_capacity(bytes.len() / PAGE_NUMBER_LENGTH);
+    for number in bytes.as_chunks::<PAGE_NUMBER_LENGTH>().0 {
         let Some(page) = PageNumber::new(u32::from_ne_bytes(*number)) else { return Err(WalFault::DamagedIndex) };
         pages.push(page);
     }
