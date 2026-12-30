@@ -79,6 +79,14 @@ Of the index beside the log, for any bytes that it holds:
 - The count of the frames that the database file has (`index/counts.rt`) is raised one byte at a time. Where it is not
   above the new count before, it is not above it between two of these writes either. Behind the last it is the new
   count, and no other byte of the index has changed.
+- Each frame of a log has its entry in exactly one of the regions that the index is made of (`index/segment.rt`). The
+  places of their page numbers and of their hash slots are those of
+  [the format](https://sqlite.org/walformat.html#wal_index_hash_tables).
+- The page numbers that are written for frames read back the same. Bytes with a 0 in place of a page, or with a number
+  that is cut off, are `WalFault::DamagedIndex`.
+- A region that takes frames keeps those it had, and takes no more than it has room for. Each new one goes into the
+  first empty hash slot from that of its page on (`index/slots.rt`). So the lookup that the format describes finds each
+  frame of the region that holds a page, and ends.
 
 None of these functions panics, and each ends.
 
@@ -97,7 +105,9 @@ Not proven, only tested:
 - The header that a recovery, a commit, and a new start of the log give the index, and whether two headers tell of the
   same commit (`core/index/header`). The marks that a recovery and a new start leave (`core/index/marks`), and the lock
   that keeps what a transaction reads in its place (`core/index/lock`).
-- The page numbers of the index and the hash slots by which other programs find them (`core/index/segment`).
+- The writes that bring the hash slots of the index from one table to the next, and what another program finds in them
+  between two of these writes (`core/index/slots`). Which tables a commit and a recovery go through, and the zeros they
+  write over page numbers that a crash left (`core/index/segment`).
 - That a connection builds an index anew whose header does not count (`src/begin.rt`).
 - That the frame a checkpoint is given lies at or before the mark of each open transaction, that it writes each copy to
   the place of its page, and that it raises the count of the copied frames only once the copies are written
