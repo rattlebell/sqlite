@@ -24,7 +24,8 @@ path or content.
 - The bytes that a file of `MemoryVfs` keeps: a read gives those from its offset on, as many as the buffer takes and the
   file has. After a write the file has the bytes written at their offset, zeros in a gap before them, and every other
   byte as it was. A new size cuts the file or adds zeros. No file is longer than 2 GiB, so a write or a new size past
-  that fails. Where one fails, the file stays as it was, and only one that would make the file longer can fail.
+  that fails. Where a handle may write, only one that would make the file longer can fail, and then the file stays as it
+  was.
 - The path by which `MemoryVfs` finds a file is absolute, and no name in it is empty, `.`, or `..`. So two spellings of
   a path that lead over the same names name one file. A path that leads to the root is an error.
 - The walk by which `LinuxVfs` resolves a path keeps to such names too and follows at most 200 symbolic links, so links
