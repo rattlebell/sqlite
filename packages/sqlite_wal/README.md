@@ -148,8 +148,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
   - Reading: `begin_read() -> Result<bool, WalError>` begins a transaction that sees the last commit until `end_read()`,
     and tells whether somebody else changed the log since the last begin, so that no page read before counts any more.
     `read_page(page) -> Result<Option<Vec<u8>>, WalError>` gives `None` where the database file has the page.
-    `last_page(database_size) -> Result<Option<PageNumber>, WalError>` gives the last page of the database, or `None`
-    where the size of its file counts, which has `database_size` bytes.
+    `last_page(file_size) -> Result<Option<PageNumber>, WalError>` gives the last page of the database, or `None` where
+    the size of its file counts, which has `file_size` bytes.
   - Writing: `begin_write()` takes the right to write, which one connection has at a time, and the read mark that a
     writer needs. Others refuse nothing behind it. `prepare_pages(database, geometry, sync)` makes the log ready, and
     starts it anew where it can. Then `append` writes pages before the commit, which the transaction may write again,
