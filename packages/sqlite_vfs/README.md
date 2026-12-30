@@ -20,6 +20,32 @@ Not proven: every other function is partial and states no contract, so a `#[tota
 holds for what a file system reads, writes, and locks, for how `MemoryVfs` finds that two ranges overlap, and for the
 texts that `Display` and `Debug` write.
 
+## Words for a crash
+
+`specs.file` says what a crash leaves of one file, for the proofs of the packages that write a journal or a log. No
+contract here states that a file system keeps to it: it is what such a proof assumes of the system.
+
+- A `File` is its `durable` bytes and the `pending` changes since the last sync, writes and changes of the size in their
+  order. `visible` is what a read sees of it, `made` adds a change, and `synced` makes all of them durable. A write past
+  the end leaves zeros in the gap.
+- `LeftByKill`: a killed program leaves every change it made. A write that the kill cut off stands in `pending` as a
+  write of only those bytes that it wrote before the kill, which whoever builds the `File` puts there. These changes
+  stay pending, so a power loss after the kill can still take them.
+- `LeftByPowerLoss`: each sector of 512 bytes, and the size, took some of the pending changes in their order, each on
+  its own. So a write is there, is missing, or is torn between two sectors. The size can also stop inside a change that
+  makes the file longer, so a journal can end inside its last record. A byte behind the end of what its sector took can
+  be anything.
+- `LeftByOrderedPowerLoss`: the same on a device that keeps the order of the changes, which loses the last ones alone.
+
+`specs.Lemmas.Laws` holds what follows. A read after a write gives its bytes, every other byte stays, and a gap reads as
+zeros. A file without pending changes keeps every byte. Three laws are on a write that is the only pending change:
+inside the file and inside one sector it is there or missing, inside the file and over several sectors it can be torn
+between any two, and at the start of an empty file it can end after any of its bytes. What a kill leaves, an ordered
+power loss can leave, and what that leaves, any power loss can.
+
+Not in these words: the names in a folder, so neither a new file nor a deleted one; a device whose sectors are larger or
+that writes one in part; and a write that harms the bytes beside it.
+
 ## Example
 
 ```rust
