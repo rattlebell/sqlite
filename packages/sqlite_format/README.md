@@ -55,7 +55,8 @@ end that no `usize` holds, and `encode_record` for a text or a blob from 2^63 - 
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
 - A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
-- The header of a page, a cell pointer, a free block, a cell, and an overflow page read back as they were written.
+- The header of a page, a cell pointer, a free block, a cell, and an overflow page read back as they were written. An
+  overflow page that was read stays as it was where that is written to it again.
 - No cell reaches behind the usable bytes of its page, whatever these are.
 - A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
 - A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
