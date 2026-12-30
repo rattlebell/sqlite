@@ -22,7 +22,7 @@ const characterPattern = /'(?:\\[^](?:[^'\\]|\\[^])*|[^'\\])'/u;
 const rattleLanguage = buildLanguage({
   comment: /\/\/[^\n]*/u,
   literals: [/\b(?:r|br|cr)(?<hashes>#*)"[^]*?"\k<hashes>/u, stringPattern, characterPattern],
-  word: /\w+|->/u,
+  word: /prove!|\w+|->/u,
   blockCommentMarks: { pattern: /\/\*|\*\//gu, opening: '/*' },
 });
 
@@ -109,28 +109,23 @@ export const blankC = (source) =>
   return blankCommentsAndLiterals(source, cLanguage);
 };
 
-const gapSource = String.raw`(?:\s|\/\/[^\n]*|\/\*(?:[^*]|\*(?!\/))*\*\/)*`;
-
-// What stands in an .rt file in front of a block of AnTT: its first word, a star, and a name, which a colon or an
-// equals sign follows in a ghost item.
-const buildAnttHeadPattern = (firstWords) =>
+const isBlankToken = (token) =>
 {
-  const wordSource = `(?:${firstWords.join('|')})(?!\\w)${gapSource}`;
-
-  return new RegExp(`${wordSource}(?:\\*${gapSource})?(?:\\w+${gapSource}(?:[:=]${gapSource})?)?(?=\\{)`, 'uy');
+  return token.blankedText.trim() === '';
 };
+
+// The texts of the tokens in front of a block of AnTT, joined by one blank: a word, then a star or none, and a name or
+// none, which a colon or an equals sign follows in a ghost item.
+const contractHeadPattern = /^\S+(?: \*)?(?: \w+(?: [:=])?)?$/u;
+
+const MAX_HEAD_TOKEN_COUNT = 4;
+
+const ghostValueHeadPattern = /^=$/u;
 
 const anttKeywords = ['ensures', 'ghost', 'prove!', 'requires'];
 
-const keywordHeadPattern = buildAnttHeadPattern(anttKeywords);
-
 // The words beside the keywords start a clause only where one can follow, and are names of the code elsewhere.
-const clauseHeadPattern = buildAnttHeadPattern([
-  ...anttKeywords,
-  ...['always', 'canceled', 'panics_only_if', 'spec', 'total_if'],
-]);
-
-const ghostValueHeadPattern = new RegExp(`${gapSource}=${gapSource}(?=\\{)`, 'uy');
+const clauseNames = ['always', 'canceled', 'panics_only_if', 'spec', 'total_if'];
 
 const findAnttBlockEnd = (source, start) =>
 {
@@ -140,27 +135,44 @@ const findAnttBlockEnd = (source, start) =>
   return closingMark === null ? null : closingMark.index + 1;
 };
 
+// The place of the brace behind the head at index, or null where no such head stands. It reads no further than the
+// longest head goes, since it runs at each word that can start one.
+const findHeadBraceIndex = (source, index, headPattern) =>
+{
+  const tokens = readTokens(source, index, rattleLanguage).filter((token) => !isBlankToken(token));
+  const headTexts = [];
+
+  for (const token of tokens)
+  {
+    if (token.text === '{')
+    {
+      return headPattern.test(headTexts.join(' ')) ? token.index : null;
+    }
+
+    if (headTexts.length === MAX_HEAD_TOKEN_COUNT)
+    {
+      return null;
+    }
+
+    headTexts.push(token.text);
+  }
+
+  return null;
+};
+
 // The start and the end of the block behind the head at index. Null where no such head stands, and for a block that
 // never closes.
 const findAnttBlock = (source, index, headPattern) =>
 {
-  headPattern.lastIndex = index;
-  const head = headPattern.exec(source);
-
-  if (head === null)
-  {
-    return null;
-  }
-
-  const start = index + head[0].length;
-  const end = findAnttBlockEnd(source, start);
+  const start = findHeadBraceIndex(source, index, headPattern);
+  const end = start === null ? null : findAnttBlockEnd(source, start);
 
   return end === null ? null : { start: start, end: end };
 };
 
-const readAnttPiece = (source, index, canClauseFollow) =>
+const readAnttPiece = (source, index) =>
 {
-  const block = findAnttBlock(source, index, canClauseFollow ? clauseHeadPattern : keywordHeadPattern);
+  const block = findAnttBlock(source, index, contractHeadPattern);
 
   if (block === null)
   {
@@ -211,13 +223,15 @@ const readRattlePieces = function* (source)
 
   while (index < source.length)
   {
+    const token = readToken(source, index, rattleLanguage);
     const canClauseFollow = previous.isAntt || (openBracketCount === 0 && !openTypePattern.test(previous.text));
-    const piece =
-      readAnttPiece(source, index, canClauseFollow) ?? { ...readToken(source, index, rattleLanguage), isAntt: false };
+    const isAnttStart = anttKeywords.includes(token.text) || (canClauseFollow && clauseNames.includes(token.text));
+    const anttPiece = isAnttStart ? readAnttPiece(source, index) : null;
+    const piece = anttPiece ?? { ...token, isAntt: false };
     yield piece;
     index += piece.text.length;
 
-    if (piece.blankedText.trim() !== '')
+    if (!isBlankToken(piece))
     {
       openBracketCount = countSignatureBrackets(openBracketCount, previous.text, piece.text);
       previous = piece;

@@ -57,6 +57,8 @@ const splitCases = [
   { name: 'no block behind a variable canceled', source: 'if canceled { unsafe {} }' },
   { name: 'no function panics_only_if', source: 'fn panics_only_if(x: u8) -> u8 { unsafe {} }' },
   { name: 'no trait of the name of a clause', source: 'fn a() -> impl B + spec { c }' },
+  { name: 'no block behind a variable prove', source: 'if prove { c }' },
+  { name: 'no block behind a comparison of prove', source: 'if prove != b { c }' },
   { name: 'no longer name', source: 'fn ensures_a() { ghosts { b } }' },
   { name: 'no block that never closes', source: 'fn a() ensures { b' },
 ];
@@ -94,6 +96,27 @@ describe('splitRattle', () =>
     const parts = splitRattle('fn a() ensures // b {\n /* c { */ { d } { e }');
 
     assert.deepEqual(removeBlankSpace(parts), ['fn a() { e }', 'ensures { d }']);
+  });
+
+  it('reads a nested block comment of Rattle between the word of a clause and its brace', () =>
+  {
+    const parts = splitRattle('fn a() ensures /* b /* c */ d */ { e } { f }');
+
+    assert.deepEqual(removeBlankSpace(parts), ['fn a() { f }', 'ensures { e }']);
+  });
+
+  it('reads a line of 80 slashes between a clause and its body', () =>
+  {
+    const parts = splitRattle(`fn a() ensures { b }\n${'/'.repeat(80)}\n{ c }`);
+
+    assert.deepEqual(removeBlankSpace(parts), ['fn a() { c }', 'ensures { b }']);
+  });
+
+  it('reads 40 comment lines with a link behind a ghost item', () =>
+  {
+    const parts = splitRattle(`impl A { ghost b: { c }\n${'// see https://sqlite.org/x\n'.repeat(40)}fn d() {} }`);
+
+    assert.deepEqual(removeBlankSpace(parts), ['impl A { fn d() {} }', 'ghost b: { c }']);
   });
 
   it('keeps every place behind a character that takes two', () =>
