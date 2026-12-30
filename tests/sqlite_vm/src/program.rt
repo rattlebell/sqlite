@@ -21,7 +21,8 @@ use sqlite_test_support::pages::page;
 
 use super::shelf::Shelf;
 use super::support::{
-    change_counters, connecting, execute, index_source, instead_of_rowid, open_machine, push_change, strict_column,
+    change_counters, connecting, define_routine, execute, index_source, instead_of_rowid, open_machine, push_change,
+    strict_column,
 };
 use crate::{ascending, descending};
 
@@ -35,6 +36,7 @@ pub fn run() {
     check_faults_of_a_routine();
     check_faults_of_virtual_tables();
     check_programs_of_virtual_tables();
+    check_deleted_keys();
     check_faults_of_a_program();
     check_limits();
     check_first_fault();
@@ -129,9 +131,7 @@ fn build_main(
 
 /// Writes a routine that ends at once.
 fn define_halt(program: &mut ProgramBuilder, id: RoutineId) {
-    let mut routine = program.write_routine(id);
-    routine.push(Instruction::Halt);
-    program.define(routine);
+    define_routine(program, id, |_| {});
 }
 
 /// A builder of the main routine of another program, whose handles have the places of those of the one under test.
@@ -1505,18 +1505,16 @@ fn check_programs_of_virtual_tables() {
 
     let read_only = connected(documents());
     let (mut program, main, trigger) = named_program(None);
-    let mut routine = program.write_routine(main);
-    routine.virtual_table(unconnected);
-    let table = routine.virtual_table(Arc::clone(&read_only));
-    push_filter(&mut routine, table, 2, &[1, 0]);
-    routine.push(Instruction::VirtualDestroy { table, database: DatabaseId::MAIN });
-    routine.push(Instruction::Halt);
-    program.define(routine);
-    let mut routine = program.write_routine(trigger);
-    let table = routine.virtual_table(read_only);
-    push_virtual_column(&mut routine, table, 2);
-    routine.push(Instruction::Halt);
-    program.define(routine);
+    define_routine(&mut program, main, |routine| {
+        routine.virtual_table(unconnected);
+        let table = routine.virtual_table(Arc::clone(&read_only));
+        push_filter(routine, table, 2, &[1, 0]);
+        routine.push(Instruction::VirtualDestroy { table, database: DatabaseId::MAIN });
+    });
+    define_routine(&mut program, trigger, |routine| {
+        let table = routine.virtual_table(read_only);
+        push_virtual_column(routine, table, 2);
+    });
     let lines: Vec<String> = program.build().unwrap().explain().map(|line| line.to_string()).collect();
     let expected = [
         "main @0 VirtualFilter cursor=v0(vt1) number=0 arguments=r0..=r1 lists=[1:index0,0:index0] if_none=@1",
@@ -1526,6 +1524,36 @@ fn check_programs_of_virtual_tables() {
         "after_insert @1 Halt",
     ];
     assert_eq!(lines, expected);
+
+    // The routine that names the table first only reads it. Whether another one may write it is up to the table.
+    for (documents, fault) in [(writable_documents(), None), (documents(), Some(BuildFault::NotWritable))] {
+        let table = connected(documents);
+        let (mut program, main, trigger) = named_program(None);
+        define_routine(&mut program, main, |routine| {
+            let read = routine.virtual_table(Arc::clone(&table));
+            push_filter(routine, read, 0, &[]);
+        });
+        define_routine(&mut program, trigger, |routine| {
+            let written = routine.virtual_table(table);
+            push_delete(routine, written);
+        });
+        let error = fault.map(|fault| BuildError { routine: Some(trigger), instruction: Some(0), fault });
+        assert_eq!(program.build().err(), error);
+    }
+}
+
+/// A key to delete may leave out the end of an entry where SQLite takes no column of the index for a computed one, and
+/// it knows the first 64 alone.
+fn check_deleted_keys() {
+    for (computed, fault) in [(0, Some(BuildFault::Lengths)), (63, Some(BuildFault::Lengths)), (64, None)] {
+        let built = build_main(WRITING, |routine| {
+            let cursor = routine.index_cursor(computed_index(65, computed), 66);
+            let key = routine.registers(65);
+            routine.push(Instruction::DeleteKey { cursor, key, may_be_missing: false });
+            routine.push(Instruction::Halt);
+        });
+        assert_eq!(built.err().map(|error| error.fault), fault, "{computed}");
+    }
 }
 
 fn check_faults_of_a_program() {
@@ -1559,11 +1587,10 @@ fn check_faults_of_a_program() {
 
     let (mut program, main, trigger) = named_program(None);
     define_halt(&mut program, main);
-    let mut routine = program.write_routine(trigger);
-    routine.push(Instruction::PublishChanges);
-    routine.push(Instruction::EmitRow { values: routine.arguments() });
-    routine.push(Instruction::Halt);
-    program.define(routine);
+    define_routine(&mut program, trigger, |routine| {
+        routine.push(Instruction::PublishChanges);
+        routine.push(Instruction::EmitRow { values: routine.arguments() });
+    });
     fault_of(program, Some(trigger), Some(1), BuildFault::RowOfRoutine);
 
     // The first routine of another program, like the main one here or with another name, arguments, or encoding.
@@ -1595,6 +1622,25 @@ fn check_faults_of_a_program() {
         routine.push(Instruction::Halt);
         program.define(routine);
         fault_of(program, Some(third), None, BuildFault::ForeignRoutine);
+    }
+
+    // Where this program names a routine only once it is written, its builder has no arguments, so it stands for that
+    // routine only if that takes none.
+    let (_, _, second) = named_program(None);
+    for argument_count in [0, 2] {
+        let mut program = ProgramBuilder::new(TextEncoding::Utf8);
+        let main = program.routine("main", 0);
+        define_halt(&mut program, main);
+        let mut routine = program.write_routine(second);
+        routine.push(Instruction::Halt);
+        assert_eq!(program.routine("trigger", argument_count), second);
+        program.define(routine);
+        if argument_count == 0 {
+            let lines: Vec<String> = program.build().unwrap().explain().map(|line| line.to_string()).collect();
+            assert_eq!(lines, ["main @0 Halt", "trigger @0 Halt"]);
+        } else {
+            fault_of(program, Some(second), None, BuildFault::ForeignRoutine);
+        }
     }
 }
 
@@ -1656,11 +1702,10 @@ fn check_limits() {
     let greedy = program.routine("greedy", usize::MAX);
     define_halt(&mut program, main);
     define_halt(&mut program, trigger);
-    let mut routine = program.write_routine(greedy);
-    assert_eq!(routine.arguments().len(), usize::MAX);
-    routine.register();
-    routine.push(Instruction::Halt);
-    program.define(routine);
+    define_routine(&mut program, greedy, |routine| {
+        assert_eq!(routine.arguments().len(), usize::MAX);
+        routine.register();
+    });
     let error = BuildError { routine: Some(greedy), instruction: None, fault: BuildFault::TooManyRegisters };
     assert_eq!(program.build().err(), Some(error));
 }
@@ -1710,15 +1755,14 @@ fn check_routines_that_invoke_each_other() {
     let first = program.routine("first", 1);
     let second = program.routine("second", 2);
     for (id, invoked) in [(second, vec![first, second]), (main, vec![first]), (first, vec![second])] {
-        let mut routine = program.write_routine(id);
-        let after = routine.label();
-        for other in invoked {
-            let arguments = routine.registers(if other == first { 1 } else { 2 });
-            routine.push(Instruction::Invoke { routine: other, arguments, if_ignored: after, is_recursive: true });
-        }
-        routine.place(after);
-        routine.push(Instruction::Halt);
-        program.define(routine);
+        define_routine(&mut program, id, |routine| {
+            let after = routine.label();
+            for other in invoked {
+                let arguments = routine.registers(if other == first { 1 } else { 2 });
+                routine.push(Instruction::Invoke { routine: other, arguments, if_ignored: after, is_recursive: true });
+            }
+            routine.place(after);
+        });
     }
     let program = program.build().unwrap();
     let lines: Vec<String> = program.explain().map(|line| line.to_string()).collect();
@@ -1742,12 +1786,11 @@ fn check_main_is_not_invoked() {
         let (mut program, main, trigger) = named_program(None);
         let (invoker, other) = if is_main { (main, trigger) } else { (trigger, main) };
         define_halt(&mut program, other);
-        let mut routine = program.write_routine(invoker);
-        let (arguments, if_ignored) = (routine.registers(0), routine.label());
-        routine.push(Instruction::Invoke { routine: main, arguments, if_ignored, is_recursive: true });
-        routine.place(if_ignored);
-        routine.push(Instruction::Halt);
-        program.define(routine);
+        define_routine(&mut program, invoker, |routine| {
+            let (arguments, if_ignored) = (routine.registers(0), routine.label());
+            routine.push(Instruction::Invoke { routine: main, arguments, if_ignored, is_recursive: true });
+            routine.place(if_ignored);
+        });
         let error = BuildError { routine: Some(invoker), instruction: Some(0), fault: BuildFault::MainInvoked };
         assert_eq!(program.build().err(), Some(error));
     }
@@ -1765,14 +1808,13 @@ fn check_registers_of_main() {
         program.define(main_routine);
         let second = program.write_routine(main).registers(3).get(2).unwrap();
 
-        let mut routine = program.write_routine(trigger);
-        let own = routine.arguments().get(1).unwrap();
-        let (highest, raised) = pick(main_register, second, own);
-        let cursor = routine.table_cursor(stored_table(DatabaseId::MAIN), 1);
-        routine.push(Instruction::ChooseRowid { cursor, highest: Some(highest), into: own });
-        routine.push(Instruction::RaiseTo { register: raised, at_least: own });
-        routine.push(Instruction::Halt);
-        program.define(routine);
+        define_routine(&mut program, trigger, |routine| {
+            let own = routine.arguments().get(1).unwrap();
+            let (highest, raised) = pick(main_register, second, own);
+            let cursor = routine.table_cursor(stored_table(DatabaseId::MAIN), 1);
+            routine.push(Instruction::ChooseRowid { cursor, highest: Some(highest), into: own });
+            routine.push(Instruction::RaiseTo { register: raised, at_least: own });
+        });
         (program.build(), trigger)
     };
 
@@ -1840,11 +1882,10 @@ fn check_literals() {
     for (encoding, value, literal) in literals {
         let mut program = ProgramBuilder::new(encoding);
         let main = program.routine("main", 0);
-        let mut routine = program.write_routine(main);
-        let into = routine.registers(1);
-        routine.push(Instruction::Load { value, into });
-        routine.push(Instruction::Halt);
-        program.define(routine);
+        define_routine(&mut program, main, |routine| {
+            let into = routine.registers(1);
+            routine.push(Instruction::Load { value, into });
+        });
         let program = program.build().unwrap();
         assert_eq!(program.explain().next().unwrap().operands, format!("value={literal} into=r0"));
     }
@@ -1856,16 +1897,15 @@ fn check_names_with_line_breaks() {
     let main = program.routine("main", 0);
     let trigger = program.routine("after\ninsert", 0);
     define_halt(&mut program, trigger);
-    let mut routine = program.write_routine(main);
-    let (arguments, into, if_ignored) = (routine.registers(0), routine.register(), routine.label());
-    let call = routine.scalar_call("null\r\nif", uncalled(), Collation::Binary);
-    routine.push(Instruction::Invoke { routine: trigger, arguments, if_ignored, is_recursive: false });
-    routine.push(Instruction::CallScalar { call, arguments, into });
-    let table = routine.virtual_table(documents().named("ma\nin", "do\rcs"));
-    routine.push(Instruction::VirtualConnect { table });
-    routine.place(if_ignored);
-    routine.push(Instruction::Halt);
-    program.define(routine);
+    define_routine(&mut program, main, |routine| {
+        let (arguments, into, if_ignored) = (routine.registers(0), routine.register(), routine.label());
+        let call = routine.scalar_call("null\r\nif", uncalled(), Collation::Binary);
+        routine.push(Instruction::Invoke { routine: trigger, arguments, if_ignored, is_recursive: false });
+        routine.push(Instruction::CallScalar { call, arguments, into });
+        let table = routine.virtual_table(documents().named("ma\nin", "do\rcs"));
+        routine.push(Instruction::VirtualConnect { table });
+        routine.place(if_ignored);
+    });
 
     let lines: Vec<ExplainLine> = program.build().unwrap().explain().collect();
     let (carriage_return, line_feed) = (escaped("000d"), escaped("000a"));
