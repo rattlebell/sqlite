@@ -8,7 +8,23 @@ the message of SQLite, never a panic.
 `near "x": syntax error`. A statement can hold personal data, so treat the text of an error like the statement itself: a
 log that may not hold the one may not hold the other.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/text.rt` and `src/settings.rt` state in the words of
+`specs/Text.antt` and `specs/Settings.antt`:
+
+- A `Text` never holds a NUL. `Text::new` returns `None` exactly for bytes that hold one, and else a text of exactly
+  these bytes, which `as_bytes` returns.
+- `eq_ignore_case` answers whether two texts have the same length and at each place the same byte but for the case of A
+  to Z. No other byte folds, and the answer is an equivalence.
+- No limit in a `Limits` is ever above the default of SQLite. The default holds each of these defaults, `set` changes the
+  one limit it names to the smaller of the value and the default, and `get` returns what a limit holds.
+- These functions are total: none panics and each ends, so a `#[total]` caller can call them. For `Text::new` that rests
+  on the conversion of its argument into bytes, which has to be total too.
+
+Not proven: every other public function is partial, so a `#[total]` caller cannot call it yet, and no contract says what
+the tokenizer, `is_complete`, the parser, and the printer return. That holds as well for what `Display` and `Debug`
+write.
 
 ## Example
 
