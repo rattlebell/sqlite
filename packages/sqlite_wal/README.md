@@ -95,6 +95,8 @@ Of the index beside the log, for any bytes that it holds:
   finds each committed frame that holds a page, meets nothing else but entries behind the committed ones, and ends. For
   what was left this assumes that it has the slots of the committed frames as they were, entries behind them alone in
   others, and an empty slot.
+- The same holds for the frames that a reader relies on while a recovery writes, under the same assumption on what it
+  found, and where some slot is empty both in that and in its new table.
 - A commit writes the numbers of its pages, then these slots, and then zeros over what a writer left behind them
   (`index/segment.rt`). A recovery writes the same for all frames of a region, from the table that the index has to the
   new one at once.
@@ -116,10 +118,10 @@ Not proven, only tested:
 - The header that a recovery, a commit, and a new start of the log give the index, and whether two headers tell of the
   same commit (`core/index/header`). The marks that a recovery and a new start leave (`core/index/marks`), and the lock
   that keeps what a transaction reads in its place (`core/index/lock`).
-- That another program sees the writes of the index in the order that these functions give, which frames of which regions
-  a commit and a recovery hand to them, and that what they hand over as found has all the slots of a region
-  (`src/shared_index.rt`). That what a crash left in the hash slots is as the claim on them assumes. That during a
-  recovery, which goes from what it found to the new table at once, a region keeps an empty slot.
+- That another program sees the writes of the index in the order that these functions give, and which frames of which
+  regions a commit and a recovery hand to them (`src/shared_index.rt`). That a commit takes out what a writer left
+  wherever there is something: it looks at one page number behind the committed frames for that. That what a crash left
+  in the hash slots is as the claims on them assume, with an empty slot that a recovery does not fill.
 - That the entries of a page rise from its own hash slot on. The C library relies on it: it takes the last one that it
   meets, where the format asks for the greatest.
 - That a connection builds an index anew whose header does not count (`src/begin.rt`).
