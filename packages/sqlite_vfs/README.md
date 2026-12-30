@@ -7,18 +7,27 @@ path or content.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/core/byte_range.rt` state in the words of
-`specs/ByteRange.antt`:
+`bell check` proves these claims, which the contracts in `src/core/` state in the words of `specs/`:
 
 - Every `ByteRange` holds at least one byte and ends at most at 2^63 - 1, the largest offset of Linux.
 - `ByteRange::new` returns the range with exactly the start and the length it was given where these two are such a
   range, and `InvalidByteRange` exactly where they are none.
 - `start` and `length` return the two numbers, and `end` returns their sum, which never overflows.
-- These four functions are total: none panics and each ends, so a `#[total]` caller can call them.
+- The table of locks that a file of `MemoryVfs` keeps never holds two locks that exclude each other: at each byte one
+  handle has an exclusive lock, or any number of handles have shared ones.
+- That table refuses a lock exactly where another handle holds one on a byte of the range and one of the two is
+  exclusive, and then it stays as it was. A lock it grants, and an unlock, change the bytes of the range for that handle
+  alone, so what the handle holds before and after the range stays. The search for a lock of another handle finds one
+  exactly where there is one.
+- The locks 0 to 7 of `SharedMemory` stand for the bytes 120 to 127 of its file, one each, never for the byte 128, by
+  which everybody who uses the memory counts. An empty range of locks, or one past the last, stands for none.
+- None of these functions panics, and each ends. A `#[total]` caller can call the four of `ByteRange`, which are public.
 
-Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. That
-holds for what a file system reads, writes, and locks, for how `MemoryVfs` finds that two ranges overlap, and for the
-texts that `Display` and `Debug` write.
+Not proven: every other public function is partial and states no contract, so a `#[total]` caller cannot call it yet.
+That holds for `Vfs`, `VfsFile`, and `SharedMemory`. So the claims on locks end at the table: that the handles of a file
+in memory have numbers of their own and ask the table one at a time, and that the locks of Linux exclude each other as
+these do, is no part of them. What a file system reads and writes is not proven either, nor are the texts that `Display`
+and `Debug` write.
 
 ## Words for a crash
 
