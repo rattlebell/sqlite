@@ -10,8 +10,38 @@ resolves no name, and chooses no plan: the planner builds programs with the buil
 
 `bell check` proves the claims below. They are about what the machine decides, over values alone, and not about how it
 carries that out. The decisions are functions within the package and no part of its API: their contracts stand beside
-them in `src/core/`, in the words of `specs/`. None of them panics, and each ends.
+them in `src/core/`, in the words of `specs/`. Each ends, and none panics but for the two that count the changes of a
+transaction, which do so past `u64::MAX` changes.
 
+- **A statement that ends** commits its transaction with what it changed only after no failure or `FAIL`, and only where
+  no foreign key is violated. It commits without that only where no key was violated before the statement. A transaction
+  that met damage is never committed, be it before the statement or by it, nor one whose statement runs within another.
+  What becomes of the transaction, what the statement is refused for, and whether the transaction counts as damaged from
+  then on is stated for every case.
+- **A `COMMIT`** goes through exactly where a transaction was begun by hand, no statement writes, no foreign key is
+  violated, and no damage was met. Else it names what is in the way, a violated key before the damage.
+- **The order of a commit** has each database that the transaction writes once: copies, then the durable ones with the
+  changed one in front, then the temporary one. Of the durable ones only the first can fail the commit, and nothing
+  behind it can: another durable one is undone alone, and the temporary one loses its changes.
+- **A commit that fails** leaves the transaction open exactly where another program is in its way and the transaction
+  was begun by hand. A step of a copy leaves its transaction open exactly where that is sound and either a part of the
+  copy is left or another program is in the way.
+- **The changes of a transaction** are of one durable database at most: a change of another one is refused. One that did
+  not come about is taken back, unless another change was noted behind it.
+- **Whether a foreign key is violated** is told by two counts, for which SQLite has three rules. A commit wants
+  their sum to be 0, a jump of a program wants each to be 0, and the drop of a constraint wants neither to be above 0.
+  Each answer follows its rule, and a sum too large for an `i64` is a violation.
+- **A statement that could not begin** rolls the transaction back exactly where its files failed or the failure costs
+  it. One that begins gets a savepoint exactly where its changes may have to be undone without those of others.
+- **A statement nested in another one** that begins to write makes the outer one write with it exactly where that only
+  read so far and is not at work for the transaction as a whole. A failure of the nested one ends every statement around
+  it exactly where it cost the transaction or was an interrupt, else the next one alone where a row was given out
+  before, and else none.
+- **A virtual table** hears of a savepoint that opens, but not of one of a statement that runs within a call of it, nor
+  of one of a statement that calls no virtual table. It hears that one is released or gone back to exactly where it
+  knows of it.
+- **What `changes()` shows** is the count of a statement that ended well or by `FAIL` and left the transaction in place,
+  and 0 after any other.
 - **A database for one call alone**, such as a checkpoint or a step of a backup, is given exactly where no transaction
   was begun by hand, no running statement names the database, nothing written to it waits for a commit, and no virtual
   table takes part in the transaction.
@@ -32,9 +62,9 @@ them in `src/core/`, in the words of `specs/`. None of them panics, and each end
 `DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one. It is
 total, so a `#[total]` caller can call it.
 
-Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. Of the
-claims above it is not proven that the machine asks for each decision and does as it says, nor that the bytes it counts
-are the sum of all open temporary files, since each contract is about one call.
+Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. That the
+machine asks for each decision with what is true of the transaction, and does as it says, is tested and not proven. Nor
+is it proven that the bytes it counts are the sum of all open temporary files, since each contract is about one call.
 
 ## Example
 
@@ -368,13 +398,15 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   its file, that database is rolled back alone, the other statements over it end as below, and the commit stands. Where
   the temporary one fails, the answer is `VmError::TemporaryLost`: the durable changes stay, and those of the temporary
   database are gone.
-- A rollback of the whole transaction ends every other running statement that used what it undid. The next step of such
-  a statement is `VmError::AbortedByRollback`, once. `ROLLBACK TO` does so to each one that writes, and to those over a
-  database whose schema the transaction changed.
+- A rollback of the whole transaction ends every other running statement that used what it undid, or that violated or
+  mended a key which waits for the end of the transaction, since the rollback forgets that. The next step of such a
+  statement is `VmError::AbortedByRollback`, once. `ROLLBACK TO` does so to each one that writes or changed such a key,
+  and to those over a database whose schema the transaction changed.
 - A transaction that met damage takes no change and no commit any more, only its rollback.
 - A statement that fails under autocommit as the last one that writes, while others read, is undone to its savepoint,
   and the rest of the transaction, which is empty then, is committed. SQLite rolls back there. `Btree::rollback` takes
-  the place of every cursor, so the statements that read would end.
+  the place of every cursor, so the statements that read would end. Only where one of these counted a violated key
+  before, the transaction is rolled back here too.
 - A full disk and a value that is too long undo the statement alone where SQLite keeps a journal of it, and else the
   whole transaction, also one begun by hand. Only a long value under a statement that just reads costs nothing. SQLite
   keeps a journal of a program that can write several rows and can fail by itself. The first is what

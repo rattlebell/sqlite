@@ -18,7 +18,7 @@ use crate::core::transaction::{
     access_of, access_with_nested_writer, begins_to_write_with_nested, decide_commit, end_failed_begin, end_statement,
     order_commit, stays_open_after_copy_step, CommitDecision, CommitRequest, DatabaseRole, DeferredViolations, Ending,
     FailedBegin, FailedBeginFate, FailedCommitFate, Outcome, StatementAccess, StatementInTransaction,
-    TransactionNotes,
+    StatementSurroundings, TransactionNotes,
 };
 use crate::core::whole_database::{decide_exchange, DatabaseUsers, ExchangeDecision};
 use crate::error::{CallError, StatementFailure, VmError};
@@ -59,7 +59,13 @@ struct RunningStatement {
     /// Whether the transaction was rolled back under it, for its own failure or that of one nested in it.
     has_lost_transaction: bool,
     immediate_violations: i64,
-    /// Those of the transaction as its savepoint opened, which come back when it is undone.
+    /// Whether it, or a statement nested in it, changed the count of the violations that wait for the end of the
+    /// transaction, by a key it violated or by one it mended. A rollback forgets either, so it ends the statement too.
+    /// Only a `root` says it, whose end takes the nested ones along. It can say so too long, where the nested one was
+    /// undone alone or an open savepoint might bring the count back. A rollback then ends it without need, but none
+    /// leaves it running with a change of the count forgotten.
+    has_counted_waiting: bool,
+    /// The notes of the transaction as its savepoint opened, which come back when it is undone.
     notes_before: TransactionNotes,
     /// `Session::schema_change_count` as its savepoint opened. The changes behind that go when it is undone.
     schema_changes_before: u64,
@@ -396,6 +402,10 @@ impl Session {
         self.is_deferring = is_deferring;
         if !is_deferring {
             self.notes.violations = DeferredViolations::default();
+            // An undo to a savepoint that is open brings back those from before it.
+            if self.savepoint_count() == 0 {
+                self.running.values_mut().for_each(|running| running.has_counted_waiting = false);
+            }
         }
     }
 
@@ -408,10 +418,8 @@ impl Session {
     pub(crate) fn access_of_next(&self, program: &Program) -> StatementAccess {
         let is_other_running = !self.running.is_empty();
         access_of(
-            program.changes_something(),
-            program.changes_one_virtual_row(),
-            self.is_autocommit,
-            is_other_running,
+            program.writes(),
+            StatementSurroundings { is_autocommit: self.is_autocommit, is_other_running },
         )
     }
 
@@ -453,6 +461,7 @@ impl Session {
             is_destroying: false,
             has_lost_transaction: false,
             immediate_violations: 0,
+            has_counted_waiting: false,
             notes_before: TransactionNotes::default(),
             schema_changes_before: 0,
         };
@@ -499,9 +508,8 @@ impl Session {
             let Some(host) = self.running.get(statement) else { continue };
             let is_beside = |other: &RunningStatement| other.root != host.root;
             let is_other_running = host.root != *statement || self.running.values().any(is_beside);
-            let is_autocommit = self.is_autocommit;
-            let access =
-                access_with_nested_writer(host.access, host.is_transacting, is_autocommit, is_other_running);
+            let around = StatementSurroundings { is_autocommit: self.is_autocommit, is_other_running };
+            let access = access_with_nested_writer(host.access, host.is_transacting, around);
             if access == host.access {
                 continue;
             }
@@ -644,6 +652,7 @@ impl Session {
             statement: self.in_transaction(statement, running.access, running.is_journaled),
             immediate_violations: running.immediate_violations,
             deferred_violations: self.notes.violations,
+            violations_before: running.notes_before.violations,
             is_damaged: self.is_damaged(),
             is_nested: running.root != statement,
         }))
@@ -669,15 +678,20 @@ impl Session {
     /// Counts violations of foreign keys, those of immediate ones with the deferred ones while `is_deferring`.
     /// `OP_FkCounter`.
     pub(crate) fn count_violations(&mut self, statement: StatementId, timing: ViolationTiming, amount: i64) {
-        let counter = match timing {
+        let Some(running) = self.running.get_mut(&statement) else { return };
+        let waiting = match timing {
             ViolationTiming::Deferred => &mut self.notes.violations.deferred,
             ViolationTiming::Immediate if self.is_deferring => &mut self.notes.violations.postponed,
             ViolationTiming::Immediate => {
-                let Some(running) = self.running.get_mut(&statement) else { return };
-                &mut running.immediate_violations
+                running.immediate_violations = running.immediate_violations.saturating_add(amount);
+                return;
             }
         };
-        *counter = counter.saturating_add(amount);
+        *waiting = waiting.saturating_add(amount);
+        let root = running.root;
+        if let Some(root) = self.running.get_mut(&root) {
+            root.has_counted_waiting = true;
+        }
     }
 
     /// Whether no key of `timing` is violated.
@@ -970,9 +984,9 @@ impl Session {
         Ok(())
     }
 
-    /// Rolls back every database that writes, which ends the transaction and each statement that uses one of them, but
-    /// for those of `own`: the one that asks for it and the ones around it. The first error counts, and the others are
-    /// rolled back all the same. `sqlite3RollbackAll` in `main.c`.
+    /// Rolls back every database that writes, which ends the transaction and each statement that uses one of them or
+    /// changed the count of the violations that wait, but for those of `own`: the one that asks for it and the ones
+    /// around it. The first error counts, and the others are rolled back all the same. `sqlite3RollbackAll` in `main.c`.
     pub(crate) fn roll_back(&mut self, own: &[StatementId]) -> Result<(), VmError> {
         self.note_undoing(0);
         let mut answer = Ok(());
@@ -981,7 +995,9 @@ impl Session {
             answer = answer.and(ChangeableTrees::of(trees).trees_to_change().rollback());
             undone.push(database);
         }
-        self.abort_others(own, |other| undone.iter().any(|database| other.uses(*database)));
+        self.abort_others(own, |other| {
+            other.has_counted_waiting || undone.iter().any(|database| other.uses(*database))
+        });
         self.running.values_mut().for_each(RunningStatement::lose_savepoint);
         for statement in own {
             if let Some(running) = self.running.get_mut(statement) {
@@ -997,8 +1013,9 @@ impl Session {
         self.is_autocommit = true;
         self.health = Health::Sound;
         self.savepoints.clear();
+        // With no savepoint left, this also clears `has_counted_waiting` of the statements that go on.
+        self.set_deferring(false);
         self.notes = TransactionNotes::default();
-        self.is_deferring = false;
         self.databases.values_mut().for_each(|connected| connected.schema.end_transaction());
     }
 
@@ -1110,7 +1127,9 @@ impl Session {
         let with_other_schema = self.roll_back_to_place(place, 0)?;
         self.writing().for_each(|(_, _, trees)| trees.end_open_values());
         self.abort_others(own, |other| {
-            other.is_writing() || with_other_schema.iter().any(|database| other.uses(*database))
+            other.is_writing()
+                || other.has_counted_waiting
+                || with_other_schema.iter().any(|database| other.uses(*database))
         });
         // The savepoint of a statement stood above this one.
         self.running.values_mut().for_each(RunningStatement::lose_savepoint);
