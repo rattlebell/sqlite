@@ -62,18 +62,19 @@ one that the contract names, with what it holds.
 
 - A number and a varint read back as they were written, every number of 64 bits among them. A varint takes 1 to 9 bytes,
   and no bytes that read as its number are fewer.
-- A write changes neither how many bytes a page has nor any byte beside its own.
+- A write changes neither how many bytes a page has nor any byte or number beside its own.
 - The flags of a `PageKind` read back as that kind, and no other byte reads as a kind.
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
 - A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
 - The header of a database, the header of a page, a cell pointer, a free block, a cell, an overflow page, the head of a
-  trunk, and an entry of the pointer map read back as they were written. An overflow page that was read stays as it was
-  where that is written to it again.
+  trunk, and an entry of the pointer map read back as they were written, also where the pages that a header or a cell
+  names have to be pages. What stays of a payload in its cell stands where the cell says. An overflow page that was read
+  stays as it was where that is written to it again.
 - No cell reaches behind the usable bytes of its page, whatever these are, and no entry of the pointer map does.
 - A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
-- A leaf that is added is the last one of its trunk, the last one fills the place of one that is taken, and every other
-  leaf stays.
+- A leaf that is written to a trunk, as `add_leaf` does at its end and `take_leaf` in the place of the one that leaves,
+  reads back from there, and every other leaf stays.
 - After a commit the header states the pages that the commit leaves.
 - A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
   the length of its header are numbers of 64 bits. That length counts itself.
@@ -154,7 +155,8 @@ The database header:
   gives it.
 - `FormatVersion`: `RollbackJournal` or `WriteAheadLog`, what a program has to know to read the file. `WriteVersion`,
   what it has to know to write it: `Known(FormatVersion)`, or `Unknown(LaterVersion)` from a later SQLite.
-  `WriteVersion::from_number(number)` makes either, and nothing else makes a `LaterVersion`.
+  `WriteVersion::from_number(number)` makes either, and nothing else makes a `LaterVersion`, whose `get()` is its
+  number.
 - `HeaderFields { tree: TreeFields, caller: CallerFields }`: the fields above the pager, those the trees write and those
   their caller writes, with `auto_vacuum()`. The `encoding` of the latter is `None` while that is open, up to the first
   table: `DatabaseHeader::new` leaves it so, and the file holds a 0.
