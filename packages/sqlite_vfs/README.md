@@ -7,7 +7,7 @@ path or content.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/core/` state in the words of `specs/`:
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
 
 - Every `ByteRange` holds at least one byte and ends at most at 2^63 - 1, the largest offset of Linux.
 - `ByteRange::new` returns the range with exactly the start and the length it was given where these two are such a
