@@ -32,9 +32,9 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 A database in WAL mode is shared as in SQLite: any number of `Pager`s and of programs with the C library read it while
 one of them writes.
 
-- **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
-  where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
-  each package.
+- **Contracts and proofs come package by package.** A package that has them holds the folder `specs/`, and its README
+  says what is proven. No theorem covers what any other function returns, also where `bell check`, the verified build of
+  bell, accepts its package.
 - **Versions start at 0.1.0.** Under 0.x a minor version may break the API.
 
 ## Using a version early
@@ -59,6 +59,9 @@ Inside this repository every package reaches the build by path, so neither hold 
 | Path                              | What it holds                                                                             |
 | --------------------------------- | ----------------------------------------------------------------------------------------- |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`                       |
+| `packages/<name>/specs`           | the words of the contracts of a package, where it states any                              |
+| `packages/<name>/lemmas`          | what follows from these words, of which `Laws.antt` is for the proofs of other packages   |
+| `packages/<name>/proofs`          | the loop invariants, the written proofs, and the tactic that proves every other goal      |
 | `tests`                           | `test_program`, the one private test program of every package                             |
 | `tests/<name>`                    | the private crate with the checks of one package against known answers                    |
 | `tests/support`                   | the private crate with what the checks of several packages share                          |
@@ -74,7 +77,8 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `scripts/public-tests`            | the readers of the public tests, what runs them, and the lists of what fails and passes   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `scripts/rules`                   | the rules of CONTRIBUTING.md that `scripts/check.sh` holds, with their tests              |
-| `scripts/text`                    | the search for a nested block that `rules` and `grammar` share, with its tests            |
+| `scripts/text`                    | how `rules` and `grammar` read a source, past comments and nested blocks, with its tests  |
+| `scripts/test-folder.mjs`         | the folder that a test of the scripts works in                                            |
 | `package.json`                    | pins the bell that builds, tests, proves, and publishes, on every machine and in CI       |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 
