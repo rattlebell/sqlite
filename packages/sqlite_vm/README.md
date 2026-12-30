@@ -84,9 +84,22 @@ Of the machine. These decisions, and the search for a ring, are functions within
   none has it. A release closes exactly that savepoint and the younger ones. A rollback to it closes the younger ones
   alone and brings back what was noted as it was opened.
 
-`DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one, and
-`TableDeclaration::key_instead_of_rowid` answers `None` exactly for a table with a rowid. Both are total, as are
-`TableDeclaration::columns` and `RegisterRange::len`, so a `#[total]` caller can call them.
+Of a call of a routine as it runs. These steps are no part of the API either. Each panics only for a handle that the
+routine does not have, or where no instruction is left.
+
+- **Where a call stands** stays within its routine: the next instruction, where each subroutine goes back to, and where
+  each coroutine goes on. This holds for every step, for a label that the routine has and a call that stood within it
+  before, and for going on behind an instruction that can, in a routine that ends as a built one does.
+- **A step** goes exactly where its instruction says and changes nothing else. A `Return` goes behind the last `Gosub`
+  of its subroutine, a `Yield` behind the `Resume` it answers, and a `Resume` of a coroutine that runs or has ended to
+  `if_ended`. A `Once` is a first pass exactly one time in a call.
+- **The registers of a call** are as many as its routine has, to its end. It begins with its arguments in the first ones
+  and NULL in the others, and a write changes only the registers it names.
+
+`DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one,
+`TableDeclaration::key_instead_of_rowid` answers `None` exactly for a table with a rowid, and `SubtypedValue::from`
+gives the value with nothing noted beside it. They are total, as are `TableDeclaration::columns` and
+`RegisterRange::len`, so a `#[total]` caller can call them.
 
 Not proven: every other function is partial, and one not named here states no contract, so a `#[total]` caller cannot
 call it yet. `ProgramBuilder::build` is partial as well, and nothing is proven of an `Err` of it: neither that it
@@ -97,7 +110,9 @@ key has no more values than the order has columns.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
-bytes that the machine counts are the sum of all open temporary files, since each contract is about one call.
+bytes that the machine counts are the sum of all open temporary files, since each contract is about one call. Nor that
+the machine moves each call in its own routine and with the handles of that, what a copy of registers leaves in them, or
+that reading a register as a borrowed value cannot panic.
 
 ## Example
 
