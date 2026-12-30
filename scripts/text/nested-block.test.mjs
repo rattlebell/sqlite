@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { findNestedBlockEnd } from './nested-block.mjs';
+import { blockMarks, findNestedBlockEnd } from './nested-block.mjs';
 
-const braces = { pattern: /[{}]/gu, opening: '{' };
+const braces = blockMarks['{'];
 const commentMarks = { pattern: /\/\*|\*\//gu, opening: '/*' };
 
 describe('findNestedBlockEnd', () =>

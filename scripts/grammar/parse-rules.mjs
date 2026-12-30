@@ -2,13 +2,11 @@
 // and their actions stand here alone.
 
 import { blankC } from '../text/blank-source.mjs';
-import { findNestedBlockEnd } from '../text/nested-block.mjs';
-
-const blockMarks = { pattern: /[{}]/gu, opening: '{' };
+import { blockMarks, findNestedBlockEnd } from '../text/nested-block.mjs';
 
 const findBlockEnd = (source, start) =>
 {
-  const end = findNestedBlockEnd(source, start, blockMarks);
+  const end = findNestedBlockEnd(source, start, blockMarks['{']);
 
   if (end === null)
   {

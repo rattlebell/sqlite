@@ -1,7 +1,7 @@
 // The rules of CONTRIBUTING.md that no compiler holds, and the column "Builds on" of the README.
 
-import { anttWordBreaks, blankAntt, splitRattle } from '../text/blank-source.mjs';
-import { findNestedBlockEnd } from '../text/nested-block.mjs';
+import { ANTT_WORD_BREAKS, blankAntt, splitRattle } from '../text/blank-source.mjs';
+import { blockMarks, findNestedBlockEnd } from '../text/nested-block.mjs';
 import { parseMarkdownTable } from './markdown-table.mjs';
 
 const unconfinedFilePaths = ['packages/sqlite/src/connection.rt', 'packages/sqlite_vfs/src/linux.rt'];
@@ -406,8 +406,22 @@ const buildHiddenModuleSearch = (files) =>
   };
 };
 
-const anttWordStart = `(?<![^${anttWordBreaks}])`;
-const anttWordEnd = `(?![^${anttWordBreaks}])`;
+// A word between marks, such as «axiom», is a name and never a word of the language, so it has none of these edges.
+const anttWordStart = `(?<![^${ANTT_WORD_BREAKS}]|«)`;
+const anttWordEnd = `(?![^${ANTT_WORD_BREAKS}]|»)`;
+
+// A name means the same with marks and without them.
+const buildAnttNameSource = (name) =>
+{
+  return `(?:«${name}»|${anttWordStart}${name}${anttWordEnd})`;
+};
+
+// The word use behind a path, which can take levels such as {𝓁} before it, and the names it brings: they end with a
+// brace or with the line, but go on in the indented lines behind it.
+const anttUseListSource = `\\s*(?:\\{[^{}]*\\}\\s*)?use${anttWordEnd}(?:[^\\n{}]|\\n(?=\\s*[ \\t]))*`;
+
+const axiomModuleSource =
+  `${buildAnttNameSource('Prim')}(?:\\s*\\.\\s*(?:\\{[^{}]*)?|${anttUseListSource})${buildAnttNameSource('Axiom')}`;
 
 // What neither an .antt file nor a contract of an .rt file may hold. bell check refuses both too, but takes half an
 // hour longer.
@@ -415,32 +429,64 @@ const proofSearches = [
   {
     rule: 'rule 5',
     isSearchedIn: () => true,
-    pattern: new RegExp(`${anttWordStart}(?:axiom|Prim\\s*\\.\\s*Axiom)${anttWordEnd}`, 'gu'),
+    pattern: new RegExp(`${anttWordStart}axiom${anttWordEnd}|${axiomModuleSource}`, 'gu'),
     formatFault: () => 'a proof takes an axiom',
   },
   {
+    // A goal prints _ as ?12 and as ?ℓ3, which are no holes.
     rule: 'rule 5',
     isSearchedIn: () => true,
-    pattern: new RegExp(`${anttWordStart}\\?|\\{!`, 'gu'),
+    pattern: new RegExp(`${anttWordStart}\\?(?!ℓ?\\d+${anttWordEnd})|\\{!`, 'gu'),
     formatFault: () => 'a proof has a hole, so its goal is unproven',
   },
 ];
 
+const privateSpecSource =
+  `(?:${anttWordStart}\\*${anttWordEnd}|${buildAnttNameSource('Lemmas')}(?!\\s*\\.\\s*Laws${anttWordEnd}))`;
+
+const offeredSpecSource = `\\s*\\.\\s*(?!${privateSpecSource})[^${ANTT_WORD_BREAKS}]`;
+const offeredSpecListSource = `(?!${anttUseListSource}${privateSpecSource})${anttUseListSource}`;
+
+// What may stand behind the name of a crate.
+const offeredPartSource =
+  `\\s*\\.\\s*(?:types${anttWordEnd}|specs${anttWordEnd}(?:${offeredSpecSource}|${offeredSpecListSource}))`;
+
 // Holds the proofs of one package to what each other one offers them. A package names its own parts by whole paths too.
 const buildForeignPartSearch = (packageName) =>
 {
-  const otherCrateSource = `${CRATE_NAME_PREFIX}(?!${packageName}\\b)\\w+\\b`;
-  const privateLemmaSource = '\\s*\\.\\s*Lemmas\\b(?!\\s*\\.\\s*Laws\\b)';
+  const otherCrateSource = buildAnttNameSource(`${CRATE_NAME_PREFIX}(?!${packageName}\\b)\\w+`);
 
   return {
     rule: 'rule 5',
     isSearchedIn: (path) => path.startsWith(`packages/${packageName}/`),
-    pattern: new RegExp(
-      `\\bRattle\\s*\\.\\s*${otherCrateSource}(?!\\s*\\.\\s*(?:types\\b|specs\\b(?!${privateLemmaSource})))`,
-      'gu',
-    ),
-    formatFault: (cratePath) => `a proof names more of ${cratePath} than specs, specs.Lemmas.Laws, and types`,
+    pattern: new RegExp(`${otherCrateSource}(?!${offeredPartSource})`, 'gu'),
+    formatFault: (crateName) =>
+      `a proof names more of ${crateName} than it offers: write a whole path to its types, to specs.<Module>, or to ` +
+      'specs.Lemmas.Laws',
   };
+};
+
+const requiresPattern = new RegExp(`${anttWordStart}requires\\s*(?:\\*\\s*)?(?:\\w+\\s*)?\\{`, 'gu');
+
+// The contracts are blank in the code, so a brace behind the word fn is that of the body.
+const openPublicSignaturePattern = /\bpub\s+(?:[a-z]+\s+)*fn\b(?:(?!\bfn\s+[\w$])[^{}])*$/u;
+
+const findPublicRequiresBreaches = (path, { code, antt }) =>
+{
+  if (!path.startsWith('packages/'))
+  {
+    return [];
+  }
+
+  return Array.from(antt.matchAll(requiresPattern))
+    .filter((match) => openPublicSignaturePattern.test(code.slice(0, match.index)))
+    .map((match) =>
+      formatBreach(
+        'rule 5',
+        formatPlace(path, antt, match.index),
+        'a public function states a requires, so each caller owes a proof: answer bad input with an Err',
+      ),
+    );
 };
 
 const findSearchBreaches = (path, text, searches) =>
@@ -461,39 +507,45 @@ const allowedRootLinesPattern = new RegExp(
 
 const proofFilePathPattern = /^packages\/[^/]+\/(?:lemmas|proofs|specs)\/.+\.antt$/u;
 
-const specExportsPathPattern = /^packages\/[^/]+\/specs\/Lib\.antt$/u;
-
 // The names that a pub from or a pub use line brings can go on in the indented lines behind it.
 const allowedSpecExportsPattern =
   /^(?:(?:pub mod\b[^\n]*|pub (?:from|use)\b[^\n]*(?:\n[ \t]+[^\n]*)*|[ \t]*)(?:\n|$))*/u;
 
-// At most one breach, at the first place behind the allowed lines.
-const findOtherLineBreaches = ({ rule, path, text, allowedLinesPattern, fault }) =>
-{
-  const allowedLines = allowedLinesPattern.exec(text)[0];
+// The files that hold lines of a few kinds alone. The pattern of these lines matches from the start of the text on.
+const lineRules = [
+  {
+    rule: 'rule 1',
+    pathPattern: rootPathPattern,
+    allowedLinesPattern: allowedRootLinesPattern,
+    fault: 'the root holds more than doc comments, #![total], mod lines, and pub use lines',
+  },
+  {
+    rule: 'rule 5',
+    pathPattern: /^packages\/[^/]+\/specs\/Lib\.antt$/u,
+    allowedLinesPattern: allowedSpecExportsPattern,
+    fault: 'the file holds more than pub mod, pub from, and pub use lines: a word stands in the file of its module',
+  },
+];
 
-  return allowedLines.length === text.length
-    ? []
-    : [formatBreach(rule, formatPlace(path, text, allowedLines.length), fault)];
+// At most one breach for each rule, at the first place behind the allowed lines.
+const findOtherLineBreaches = (path, text) =>
+{
+  return lineRules
+    .filter((lineRule) => lineRule.pathPattern.test(path))
+    .map((lineRule) => ({ ...lineRule, allowedLength: lineRule.allowedLinesPattern.exec(text)[0].length }))
+    .filter(({ allowedLength }) => allowedLength < text.length)
+    .map(({ rule, fault, allowedLength }) => formatBreach(rule, formatPlace(path, text, allowedLength), fault));
 };
 
 const findSourceBreaches = (file, searches) =>
 {
-  const { code, contracts } = splitRattle(file.text);
-  const rootBreaches = rootPathPattern.test(file.path)
-    ? findOtherLineBreaches({
-        rule: 'rule 1',
-        path: file.path,
-        text: code,
-        allowedLinesPattern: allowedRootLinesPattern,
-        fault: 'the root holds more than doc comments, #![total], mod lines, and pub use lines',
-      })
-    : [];
+  const { code, antt } = splitRattle(file.text);
 
   return [
-    ...rootBreaches,
+    ...findOtherLineBreaches(file.path, code),
     ...findSearchBreaches(file.path, code, searches.code),
-    ...findSearchBreaches(file.path, contracts, searches.proof),
+    ...findSearchBreaches(file.path, antt, searches.proof),
+    ...findPublicRequiresBreaches(file.path, { code: code, antt: antt }),
     ...findModuleEdgeBreaches(file.path, code),
   ];
 };
@@ -506,17 +558,8 @@ const findProofBreaches = (file, searches) =>
   }
 
   const proof = blankAntt(file.text);
-  const exportBreaches = specExportsPathPattern.test(file.path)
-    ? findOtherLineBreaches({
-        rule: 'rule 5',
-        path: file.path,
-        text: proof,
-        allowedLinesPattern: allowedSpecExportsPattern,
-        fault: 'the file holds more than pub mod, pub from, and pub use lines: a word stands in the file of its module',
-      })
-    : [];
 
-  return [...exportBreaches, ...findSearchBreaches(file.path, proof, searches.proof)];
+  return [...findOtherLineBreaches(file.path, proof), ...findSearchBreaches(file.path, proof, searches.proof)];
 };
 
 const findFileBreaches = (file, searches) =>
@@ -656,12 +699,6 @@ const parseExports = (packageName, code) =>
 
 const definitionPattern =
   /(?<attributes>(?:#\s*\[[^\]]*\]\s*)*)\bpub\s+(?<kind>enum|fn|struct|trait|type)\s+(?<name>\w+)/gu;
-
-const blockMarks = {
-  '<': { pattern: /[<>]/gu, opening: '<' },
-  '{': { pattern: /[{}]/gu, opening: '{' },
-  '(': { pattern: /[()]/gu, opening: '(' },
-};
 
 const removeBracketed = (text) =>
 {
