@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { devNull } from 'node:os';
 import { describe, it } from 'node:test';
 
+import { withTestFolder } from '../test-folder.mjs';
 import {
   findNamedPullRequestNumbers,
   findUnreleasedChanges,
@@ -86,9 +85,7 @@ describe('mergeLogArguments', () =>
 {
   it('reads the merges of origin/main, also on a branch that stands behind it', async () =>
   {
-    const repositoryFolder = await mkdtemp(join(tmpdir(), 'sqlite-merge-log-'));
-
-    try
+    await withTestFolder({}, (repositoryFolder) =>
     {
       runGit(repositoryFolder, ['init', '--quiet', '--initial-branch=main']);
       runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'chore(repo): start']);
@@ -112,11 +109,7 @@ describe('mergeLogArguments', () =>
       assert.deepEqual(parseMergeLog(runGit(repositoryFolder, mergeLogArguments)), [
         { number: 9, title: 'feat(hex): decode upper case digits' },
       ]);
-    }
-    finally
-    {
-      await rm(repositoryFolder, { recursive: true, force: true });
-    }
+    });
   });
 });
 

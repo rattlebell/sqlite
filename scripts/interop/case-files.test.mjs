@@ -1,32 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
+import { withTestFolder } from '../test-folder.mjs';
 import { loadCases, takeShare } from './case-files.mjs';
 
-// Calls check with the URL of a folder that holds files, the text of each by its path.
-const withCasesFolder = async (files, check) =>
+// Calls check with the URL of a folder that holds files.
+const withCasesFolder = (files, check) =>
 {
-  const folder = await mkdtemp(join(tmpdir(), 'interop-cases-'));
-
-  try
-  {
-    await mkdir(join(folder, 'json'));
-
-    for (const [path, text] of Object.entries(files))
-    {
-      await writeFile(join(folder, path), text);
-    }
-
-    await check(pathToFileURL(`${folder}/`));
-  }
-  finally
-  {
-    await rm(folder, { recursive: true });
-  }
+  return withTestFolder(files, (folder) => check(pathToFileURL(`${folder}/`)));
 };
 
 describe('loadCases', () =>

@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { describe, it } from 'node:test';
 
+import { withTestFolder } from '../test-folder.mjs';
 import { createDatabase, formatCommand, parseAnswer, runWithSqlite } from './sides.mjs';
 
 describe('formatCommand', () =>
@@ -31,45 +30,36 @@ describe('parseAnswer', () =>
 
 describe('runWithSqlite', () =>
 {
-  let folder = null;
-
-  before(async () =>
+  const runWork = (work) =>
   {
-    folder = await mkdtemp(join(tmpdir(), 'sqlite-benchmark-test-'));
-  });
+    return withTestFolder({}, (folder) =>
+    {
+      const path = join(folder, 'work.db');
+      createDatabase(path, [
+        { sql: 'CREATE TABLE a (b)', rows: [[]] },
+        { sql: 'INSERT INTO a VALUES (?)', rows: [[1], [2], [3]] },
+      ]);
+      const { rowCount, changeCount } = runWithSqlite(path, work);
 
-  after(async () =>
-  {
-    await rm(folder, { recursive: true, force: true });
-  });
-
-  const runWork = (name, work) =>
-  {
-    const path = join(folder, name);
-    createDatabase(path, [
-      { sql: 'CREATE TABLE a (b)', rows: [[]] },
-      { sql: 'INSERT INTO a VALUES (?)', rows: [[1], [2], [3]] },
-    ]);
-    const { rowCount, changeCount } = runWithSqlite(path, work);
-
-    return { rowCount: rowCount, changeCount: changeCount };
+      return { rowCount: rowCount, changeCount: changeCount };
+    });
   };
 
-  it('runs every text with every row of values, whichever way', () =>
+  it('runs every text with every row of values, whichever way', async () =>
   {
     const texts = ['SELECT b FROM a WHERE b >= ?', 'SELECT b FROM a WHERE b < ?'];
 
     for (const way of ['prepared', 'transaction', 'text', 'opening'])
     {
       const work = { way: way, texts: texts, rows: [[1], [3]] };
-      assert.deepEqual(runWork(`${way}.db`, work), { rowCount: 6, changeCount: 0 }, way);
+      assert.deepEqual(await runWork(work), { rowCount: 6, changeCount: 0 }, way);
     }
   });
 
-  it('counts the rows that were changed', () =>
+  it('counts the rows that were changed', async () =>
   {
     const work = { way: 'transaction', texts: ['DELETE FROM a WHERE b = ?'], rows: [[1], [3], [5]] };
 
-    assert.deepEqual(runWork('changes.db', work), { rowCount: 0, changeCount: 2 });
+    assert.deepEqual(await runWork(work), { rowCount: 0, changeCount: 2 });
   });
 });
