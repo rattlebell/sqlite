@@ -32,7 +32,8 @@ Of the header of a log and of its frames (`log/format.rt`), for any bytes:
   `WalFault::UnknownVersion`, and every other one is no log.
 - A frame is valid exactly where it is there whole, repeats the salts of the header, names a page, and states the
   checksum that goes on from the header over each frame before it to its own.
-- What is written of a header and of a frame is valid, and says the same when it is read.
+- What is written of a header and of a frame is valid, and says the same when it is read, but for the bytes that each
+  page keeps free at its end: a log states nothing of them, so a header that is read has none.
 
 Of a recovery (`log/recovery.rt`), for any bytes behind the header:
 
@@ -40,7 +41,8 @@ Of a recovery (`log/recovery.rt`), for any bytes behind the header:
   counts more than 2^32 - 1 frames. A recovery that begins behind the commits it knows adds the ones behind them in the
   same way.
 - No bytes behind a commit change what counts up to it. They add to it only where they hold valid frames that go on from
-  it, up to one that commits. So what a crash leaves of a transaction counts as never written.
+  it, up to one that commits, and never behind a frame that is not valid. So what a crash leaves of a transaction counts
+  as never written.
 
 Of the list of the pages that the frames of a log hold (`log/page_frames.rt`):
 
