@@ -76,8 +76,8 @@ file, where a write that no sync followed can be there, be missing, or be torn b
   checkpoint was copying, and wherever it ended, the file has each other page as before, which is what the plan of the
   next checkpoint needs.
 
-A killed program leaves less open: its changes are all there, the last one up to where the kill cut it off, which a power
-loss can leave too.
+Both hold behind a killed program too: its changes are all there, the last one up to where the kill cut it off, and a
+power loss can leave the same, which is `kill_is_ordered` in the laws of `sqlite_vfs`.
 
 Of the index beside the log, for any bytes that it holds:
 
