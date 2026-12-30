@@ -59,6 +59,9 @@ struct RunningStatement {
     /// Whether the transaction was rolled back under it, for its own failure or that of one nested in it.
     has_lost_transaction: bool,
     immediate_violations: i64,
+    /// Whether it, or a statement nested in it, counted a violation that waits for the end of the transaction. A
+    /// rollback forgets that, so it ends the statement too. Only a `root` says it, whose end takes the nested ones along.
+    has_waiting_violation: bool,
     /// Those of the transaction as its savepoint opened, which come back when it is undone.
     notes_before: TransactionNotes,
     /// `Session::schema_change_count` as its savepoint opened. The changes behind that go when it is undone.
@@ -451,6 +454,7 @@ impl Session {
             is_destroying: false,
             has_lost_transaction: false,
             immediate_violations: 0,
+            has_waiting_violation: false,
             notes_before: TransactionNotes::default(),
             schema_changes_before: 0,
         };
@@ -667,15 +671,20 @@ impl Session {
     /// Counts violations of foreign keys, those of immediate ones with the deferred ones while `is_deferring`.
     /// `OP_FkCounter`.
     pub(crate) fn count_violations(&mut self, statement: StatementId, timing: ViolationTiming, amount: i64) {
-        let counter = match timing {
+        let Some(running) = self.running.get_mut(&statement) else { return };
+        let waiting = match timing {
             ViolationTiming::Deferred => &mut self.notes.violations.deferred,
             ViolationTiming::Immediate if self.is_deferring => &mut self.notes.violations.postponed,
             ViolationTiming::Immediate => {
-                let Some(running) = self.running.get_mut(&statement) else { return };
-                &mut running.immediate_violations
+                running.immediate_violations = running.immediate_violations.saturating_add(amount);
+                return;
             }
         };
-        *counter = counter.saturating_add(amount);
+        *waiting = waiting.saturating_add(amount);
+        let root = running.root;
+        if let Some(root) = self.running.get_mut(&root) {
+            root.has_waiting_violation = true;
+        }
     }
 
     /// Whether no key of `timing` is violated.
@@ -968,9 +977,9 @@ impl Session {
         Ok(())
     }
 
-    /// Rolls back every database that writes, which ends the transaction and each statement that uses one of them, but
-    /// for those of `own`: the one that asks for it and the ones around it. The first error counts, and the others are
-    /// rolled back all the same. `sqlite3RollbackAll` in `main.c`.
+    /// Rolls back every database that writes, which ends the transaction and each statement that uses one of them or
+    /// has a violation waiting, but for those of `own`: the one that asks for it and the ones around it. The first error
+    /// counts, and the others are rolled back all the same. `sqlite3RollbackAll` in `main.c`.
     pub(crate) fn roll_back(&mut self, own: &[StatementId]) -> Result<(), VmError> {
         self.note_undoing(0);
         let mut answer = Ok(());
@@ -979,7 +988,9 @@ impl Session {
             answer = answer.and(ChangeableTrees::of(trees).trees_to_change().rollback());
             undone.push(database);
         }
-        self.abort_others(own, |other| undone.iter().any(|database| other.uses(*database)));
+        self.abort_others(own, |other| {
+            other.has_waiting_violation || undone.iter().any(|database| other.uses(*database))
+        });
         self.running.values_mut().for_each(RunningStatement::lose_savepoint);
         for statement in own {
             if let Some(running) = self.running.get_mut(statement) {
@@ -1108,7 +1119,9 @@ impl Session {
         let with_other_schema = self.roll_back_to_place(place, 0)?;
         self.writing().for_each(|(_, _, trees)| trees.end_open_values());
         self.abort_others(own, |other| {
-            other.is_writing() || with_other_schema.iter().any(|database| other.uses(*database))
+            other.is_writing()
+                || other.has_waiting_violation
+                || with_other_schema.iter().any(|database| other.uses(*database))
         });
         // The savepoint of a statement stood above this one.
         self.running.values_mut().for_each(RunningStatement::lose_savepoint);
