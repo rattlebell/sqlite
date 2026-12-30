@@ -27,12 +27,14 @@ what the package decides, over values alone.
 - `SavepointNames::find` gives the youngest savepoint whose name is the same but for the case of A to Z, and `None` only
   where none has it. `release` leaves exactly the ones before the place. `return_to` leaves also the one at the place
   and answers its notes. Past the end neither changes anything.
+- `has_ring_of_calls` answers `true` exactly where a routine can come back to itself, by its own call or by those of
+  others. That is one of the reasons why a statement keeps a journal.
 - These functions, the others of `SchemaChanges`, `TemporarySpace`, `FileShare`, and `SavepointNames`, and
   `DatabaseId::is_attached` are total: none panics and each ends, so a `#[total]` caller can call them.
 
 Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. Of the
 ones above it is not proven that the bytes a `TemporarySpace` counts are the sum of all open files, since each contract
-is about one call.
+is about one call, and that the builder hands `has_ring_of_calls` every call of its instructions.
 
 ## Example
 
