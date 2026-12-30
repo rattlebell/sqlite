@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use std::lang::rust::native::Ord;
+
 use crate::core::database::DatabaseId;
 use crate::core::failure::{ConflictClause, FailureKind};
 
@@ -15,19 +17,28 @@ pub struct DeferredViolations {
 
 impl DeferredViolations {
     /// Whether a commit may go on. The sum decides, as in `sqlite3VdbeCheckFkDeferred` of `vdbeaux.c`.
-    pub fn is_none(self) -> bool {
-        self.deferred.checked_add(self.postponed) == Some(0)
+    #[total]
+    pub fn is_none(self) -> bool
+        ensures { result ≡ true ↔ specs.transaction.HasNoViolation self }
+    {
+        matches!(self.deferred.checked_add(self.postponed), Some(0))
     }
 
     /// Whether no key of one timing is violated, where `own` counts those of that timing alone: `deferred`, or for
     /// immediate keys the count of the statement. Unlike for a commit each count has to be 0. `OP_FkIfZero`.
-    pub fn is_none_beside(self, own: i64) -> bool {
+    #[total]
+    pub fn is_none_beside(self, own: i64) -> bool
+        ensures { result ≡ true ↔ (own ≡ pos 0) × (self.postponed ≡ pos 0) }
+    {
         own == 0 && self.postponed == 0
     }
 
     /// Whether a key is violated until a later change mends it. Unlike for a commit a count below 0 is no violation.
     /// `dropConstraintFunc` in `alter.c` asks this.
-    pub fn is_pending(self) -> bool {
+    #[total]
+    pub fn is_pending(self) -> bool
+        ensures { result ≡ true ↔ specs.transaction.IsPending self }
+    {
         self.deferred > 0 || self.postponed > 0
     }
 }
@@ -49,27 +60,53 @@ pub struct TransactionNotes {
 impl TransactionNotes {
     /// The notes once the transaction changes `database`, which is a `role`, or `None` where it must not: it changes at
     /// most one durable database, since a commit of two would need a super-journal.
-    pub fn with_change(self, database: DatabaseId, role: DatabaseRole) -> Option<TransactionNotes> {
+    pub fn with_change(self, database: DatabaseId, role: DatabaseRole) -> Option<TransactionNotes>
+        total_if { ⊤ }
+        panics_only_if { self.change_count + 1 ≡ 2 ^ 64 }
+        ensures refused { result ≡ None ↔ specs.transaction.IsSecondDurable self.changed_database database role }
+        ensures noted {
+            (notes : types.core-transaction-TransactionNotes) → result ≡ Some notes
+            → notes
+              ≡ record self {
+                  changed_database = specs.transaction.changed_with self.changed_database database role;
+                  change_count = self.change_count + 1
+                }
+        }
+    {
         let counted = self.with_held_change();
+        if !matches!(role, DatabaseRole::Durable) {
+            return Some(counted);
+        }
         match self.changed_database {
-            _ if role != DatabaseRole::Durable => Some(counted),
-            Some(changed) if changed != database => None,
+            Some(changed) if changed.number() != database.number() => None,
             Some(_) | None => Some(TransactionNotes { changed_database: Some(database), ..counted }),
         }
     }
 
     /// The notes once a virtual table changes what it holds back, whose database is noted already.
-    pub fn with_held_change(self) -> TransactionNotes {
+    pub fn with_held_change(self) -> TransactionNotes
+        total_if { ⊤ }
+        panics_only_if { self.change_count + 1 ≡ 2 ^ 64 }
+        ensures { result ≡ record self { change_count = self.change_count + 1 } }
+    {
         TransactionNotes { change_count: self.change_count + 1, ..self }
     }
 
     /// The notes without the change that `before` got with `with_change`, once that did not come about: as `before`, but
     /// for the violations, which are as they were counted. Where another one was noted behind it and stands, they stay.
-    pub fn without_change(self, before: TransactionNotes) -> TransactionNotes {
-        if self.change_count != before.change_count + 1 {
-            return self;
+    #[total]
+    pub fn without_change(self, before: TransactionNotes) -> TransactionNotes
+        ensures last {
+            self.change_count ≡ before.change_count + 1 → result ≡ record before { violations = self.violations }
         }
-        TransactionNotes { violations: self.violations, ..before }
+        ensures followed { ¬ (self.change_count ≡ before.change_count + 1) → result ≡ self }
+    {
+        match before.change_count.checked_add(1) {
+            Some(count) if self.change_count == count => {
+                TransactionNotes { violations: self.violations, ..before }
+            }
+            Some(_) | None => self,
+        }
     }
 }
 
@@ -85,48 +122,72 @@ pub enum StatementAccess {
     WritesUnderSavepoint,
 }
 
+/// What a program writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramWrites {
+    /// Neither a database nor a virtual table.
+    Nothing,
+    /// One row of a virtual table, and nothing it calls can write by itself.
+    OneVirtualRow,
+    /// Anything else, or what is not known.
+    Anything,
+}
+
+/// What stands around a statement as it begins to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementSurroundings {
+    /// Whether no transaction was begun by hand.
+    pub is_autocommit: bool,
+    /// Whether another statement is running, be it one that reads. Those nested in this one are none.
+    pub is_other_running: bool,
+}
+
 /// What a statement that begins does to the databases, as `OP_Transaction` in `vdbe.c` tells it. A writer that is alone
 /// under autocommit needs no savepoint, since a rollback of the whole transaction undoes nothing but it.
 ///
-/// One that `changes_one_virtual_row` gets none in a transaction begun by hand either, so that the table can keep the
-/// rows of many such statements in memory: SQLite keeps no journal of it, by what `Program::writes_several_rows` says.
-/// Beside another statement under autocommit it gets one here, unlike in SQLite, for the reason that `end_statement`
-/// gives.
-pub fn access_of(
-    is_writing: bool,
-    changes_one_virtual_row: bool,
-    is_autocommit: bool,
-    is_other_running: bool,
-) -> StatementAccess {
-    let needs_savepoint = if is_autocommit { is_other_running } else { !changes_one_virtual_row };
-    if !is_writing {
-        StatementAccess::Reads
-    } else if !needs_savepoint {
-        StatementAccess::Writes
-    } else {
-        StatementAccess::WritesUnderSavepoint
-    }
+/// One that writes `ProgramWrites::OneVirtualRow` gets none in a transaction begun by hand either, so that the table
+/// can keep the rows of many such statements in memory: SQLite keeps no journal of it, by what
+/// `Program::writes_several_rows` says. Beside another statement under autocommit it gets one here, unlike in SQLite,
+/// for the reason that `end_statement` gives.
+#[total]
+pub fn access_of(writes: ProgramWrites, around: StatementSurroundings) -> StatementAccess
+    ensures { specs.transaction.IsAccessOf writes around result }
+{
+    let needs_savepoint = match writes {
+        ProgramWrites::Nothing => return StatementAccess::Reads,
+        ProgramWrites::OneVirtualRow => around.is_autocommit && around.is_other_running,
+        ProgramWrites::Anything => !around.is_autocommit || around.is_other_running,
+    };
+    if needs_savepoint { StatementAccess::WritesUnderSavepoint } else { StatementAccess::Writes }
 }
 
 /// Whether a statement that does `access` begins to write as soon as one that is nested in it does. While it
 /// `is_transacting`, what its tables write belongs to the transaction and not to it, so it goes on as it was: as it
 /// opens, releases, or commits by an instruction of its own, and as a table writes out what it held back for the
 /// statements before.
-pub fn begins_to_write_with_nested(access: StatementAccess, is_transacting: bool) -> bool {
-    access == StatementAccess::Reads && !is_transacting
+#[total]
+pub fn begins_to_write_with_nested(access: StatementAccess, is_transacting: bool) -> bool
+    ensures { result ≡ true ↔ specs.transaction.BeginsToWrite access is_transacting }
+{
+    matches!(access, StatementAccess::Reads) && !is_transacting
 }
 
 /// What a statement does to the databases once one that is nested in it writes. One that begins to write with it does
-/// so as one that begins there, and what it changes from then on is not known. `is_other_running` leaves out those
-/// nested in it.
+/// so as one that begins there, and what it changes from then on is not known.
+#[total]
 pub fn access_with_nested_writer(
     access: StatementAccess,
     is_transacting: bool,
-    is_autocommit: bool,
-    is_other_running: bool,
-) -> StatementAccess {
+    around: StatementSurroundings,
+) -> StatementAccess
+    ensures begins {
+        specs.transaction.BeginsToWrite access is_transacting
+        → specs.transaction.IsAccessOf types.Anything around result
+    }
+    ensures goes_on { ¬ specs.transaction.BeginsToWrite access is_transacting → result ≡ access }
+{
     if begins_to_write_with_nested(access, is_transacting) {
-        access_of(true, false, is_autocommit, is_other_running)
+        access_of(ProgramWrites::Anything, around)
     } else {
         access
     }
@@ -151,7 +212,10 @@ pub enum SavepointOwner {
 /// runs is over before the call, so the table, which is in the middle of its work, does not hear of it. That of a
 /// statement around the call outlives it. While that of a statement without tables is open none is written, so nothing
 /// a table holds back can lie above it.
-pub fn hears_of_opening(caller: Option<usize>, owner: SavepointOwner) -> bool {
+#[total]
+pub fn hears_of_opening(caller: Option<usize>, owner: SavepointOwner) -> bool
+    ensures { result ≡ true ↔ specs.transaction.ConcernsTable caller owner }
+{
     match (caller, owner) {
         (_, SavepointOwner::StatementWithoutTables) => false,
         (Some(caller), SavepointOwner::Statement { depth }) => depth <= caller,
@@ -161,7 +225,10 @@ pub fn hears_of_opening(caller: Option<usize>, owner: SavepointOwner) -> bool {
 
 /// Whether a virtual table is told that `savepoint` is released or gone back to, where it knows of `known` savepoints:
 /// one more than the number of the highest that was opened to it and not released since. `iSavepoint` of `VTable`.
-pub fn hears_of_closing(known: usize, savepoint: usize) -> bool {
+#[total]
+pub fn hears_of_closing(known: usize, savepoint: usize) -> bool
+    ensures { result ≡ true ↔ savepoint < known }
+{
     known > savepoint
 }
 
@@ -181,13 +248,19 @@ pub struct StatementInTransaction {
 
 impl StatementInTransaction {
     /// Whether the transaction holds more than the statement, and so goes on after it.
-    fn is_outlived(self) -> bool {
+    #[total]
+    fn is_outlived(self) -> bool
+        ensures { result ≡ true ↔ specs.transaction.IsOutlived self }
+    {
         !self.is_autocommit || self.is_writer_beside
     }
 
     /// What `failure` asks to undo. Where the transaction holds nothing but the statement, the savepoint undoes the
     /// same as a rollback, for the reason that `end_statement` gives.
-    fn undoing_of(self, failure: Option<FailureKind>) -> Undoing {
+    #[total]
+    fn undoing_of(self, failure: Option<FailureKind>) -> Undoing
+        ensures { specs.transaction.IsUndoingOf self failure result }
+    {
         let Some(kind) = failure else { return Undoing::Nothing };
         let costs_transaction = self.is_outlived() && !self.is_journaled;
         match (kind, self.access) {
@@ -207,7 +280,7 @@ impl StatementInTransaction {
 }
 
 /// What a failure asks to undo.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Undoing {
     Nothing,
     /// The statement, where it has a savepoint. SQLite goes on without an undo where it has none.
@@ -241,12 +314,15 @@ pub enum FailedBeginFate {
 /// What becomes of the transaction when a statement cannot begin. `sqlite3VdbeHalt` in `vdbeaux.c` treats a failure of
 /// `OP_Transaction` like any other, but the statement changed nothing yet, so there is none to undo. Damage is kept in
 /// mind only where a transaction outlives the statement.
-pub fn end_failed_begin(begin: FailedBegin) -> FailedBeginFate {
+#[total]
+pub fn end_failed_begin(begin: FailedBegin) -> FailedBeginFate
+    ensures { specs.transaction.IsFateOfBegin begin result }
+{
     let FailedBegin { failure, statement, is_rollback_due } = begin;
-    if is_rollback_due || statement.undoing_of(Some(failure)) == Undoing::Transaction {
+    if is_rollback_due || matches!(statement.undoing_of(Some(failure)), Undoing::Transaction) {
         return FailedBeginFate::RollsBack;
     }
-    FailedBeginFate::GoesOn { is_damaged: statement.is_outlived() && failure == FailureKind::Damage }
+    FailedBeginFate::GoesOn { is_damaged: statement.is_outlived() && matches!(failure, FailureKind::Damage) }
 }
 
 /// What the end of a statement depends on.
@@ -316,15 +392,35 @@ pub struct Outcome {
 ///
 /// A nested statement never ends the transaction by itself but by a failure that costs it. Where nothing but readers
 /// run, damage it met is not kept in mind, since there is no change the transaction could lose by it.
-pub fn end_statement(ending: Ending) -> Outcome {
+#[total]
+pub fn end_statement(ending: Ending) -> Outcome
+    ensures fate { specs.transaction.IsFateOf ending result.transaction }
+    ensures refusal { specs.transaction.IsRefusalOf ending result.refusal }
+    ensures damaging { result.is_damaging ≡ true ↔ specs.transaction.LeavesDamage ending.statement ending.failure }
+    ensures never_damaged {
+        specs.transaction.IsCommitted result.transaction
+        → (ending.is_damaged ≡ false) × ¬ (ending.failure ≡ Some types.Damage)
+    }
+    ensures never_nested { specs.transaction.IsCommitted result.transaction → ending.is_nested ≡ false }
+    ensures kept {
+        result.transaction ≡ types.core-transaction-TransactionFate.Commits false
+        → specs.transaction.KeepsChanges ending.failure × (ending.immediate_violations ≡ pos 0)
+          × specs.transaction.HasNoViolation ending.deferred_violations
+    }
+    ensures undone {
+        result.transaction ≡ types.core-transaction-TransactionFate.Commits true
+        → specs.transaction.HasNoViolation ending.violations_before
+    }
+{
     let is_outlived = ending.statement.is_outlived();
     let undoing = ending.statement.undoing_of(ending.failure);
-    if undoing == Undoing::Transaction {
+    if matches!(undoing, Undoing::Transaction) {
         return Outcome { transaction: TransactionFate::RollsBack, refusal: None, is_damaging: false };
     }
 
     let stays_open = is_outlived || ending.is_nested;
-    let refusal = if undoing == Undoing::Statement {
+    let is_to_undo = matches!(undoing, Undoing::Statement);
+    let refusal = if is_to_undo {
         None
     } else if ending.immediate_violations != 0 {
         Some(Refusal::ViolatedKey)
@@ -333,9 +429,9 @@ pub fn end_statement(ending: Ending) -> Outcome {
     } else {
         refusal_of_commit(ending.deferred_violations, ending.is_damaged)
     };
-    let is_failed = undoing == Undoing::Statement || refusal.is_some();
-    let is_statement_undone = is_failed && ending.statement.access == StatementAccess::WritesUnderSavepoint;
-    let has_met_damage = ending.failure == Some(FailureKind::Damage);
+    let is_failed = is_to_undo || refusal.is_some();
+    let is_statement_undone = is_failed && matches!(ending.statement.access, StatementAccess::WritesUnderSavepoint);
+    let has_met_damage = matches!(ending.failure, Some(FailureKind::Damage));
     let is_damaged = ending.is_damaged || has_met_damage;
     let is_rest_sound = if is_statement_undone { ending.violations_before.is_none() } else { !is_failed };
     let transaction = if stays_open {
@@ -371,8 +467,11 @@ pub enum FailureReach {
 }
 
 /// How far a failure of a nested statement reaches.
-pub fn reach_of(nested: NestedFailure) -> FailureReach {
-    if nested.is_transaction_lost || nested.failure == FailureKind::Interrupted {
+#[total]
+pub fn reach_of(nested: NestedFailure) -> FailureReach
+    ensures { specs.transaction.IsReachOf nested result }
+{
+    if nested.is_transaction_lost || matches!(nested.failure, FailureKind::Interrupted) {
         FailureReach::EveryHost
     } else if nested.has_given_row {
         FailureReach::Host
@@ -384,13 +483,21 @@ pub fn reach_of(nested: NestedFailure) -> FailureReach {
 /// What `changes()` shows after a statement that counted `counted` changes. `failure` is the clause of the failure it
 /// ended with and `fate` what became of the transaction, both after the commit or the release of the savepoint, which
 /// can fail too. A failure that undoes nothing, for want of a savepoint, makes it 0 as well, as in SQLite.
-pub fn shown_changes(counted: i64, failure: Option<ConflictClause>, fate: TransactionFate) -> i64 {
-    let has_kept_changes = matches!(failure, None | Some(ConflictClause::Fail)) && fate != TransactionFate::RollsBack;
+#[total]
+pub fn shown_changes(counted: i64, failure: Option<ConflictClause>, fate: TransactionFate) -> i64
+    ensures kept { specs.transaction.AreCounted failure fate → result ≡ counted }
+    ensures lost { ¬ specs.transaction.AreCounted failure fate → result ≡ pos 0 }
+{
+    let has_kept_changes =
+        matches!(failure, None | Some(ConflictClause::Fail)) && !matches!(fate, TransactionFate::RollsBack);
     if has_kept_changes { counted } else { 0 }
 }
 
 /// What keeps a commit back. The keys come before the damage, as in SQLite.
-fn refusal_of_commit(violations: DeferredViolations, is_damaged: bool) -> Option<Refusal> {
+#[total]
+fn refusal_of_commit(violations: DeferredViolations, is_damaged: bool) -> Option<Refusal>
+    ensures { specs.transaction.KeepsBack violations is_damaged result }
+{
     if !violations.is_none() {
         Some(Refusal::ViolatedKey)
     } else {
@@ -426,20 +533,32 @@ pub enum CommitDecision {
 }
 
 /// What a `COMMIT` does, as `OP_AutoCommit` in `vdbe.c` and `sqlite3VdbeHalt` in `vdbeaux.c`.
-pub fn decide_commit(request: CommitRequest) -> CommitDecision {
+#[total]
+pub fn decide_commit(request: CommitRequest) -> CommitDecision
+    ensures decision { specs.transaction.IsRightFor request result }
+    ensures safe {
+        result ≡ types.Commit
+        → specs.transaction.HasNoViolation request.violations × (request.is_damaged ≡ false)
+    }
+{
     if request.is_autocommit {
         CommitDecision::NoTransaction
     } else if request.is_writer_running {
         CommitDecision::WritersRunning
     } else {
-        refusal_of_commit(request.violations, request.is_damaged)
-            .map_or(CommitDecision::Commit, CommitDecision::Refused)
+        match refusal_of_commit(request.violations, request.is_damaged) {
+            None => CommitDecision::Commit,
+            Some(refusal) => CommitDecision::Refused(refusal),
+        }
     }
 }
 
 /// Whether the transaction stays open after the trees failed to commit it. It does where another program holds a lock
 /// that is in the way, since a commit by hand can be tried again; under autocommit nobody could.
-pub fn stays_open_after_failed_commit(is_busy: bool, is_autocommit: bool) -> bool {
+#[total]
+pub fn stays_open_after_failed_commit(is_busy: bool, is_autocommit: bool) -> bool
+    ensures { result ≡ true ↔ (is_busy ≡ true) × (is_autocommit ≡ false) }
+{
     is_busy && !is_autocommit
 }
 
@@ -448,14 +567,19 @@ pub fn stays_open_after_failed_commit(is_busy: bool, is_autocommit: bool) -> boo
 /// not behind a commit nor where it could not begin. A failure that another try can get past costs nothing of the copy.
 /// In SQLite only a lock is one of these, `isFatalError` in `backup.c`; here a failed read of the source is one too.
 /// Once the copy `is_complete`, only its commit is left, which nothing but a lock leaves whole.
-pub fn stays_open_after_copy_step(is_sound: bool, is_complete: bool, is_lock_in_the_way: bool) -> bool {
+#[total]
+pub fn stays_open_after_copy_step(is_sound: bool, is_complete: bool, is_lock_in_the_way: bool) -> bool
+    ensures {
+        result ≡ true ↔ (is_sound ≡ true) × ((is_complete ≡ false) ⊎ (is_lock_in_the_way ≡ true))
+    }
+{
     is_sound && (!is_complete || is_lock_in_the_way)
 }
 
 /// What a database is to its connection. The order is that in which a transaction commits: a copy is there before
 /// anything that rests on it is durable, and the durable one comes before the temporary one, because it can fail where
 /// everything has to stay open, while another program is in its way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseRole {
     /// The new database that `VACUUM` fills, which nobody misses until the one it was copied from is committed.
     Copy,
@@ -480,16 +604,66 @@ pub enum FailedCommitFate {
 /// The order in which a transaction commits the databases of `writing`, which are in the order of their numbers, each
 /// with what follows where that fails. The one that `changed` goes before the durable ones of which the transaction holds
 /// the lock alone, so that the first durable one decides whether the commit stands.
+#[total]
 pub fn order_commit(
+    writing: Vec<(DatabaseId, DatabaseRole)>,
+    changed: Option<DatabaseId>,
+) -> Vec<(DatabaseId, FailedCommitFate)>
+    ensures {
+        (ordered : List specs.transaction.Writing) × specs.transaction.IsCommitOrder writing changed ordered
+        × (result ≡ specs.transaction.fates_of false ordered)
+        × specs.transaction.FailsBeforeDurable ordered result
+    }
+{
+    let ordered = in_order_of_commit(writing, changed);
+    let mut order = Vec::new();
+    let mut is_behind_durable = false;
+    for (database, role) in &ordered {
+        let fate = match role {
+            DatabaseRole::Copy => FailedCommitFate::Fails,
+            DatabaseRole::Durable if is_behind_durable => FailedCommitFate::IsUndoneAlone,
+            DatabaseRole::Durable => {
+                is_behind_durable = true;
+                FailedCommitFate::Fails
+            }
+            DatabaseRole::Temporary if is_behind_durable => FailedCommitFate::LosesTemporary,
+            DatabaseRole::Temporary => FailedCommitFate::Fails,
+        };
+        order.push((*database, fate));
+    }
+    order
+}
+
+/// The databases of `writing` by their role, of each role the one that `changed` first. Those that nothing tells apart
+/// stay as they were.
+#[total]
+fn in_order_of_commit(
     mut writing: Vec<(DatabaseId, DatabaseRole)>,
     changed: Option<DatabaseId>,
-) -> Vec<(DatabaseId, FailedCommitFate)> {
-    writing.sort_by_key(|(database, role)| (*role, Some(*database) != changed));
-    let first_durable = writing.iter().position(|(_, role)| *role == DatabaseRole::Durable);
-    let fate_at = |index: usize, role: DatabaseRole| match (role, first_durable) {
-        (DatabaseRole::Durable, Some(first)) if index > first => FailedCommitFate::IsUndoneAlone,
-        (DatabaseRole::Temporary, Some(_)) => FailedCommitFate::LosesTemporary,
-        (DatabaseRole::Copy | DatabaseRole::Durable | DatabaseRole::Temporary, _) => FailedCommitFate::Fails,
+) -> Vec<(DatabaseId, DatabaseRole)>
+    ensures { specs.transaction.IsCommitOrder writing changed result }
+{
+    writing.sort_by(|(one, one_role), (other, other_role)| {
+        Ord::cmp(&place_in_commit(*one, *one_role, changed), &place_in_commit(*other, *other_role, changed))
+    });
+    writing
+}
+
+/// Where a database stands in the order of a commit, two places for each role: the first for the one that `changed`.
+#[total]
+fn place_in_commit(database: DatabaseId, role: DatabaseRole, changed: Option<DatabaseId>) -> u8
+    ensures { result ≡ specs.transaction.place changed (database, role) }
+{
+    let is_changed = match changed {
+        Some(changed) => changed.number() == database.number(),
+        None => false,
     };
-    writing.iter().enumerate().map(|(index, (database, role))| (*database, fate_at(index, *role))).collect()
+    match (role, is_changed) {
+        (DatabaseRole::Copy, true) => 0,
+        (DatabaseRole::Copy, false) => 1,
+        (DatabaseRole::Durable, true) => 2,
+        (DatabaseRole::Durable, false) => 3,
+        (DatabaseRole::Temporary, true) => 4,
+        (DatabaseRole::Temporary, false) => 5,
+    }
 }
