@@ -21,10 +21,27 @@ transaction, which do so past `u64::MAX` changes.
 - **A `COMMIT`** goes through exactly where a transaction was begun by hand, no statement writes, no foreign key is
   violated, and no damage was met. Else it names what is in the way, a violated key before the damage.
 - **The order of a commit** has each database that the transaction writes once: copies, then the durable ones with the
-  changed one in front, then the temporary one. Only the first durable one can fail the commit, so none fails it once a
-  durable one is committed.
+  changed one in front, then the temporary one. Of the durable ones only the first can fail the commit, and nothing
+  behind it can: another durable one is undone alone, and the temporary one loses its changes.
+- **A commit that fails** leaves the transaction open exactly where another program is in its way and the transaction
+  was begun by hand. A step of a copy leaves its transaction open exactly where that is sound and either a part of the
+  copy is left or another program is in the way.
+- **The changes of a transaction** are of one durable database at most: a change of another one is refused. One that did
+  not come about is taken back, unless another change was noted behind it.
+- **Whether a foreign key is violated** is told by two counts, for which SQLite has three rules. A commit wants
+  their sum to be 0, a jump of a program wants each to be 0, and the drop of a constraint wants neither to be above 0.
+  Each answer follows its rule, and a sum too large for an `i64` is a violation.
 - **A statement that could not begin** rolls the transaction back exactly where its files failed or the failure costs
   it. One that begins gets a savepoint exactly where its changes may have to be undone without those of others.
+- **A statement nested in another one** that begins to write makes the outer one write with it exactly where that only
+  read so far and is not at work for the transaction as a whole. A failure of the nested one ends every statement around
+  it exactly where it cost the transaction or was an interrupt, else the next one alone where a row was given out
+  before, and else none.
+- **A virtual table** hears of a savepoint that opens, but not of one of a statement that runs within a call of it, nor
+  of one of a statement that calls no virtual table. It hears that one is released or gone back to exactly where it
+  knows of it.
+- **What `changes()` shows** is the count of a statement that ended well or by `FAIL` and left the transaction in place,
+  and 0 after any other.
 - **A database for one call alone**, such as a checkpoint or a step of a backup, is given exactly where no transaction
   was begun by hand, no running statement names the database, nothing written to it waits for a commit, and no virtual
   table takes part in the transaction.
@@ -42,8 +59,8 @@ transaction, which do so past `u64::MAX` changes.
   none has it. A release closes exactly that savepoint and the younger ones. A rollback to it closes the younger ones
   alone and brings back what was noted as it was opened.
 
-`DatabaseId::number` answers the number that SQLite gives a database, and `DatabaseId::is_attached` `true` exactly for
-one that is neither the main nor the temporary one. Both are total, so a `#[total]` caller can call them.
+`DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one. It is
+total, so a `#[total]` caller can call it.
 
 Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. That the
 machine asks for each decision with what is true of the transaction, and does as it says, is tested and not proven. Nor
