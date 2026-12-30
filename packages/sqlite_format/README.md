@@ -25,8 +25,9 @@ alone, and the rowid of an index entry, they follow the function of SQLite that 
   formulas of the format exactly. So do the flags of a `PageKind`.
 - **Records.** `encode_record` writes exactly the header and the content that the format gives for any values and any
   schema format, with the smallest type of each integer. `RecordReader` gives exactly the values of any bytes, and
-  behind them the one fault that ends it. So does `RecordLayout` with the places of the values, by the header alone,
-  `ValuePlace::read` with the value of a place, and `rowid_of_entry` with the rowid of an index entry.
+  behind them the fault that ends it, where there is one. By the header alone, `RecordLayout` does the same with the
+  places of the values, and its `header_length` gives exactly the length of the header, or the fault in it.
+  `ValuePlace::read` gives exactly the value of a place, and `rowid_of_entry` the rowid of an index entry, or its fault.
 - **Schema formats.** A `SchemaFormat` is a number from 0 to 4.
 
 All of these but `put_u16`, `put_u32`, and `encode_record` are total: none panics and each ends, so a `#[total]` caller
@@ -43,8 +44,8 @@ bits. Each error is the one that the contract names, with what it holds.
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
 - A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
-- A record reads back as the values it was written from, but for a NaN, which is NULL in it. The length of its header
-  counts itself.
+- A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
+  the length of its header are numbers of 64 bits. That length counts itself.
 
 Not proven yet, so partial, and a `#[total]` caller cannot call them: the order of records, `read_damaged_value`,
 `Value` but for `nan_as_null`, the cells, the headers of pages, overflow pages, the freelist, the pointer map,
