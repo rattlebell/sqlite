@@ -10,8 +10,8 @@ log that may not hold the one may not hold the other.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/text.rt`, `src/settings.rt`, and `src/tokens.rt` state in
-the words of `specs/`:
+`bell check` proves these claims, which the contracts in `src/text.rt`, `src/settings.rt`, `src/tokens.rt`, and
+`src/literals.rt` state in the words of `specs/`:
 
 - A `Text` never holds a NUL. `Text::new` returns `None` exactly for bytes that hold one, and else a text of exactly
   these bytes, which `as_bytes` returns.
@@ -27,6 +27,10 @@ the words of `specs/`:
   either case of the letters, or the kind of a name. Of a decimal number it is proven how far its digits, its fraction,
   and its exponent reach, and whether they make an integer or a float, not yet what a letter behind them or a separator
   among them makes of the token.
+- What the parser reads out of a token that is a blob or a number follows `specs/Literals.antt`. A blob gives the bytes
+  that its pairs of digits write. A number gives its form and its digits without the separators, or, exactly where a
+  separator lacks a digit on one of its sides, the text that the message of SQLite shows. The digits are proven for a
+  token of ASCII, which each number is, though no proof says so yet.
 
 Not proven: every other public function is partial, so a `#[total]` caller cannot call it yet, and no contract says what
 the tokenizer as a whole, `is_complete`, the parser, and the printer return. That holds as well for what `Display` and
