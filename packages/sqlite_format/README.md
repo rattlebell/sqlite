@@ -24,15 +24,16 @@ document of the file format:
   formulas of the format exactly. So do the flags of a `PageKind`.
 - **Schema formats.** A `SchemaFormat` is a number from 0 to 4.
 
-All of these but the two that write are total: none panics and each ends, so a `#[total]` caller can call them. Each
-error is the one that the contract names, with what it holds.
+All of these but `put_u16` and `put_u32` are total: none panics and each ends, so a `#[total]` caller can call them.
+Each error is the one that the contract names, with what it holds.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
 
-- A number, a run of numbers, and a varint read back as they were written, every number of 64 bits among them. A varint
-  takes 1 to 9 bytes, and no bytes that read as its number are fewer.
+- A number and a varint read back as they were written, every number of 64 bits among them. A varint takes 1 to 9 bytes,
+  and no bytes that read as its number are fewer.
 - A write changes neither how many bytes a page has nor any byte beside its own.
+- The flags of a `PageKind` read back as that kind, and no other byte reads as a kind.
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
 - A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
