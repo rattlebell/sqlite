@@ -30,15 +30,15 @@ the function of SQLite that each one names.
   places of the values, and its `header_length` gives exactly the length of the header, or the fault in it.
   `ValuePlace::read` gives exactly the value of a place, and `rowid_of_entry` the rowid of an index entry, or its fault.
 - **Pages of a tree.** `PageHeader::parse` gives exactly the header in any bytes, or the first fault: `PageLength` where
-  they are fewer than the page has, `PageFlags` for a kind that no page has, `CellCount`, `ContentStart`, or
-  `FragmentedBytes` for a number that the page has no room for, and `MissingPage` for a right child of 0. `write_to`
-  writes exactly its bytes. `cell_offset` finds a cell only inside of the cell content. `free_blocks` gives exactly the
-  free blocks up to the first fault, and ends for every damaged page.
+  they are fewer than the usable bytes of the page, `PageFlags` for a kind that no page has, `CellCount`,
+  `ContentStart`, or `FragmentedBytes` for a number that the page has no room for, and `MissingPage` for a right child
+  of 0. `write_to` writes exactly its bytes. `cell_offset` finds a cell only inside of the cell content. `free_blocks`
+  gives exactly the free blocks up to the first fault, and ends for every damaged page.
 - **Cells.** `Cell::parse` gives exactly the parts of the cell in any bytes, or `CellLength` where one runs past the
   usable bytes of the page, or `MissingPage` where a page that the cell names is 0. `NewCell` gives exactly the bytes of
   a new cell and the part of the payload that its overflow chain has to hold.
 - **Overflow pages.** `OverflowPage::parse` gives exactly the next page and the content, or `PageLength` where the bytes
-  are fewer than the page has. `write_to` changes no byte behind the content.
+  are fewer than the usable ones of the page. `write_to` changes no byte behind the content.
 - **Schema formats.** A `SchemaFormat` is a number from 0 to 4.
 
 Some of these panic, and only where their contract says so: `write_to` and each `put_…` for a write past the end of the
