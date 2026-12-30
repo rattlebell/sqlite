@@ -5,7 +5,29 @@ aggregate, and window functions and the dates, over the function types of `sqlit
 application adds its own to. It parses no SQL and runs no statement itself: the planner asks the registry which function
 a call means and builds the program that calls it.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves what the contracts of `src/core/calendar.rt` state in the words of `specs/Calendar.antt`, which has
+the Gregorian calendar by its rules alone: which years are leap years and how long each month is. For every date from
+-4713-11-24 to 9999-12-31, the range of SQLite:
+
+- **From a day to its date.** `date_of` gives a date that the calendar has, and the moment lies on it.
+- **From a date to its day.** `midnight` gives the first millisecond of a date, also for a day past the end of its
+  month, which is one of the next. By the law `one_date` no two dates share a day, so the two functions undo each other.
+- **Beside them.** `add_months` moves by exactly that many months and keeps the number of the day, `days_of_month` is
+  the length of a month, `days_since_new_year`, `days_since_monday`, and `days_since_sunday` count the days they name,
+  and `thursday_of_week` is the Thursday of the week from Monday on. `time_of` gives the hour and the minute.
+
+`date_of` computes with integers where the C code has fractions such as 30.6001. A test compares the two on each of the
+5,373,485 valid days.
+
+`lemmas/Laws.antt` holds the laws for the proofs of a caller, who imports them from
+`Rattle.rattlebell__sqlite_functions.specs.Lemmas.Laws`.
+
+Not proven yet: the seconds and their fractions, which are floating-point numbers, and every other function of the
+package. They can panic as far as the proofs know, so all functions are partial, also those of the calendar, and a
+`#[total]` caller cannot call them. No proof says that `specs/` says what the calendar is, which a reader has to
+compare.
 
 ## Example
 
