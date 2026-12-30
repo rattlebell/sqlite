@@ -9,8 +9,8 @@ never a panic, and no error holds a path or content.
 
 Most callers want `rattlebell__sqlite_pager`, which drives this package for a database in WAL mode.
 
-Its proofs cover the checksum, the recovery of a log, and the lookup of a frame so far. The functions of the API are
-partial, so a `#[total]` caller cannot call them yet.
+Its proofs cover the checksum, the recovery of a log, the lookup of a frame, and what a checkpoint copies so far. The
+functions of the API are partial, so a `#[total]` caller cannot call them yet.
 
 ## What is proven
 
@@ -53,6 +53,19 @@ Of the list of the pages that the frames of a log hold (`log/page_frames.rt`):
 - An appended frame gets the next number, up to the 2^32 - 1 frames a log can count, and a cut leaves the frames before
   it as they are.
 
+Of the plan of a checkpoint (`checkpoint_plan.rt`):
+
+- It copies the last frame of each page behind the frames that the database file has already, up to the frame it is
+  given as the last one that no reader forbids: each page once, in the order of the pages, and none that the last
+  commit cut off.
+- With these copies the file has each page of the database as of that frame, if it had each page without a copy as of
+  the frames before. What it holds of a page with a copy does not matter, so that may be what a checkpoint left that a
+  crash ended in the middle.
+- A transaction that looks up to that frame or a later one finds each page with a copy in the log. So it sees the same
+  whichever of the copies are written.
+- A database that is larger than the file, the frames of the log, and 65536 bytes account for is
+  `WalFault::PageCount`, and nothing is copied.
+
 None of these functions panics, and each ends.
 
 The contracts and the lemmas behind these claims speak of the hidden module `core`, so both may change with any
@@ -69,7 +82,10 @@ Not proven, only tested:
   (`core/state`).
 - The offsets in the index, what the numbers there mean, and the numbers of 16 bits, which are its page size and its
   hash slots.
-- What a checkpoint copies (`core/checkpoint_plan`, and `newest_frames` in `core/log/page_frames`).
+- That the frame a checkpoint is given lies at or before the mark of each open transaction, that it writes each copy to
+  the place of its page, and that it raises the count of the copied frames only once the copies are written
+  (`src/checkpoint.rt`). A commit that makes the database larger has to hold each page it adds, which is up to the
+  caller: else the file keeps what it has of a page that an earlier commit cut off.
 - The rest of the index (`core/index`), the pauses and the levels (`core/retry`, `core/sync`), and everything that reads
   or writes a file.
 
