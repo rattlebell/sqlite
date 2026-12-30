@@ -29,21 +29,23 @@ the function of SQLite that each one names.
   behind them the fault that ends it, where there is one. By the header alone, `RecordLayout` does the same with the
   places of the values, and its `header_length` gives exactly the length of the header, or the fault in it.
   `ValuePlace::read` gives exactly the value of a place, and `rowid_of_entry` the rowid of an index entry, or its fault.
-- **Pages of a tree.** `PageHeader::parse` gives exactly the header in any bytes, or the first number in it that the
-  page has no room for, and `write_to` writes exactly its bytes. `cell_offset` finds a cell only inside of the cell
-  content. `free_blocks` gives exactly the free blocks up to the first fault, and ends for every damaged page.
-- **Cells.** `Cell::parse` gives exactly the parts of the cell in any bytes, or `FormatError::CellLength` where one runs
-  past the usable bytes of the page. `NewCell` gives exactly the bytes of a new cell and the part of the payload that
-  its overflow chain has to hold.
-- **Overflow pages.** `OverflowPage::parse` gives exactly the next page and the content, and `write_to` changes no byte
-  behind the content.
+- **Pages of a tree.** `PageHeader::parse` gives exactly the header in any bytes, or the first fault: `PageLength` where
+  they are fewer than the page has, `PageFlags` for a kind that no page has, `CellCount`, `ContentStart`, or
+  `FragmentedBytes` for a number that the page has no room for, and `MissingPage` for a right child of 0. `write_to`
+  writes exactly its bytes. `cell_offset` finds a cell only inside of the cell content. `free_blocks` gives exactly the
+  free blocks up to the first fault, and ends for every damaged page.
+- **Cells.** `Cell::parse` gives exactly the parts of the cell in any bytes, or `CellLength` where one runs past the
+  usable bytes of the page, or `MissingPage` where a page that the cell names is 0. `NewCell` gives exactly the bytes of
+  a new cell and the part of the payload that its overflow chain has to hold.
+- **Overflow pages.** `OverflowPage::parse` gives exactly the next page and the content, or `PageLength` where the bytes
+  are fewer than the page has. `write_to` changes no byte behind the content.
 - **Schema formats.** A `SchemaFormat` is a number from 0 to 4.
 
-All of these are total but `encode_record`, `CellPayload::local_range`, and those that write to a page, `write_to` and
-each `put_…`: none panics and each ends, so a `#[total]` caller can call them. The others panic only where their
-contract says so: a write past the end of the page or of a number that does not fit into its bytes, `local_range` for an
-end that no `usize` holds, and `encode_record` for a text or a blob from 2^63 - 6 bytes on, whose type is no number of
-64 bits. Each error is the one that the contract names, with what it holds.
+Some of these panic, and only where their contract says so: `write_to` and each `put_…` for a write past the end of the
+page or a number that does not fit into its bytes, `CellPayload::local_range` for an end that no `usize` holds, and
+`encode_record` for a text or a blob from 2^63 - 6 bytes on, whose type is no number of 64 bits. All the others are
+total: they never panic and always end, so a `#[total]` caller can call them. Each error is the one that the contract
+names, with what it holds.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
