@@ -11,7 +11,28 @@ resolves no name, and chooses no plan: the planner builds programs with the buil
 `bell check` proves the claims below, which contracts beside the functions state in the words of `specs/`. They are about
 what the package decides, over values alone.
 
-Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet.
+- `DatabaseUsers::is_unused` answers `true` exactly where no transaction was begun by hand, no running statement names
+  the database, nothing written to it waits for a commit, and no virtual table takes part in the transaction.
+- `DatabaseUsers::is_detachable` answers `true` exactly for an attached database that no running statement names, that
+  the transaction does not write, and that a transaction begun by hand has not reached.
+- `decide_exchange` allows new pages exactly where a transaction begun by hand writes the database and no running
+  statement over either database, no savepoint, and no virtual table needs the old ones. Its two refusals say which of
+  the two is missing.
+- The compiler and the connection each hear of a change of a schema once. Only `outdate`, and `note_undoing` where it
+  answers `true`, give them something to hear. A call that takes the news for the compiler leaves it for the
+  connection, and one that takes it for the connection leaves it for neither.
+- `TemporarySpace::resize` counts a file with its new size, or answers `false` and changes neither the space nor the
+  file. A file that grows never takes the space past its limit, and one that does not grow is never refused by the space
+  that counts it. No sum overflows.
+- `SavepointNames::find` gives the youngest savepoint whose name is the same but for the case of A to Z, and `None` only
+  where none has it. `release` leaves exactly the ones before the place. `return_to` leaves also the one at the place
+  and answers its notes. Past the end neither changes anything.
+- These functions, the others of `SchemaChanges`, `TemporarySpace`, `FileShare`, and `SavepointNames`, and
+  `DatabaseId::is_attached` are total: none panics and each ends, so a `#[total]` caller can call them.
+
+Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. Of the
+ones above it is not proven that the bytes a `TemporarySpace` counts are the sum of all open files, since each contract
+is about one call.
 
 ## Example
 
