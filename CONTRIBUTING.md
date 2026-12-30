@@ -128,8 +128,10 @@ has its place:
   documents of SQLite, or the standard of what it describes, and names no function and no constant of the package, since
   it would change along with a fault there. A word that only the contract of a private function writes stands last in its
   file, under a comment that says so, since it may change with that function.
-- `lemmas/`: `Laws.antt` holds what follows from the specs, for the proofs of other packages to import. Any other file
-  there serves the proofs of the package alone, and a comment in `specs/Lemmas.antt`, which lists them all, says so.
+- `lemmas/`: what follows from the specs. `Laws.antt` is for the proofs of other packages to import, and any other file
+  there serves the proofs of the package alone. A package with lemmas has the file `specs/Lemmas.antt`, which names each
+  file in a line such as `pub mod Laws`, under a comment that says whom it serves, and the line `pub mod Lemmas` in
+  `specs/Lib.antt`. By these two lines a proof reaches `lemmas/Laws.antt` as `specs.Lemmas.Laws`.
 - `proofs/`: the loop invariants in `Invariants.antt`, and an answer to each goal the tactic leaves open. `Lib.antt`
   names the default tactic, without which no contract of the dialect is proven, and no call of a function that states a
   `requires`, such as those of `std::os::linux` for a descriptor, a lock, or random bytes.
