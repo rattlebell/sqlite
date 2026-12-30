@@ -1,13 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import {
-  blankCommentsAndLiterals,
-  findCycleBreaches,
-  findGrowthBreaches,
-  findRuleBreaches,
-  parsePackageTable,
-} from './package-rules.mjs';
+import { findCycleBreaches, findGrowthBreaches, findRuleBreaches, parsePackageTable } from './package-rules.mjs';
 
 const buildReadme = (rows) =>
 {
@@ -75,42 +69,10 @@ const searchCorePath = 'packages/sqlite_fts5/src/core.rt';
 const searchSettingsPath = 'packages/sqlite_fts5/src/core/settings.rt';
 const searchQueryPath = 'packages/sqlite_fts5/src/core/query/parser.rt';
 const searchUnknownPath = 'packages/sqlite_fts5/src/core/helpers.rt';
-
-describe('blankCommentsAndLiterals', () =>
-{
-  const cases = [
-    { name: 'a line comment', source: 'a // unsafe\nb', blanked: 'a          \nb' },
-    { name: 'a nested block comment', source: 'a /* x /* y */\nz */ b', blanked: 'a             \n     b' },
-    { name: 'a string with an escaped quote', source: 'a("x\\"y") b', blanked: 'a("    ") b' },
-    { name: 'a comment mark in a string', source: 'a("//") b', blanked: 'a("  ") b' },
-    { name: 'a character literal of a quote', source: `a('"') unsafe ('"')`, blanked: `a(' ') unsafe (' ')` },
-    { name: 'an escaped character literal', source: `a('\\'') b ('\\\\') c`, blanked: `a('  ') b ('  ') c` },
-    { name: 'a byte literal of a quote', source: `b'"' unsafe b'"'`, blanked: `b' ' unsafe b' '` },
-    { name: 'a raw string that holds quotes', source: 'r#"a"b\\"# unsafe', blanked: 'r       # unsafe' },
-    { name: 'a string over two lines', source: '"a\nb" c', blanked: '" \n " c' },
-  ];
-
-  for (const testCase of cases)
-  {
-    it(`blanks ${testCase.name}`, () =>
-    {
-      assert.equal(blankCommentsAndLiterals(testCase.source), testCase.blanked);
-    });
-  }
-
-  const keptCases = [
-    { name: 'lifetimes', source: "fn a<'a>(b: &'a u8, c: &'a u8) {}" },
-    { name: 'a block comment that never closes', source: 'a /* unsafe' },
-  ];
-
-  for (const testCase of keptCases)
-  {
-    it(`keeps ${testCase.name}`, () =>
-    {
-      assert.equal(blankCommentsAndLiterals(testCase.source), testCase.source);
-    });
-  }
-});
+const specPath = 'packages/sqlite_pager/specs/Journal.antt';
+const specExportsPath = 'packages/sqlite_pager/specs/Lib.antt';
+const lemmaPath = 'packages/sqlite_pager/lemmas/Laws.antt';
+const proofPath = 'packages/sqlite_pager/proofs/Invariants.antt';
 
 describe('findRuleBreaches of a source file', () =>
 {
@@ -170,6 +132,8 @@ describe('findRuleBreaches of a source file', () =>
       { name: 'a function in a root', text: 'mod error;\n\npub fn a() {}', line: 3 },
       { name: 'a private use in a root', text: 'mod error;\nuse error::A;', line: 2 },
       { name: 'a module with a body in a root', text: 'mod error {}', line: 1 },
+      { name: 'the mark of a total package behind another line', text: 'mod error;\n#![total]', line: 2 },
+      { name: 'an import of a contract in a root', text: 'mod error;\nghost { from std.List use map };', line: 2 },
     ].map((testCase) => ({ ...testCase, path: rootPath, rule: 'rule 1' })),
     { name: 'the settings in a row', path: publicRowPath, text: 'use crate::settings::A;', rule: 'rule 7', line: 1 },
     { name: 'a machine in settings', path: publicSettingsPath, text: '\nstruct A(Machine);', rule: 'rule 7', line: 2 },
@@ -181,6 +145,71 @@ describe('findRuleBreaches of a source file', () =>
       rule: 'rule 4',
       line: 2,
     })),
+    ...[
+      { name: 'an axiom in a proof', path: proofPath, text: '-- A.\naxiom pub wrong : ⊥', line: 2 },
+      { name: 'an axiom in a spec', path: specPath, text: 'unfoldable axiom a : ℕ', line: 1 },
+      { name: 'an import of axioms', path: lemmaPath, text: '\nfrom Prim.Axiom use a', line: 2 },
+      { name: 'a hole', path: lemmaPath, text: 'a : ℕ\na = ?', line: 2 },
+      { name: 'a hole with a name', path: proofPath, text: 'a = (?rest)', line: 1 },
+      { name: 'a hole with a candidate', path: proofPath, text: 'a = {! b !}', line: 1 },
+      { name: 'a hole in a contract', path: modulePath, text: 'fn a()\n    ensures { ? }\n{ b()?; }', line: 2 },
+      { name: 'an axiom in an import', path: modulePath, text: 'ghost { from Prim.Axiom use a };', line: 1 },
+      { name: 'a hole in a proof of a body', path: modulePath, text: 'fn a() {\n    prove! { ? }\n}', line: 2 },
+      { name: 'a hole whose name starts with a digit', path: proofPath, text: 'a = ?1a', line: 1 },
+      ...[
+        { name: 'the module of the axioms by its name', text: 'from Prim use Axiom.lem' },
+        { name: 'that module later in a list', text: 'from Prim use ⊥, Axiom.lem' },
+        { name: 'that module on an indented line', text: 'from Prim use\n  ⊥,\n\n  Axiom' },
+        { name: 'that module behind the levels of a path', text: 'from Prim {𝓁} use Axiom.lem' },
+        { name: 'that module in braces', text: 'use Prim.{Axiom.lem}' },
+        { name: 'that module between marks', text: 'from Prim.«Axiom» use lem' },
+      ].map((testCase) => ({ ...testCase, path: proofPath, line: 1 })),
+      ...[
+        { name: 'all specs of a sibling', text: 'use Rattle.rattlebell__b.specs' },
+        { name: 'all specs of a sibling by another name', text: 'use Rattle.rattlebell__b.specs as specs' },
+        { name: 'all lemmas in a list', text: 'from Rattle.rattlebell__b.specs use Lemmas' },
+        {
+          name: 'a lemma that can change on an indented line',
+          text: 'from Rattle.rattlebell__b.specs use A,\n  Lemmas.Pages.a',
+        },
+        { name: 'a glob of the specs', text: 'from Rattle.rattlebell__b.specs use *' },
+        { name: 'a glob at the end of a path', text: 'use Rattle.rattlebell__b.specs.*' },
+        { name: 'a list in braces', text: 'use Rattle.rattlebell__b.specs.{Lemmas.Pages.a}' },
+        { name: 'a sibling without a part', text: 'from Rattle use rattlebell__b' },
+        { name: 'the proofs of a sibling between marks', text: 'a = Rattle.«rattlebell__b».proofs.X' },
+        { name: 'the lemmas between marks in a path', text: 'a = Rattle.rattlebell__b.specs.«Lemmas».Pages' },
+        { name: 'the lemmas between marks in a list', text: 'from Rattle.rattlebell__b.specs use «Lemmas»' },
+      ].map((testCase) => ({ ...testCase, path: proofPath, line: 1 })),
+      ...[
+        { name: 'a requires of a public function', text: 'pub fn a(b: [u8; 2])\n    requires { c }\n{ d }', line: 2 },
+        { name: 'one with a star and a name', text: 'pub fn a() requires* b { c } { d }', line: 1 },
+        { name: 'one behind another clause', text: 'pub fn a()\n  ensures { b }\n  requires { c }\n{ d }', line: 3 },
+        { name: 'one behind a letter of two places', text: 'pub fn a() ensures { 𝓁 } requires { c } { d }', line: 1 },
+        { name: 'one of a constant function', text: 'pub const fn a() requires { b } { c }', line: 1 },
+        { name: 'one of an async function', text: 'pub async fn a() requires { b } { c }', line: 1 },
+        { name: 'one of a method', text: 'impl A {\n    pub fn b(self) requires { c } { d }\n}', line: 2 },
+      ].map((testCase) => ({ ...testCase, path: modulePath })),
+      ...[
+        { name: 'the proofs of a sibling', part: 'crate.proofs.Pages' },
+        { name: 'the open goals of a sibling', part: 'crate.needs' },
+        { name: 'the lemmas of a sibling that can change', part: 'specs.Lemmas.Pages' },
+        { name: 'all lemmas of a sibling', part: 'specs.Lemmas' },
+      ].map(({ name, part }) => ({
+        name: name,
+        path: proofPath,
+        text: `\nfrom Rattle.rattlebell__sqlite_vfs.${part} use a`,
+        line: 2,
+      })),
+      {
+        name: 'the proofs of a sibling in a contract',
+        path: modulePath,
+        text: 'ghost { from Rattle.rattlebell__a.crate.proofs.B use c };',
+        line: 1,
+      },
+      { name: 'a word in the exports of the specs', path: specExportsPath, text: 'pub mod A\n\nb : ℕ\nb = 1', line: 3 },
+      { name: 'a private import there', path: specExportsPath, text: 'from std.List use map', line: 1 },
+      { name: 'a module with a body there', path: specExportsPath, text: 'pub mod _ where\n  a : ℕ', line: 2 },
+    ].map((testCase) => ({ ...testCase, rule: 'rule 5' })),
   ];
 
   for (const testCase of refusedCases)
@@ -266,7 +295,70 @@ describe('findRuleBreaches of a source file', () =>
       path: `packages/${path}`,
       text: '#[unconfined]\nfn a() {}',
     })),
-    { name: 'the one proof file', path: 'packages/sqlite_vfs/proofs/Lib.antt', text: '' },
+    { name: 'the mark of a total package', path: rootPath, text: '//! Files.\n\n#![total]\n\nmod error;' },
+    {
+      name: 'a contract in a core that names the specs of a sibling',
+      path: corePath,
+      text: 'ghost { from Rattle.rattlebell__sqlite_vfs.specs.ByteRange use IsRange };\nfn a() ensures { b } {}',
+    },
+    {
+      name: 'a contract in the planner that names the specs of the machine',
+      path: plannerPlanPath,
+      text: 'ghost { use Rattle.rattlebell__sqlite_vm.specs.Program as program };',
+    },
+    {
+      name: 'a proof that names what a sibling offers, and every part of its own package',
+      path: proofPath,
+      text: [
+        'from Rattle.rattlebell__sqlite_vfs.specs use byte_range',
+        'from Rattle.rattlebell__sqlite_vfs.specs.Lemmas.Laws use a',
+        'from Rattle.rattlebell__sqlite_vfs.types use core-byte_range-ByteRange',
+        'from Rattle.rattlebell__sqlite_pager.crate.needs use b',
+        'from Rattle.rattlebell__sqlite_pager.specs.Lemmas.Pages use c',
+      ].join('\n'),
+    },
+    {
+      name: 'a proof whose comments, texts, and longer names hold an axiom and a hole',
+      path: proofPath,
+      text: '-- No axiom?\n{- ? -}\na = no-axiom "?" «axiom» get_elem? axioms',
+    },
+    {
+      name: 'a contract whose comment and whose name between marks hold them',
+      path: modulePath,
+      text: 'fn a()\n    ensures {\n        -- needs no axiom ?\n        «axiom» b\n    }\n{ c }',
+    },
+    { name: 'what a goal prints for a term and for a level', path: proofPath, text: 'a = f ?12 (?ℓ3)' },
+    { name: 'other names of Prim', path: proofPath, text: 'from Prim use ⊥,\n  Native\n\nAxiom : ℕ' },
+    ...[
+      { name: 'a spec of a sibling by another name', text: 'use Rattle.rattlebell__b.specs.ByteRange as byte_range' },
+      { name: 'a list of specs with an operator', text: 'from Rattle.rattlebell__b.specs use A, ◌*◌,\n  B' },
+      { name: 'a list of specs on an indented line', text: 'from Rattle.rattlebell__b.specs use\n  A' },
+      { name: 'a list that ends before a word Lemmas', text: 'from Rattle.rattlebell__b.specs use A\n\nLemmas : ℕ' },
+      { name: 'the specs with the levels of a path', text: 'from Rattle.rattlebell__b.specs {𝓁} use A' },
+      { name: 'the laws of a sibling by another name', text: 'use Rattle.rattlebell__b.specs.Lemmas.Laws as laws' },
+      { name: 'the laws of a sibling in a list', text: 'from Rattle.rattlebell__b.specs use A, Lemmas.Laws' },
+      { name: 'a type of a sibling', text: 'a : Rattle.rattlebell__b.types.x-T' },
+      { name: 'the proofs of the package itself', text: 'use Rattle.rattlebell__sqlite_pager.proofs.{A, Lemmas}' },
+    ].map((testCase) => ({ ...testCase, path: proofPath })),
+    ...[
+      { name: 'a requires of a function for the crate', text: 'pub(crate) fn a() requires { b } { c }' },
+      { name: 'a requires of a private function', text: 'pub fn a() { b }\nfn c() requires { d } { e }' },
+      {
+        name: 'a requires of a closure in a public function',
+        text: 'pub fn a() ensures { b } {\n    let c = |d: u8| requires { e } { d };\n}',
+      },
+    ].map((testCase) => ({ ...testCase, path: modulePath })),
+    {
+      name: 'a requires of a public function of the tests',
+      path: 'tests/a/src/lib.rt',
+      text: 'pub fn a() requires { b } { c }',
+    },
+    {
+      name: 'export lines of the specs, one of them over lines',
+      path: specExportsPath,
+      text: '-- One file per module.\npub mod A\n\npub from A use\n    b,\n    c\npub use A as a\n',
+    },
+    { name: 'a word in the spec of a module', path: specPath, text: 'from std.List use map\n\na : ℕ\na = 1' },
     { name: 'the dialect in the root of a test crate', path: 'tests/sqlite/src/lib.rt', text: '#![dialect(Rust)]' },
     { name: 'the dialect in the test program', path: 'tests/src/main.rt', text: '#![dialect(Rust)]' },
     { name: 'another dialect in a submodule', path: 'tests/support/src/lawful.rt', text: '#![dialect(Rattle)]' },
@@ -281,7 +373,9 @@ describe('findRuleBreaches of a source file', () =>
   }
 
   const refusedFiles = [
-    { path: 'packages/sqlite_pager/proofs/Lib.antt', rule: 'rule 5' },
+    { path: 'packages/sqlite_pager/Lib.antt', rule: 'rule 5' },
+    { path: 'packages/sqlite_pager/src/Journal.antt', rule: 'rule 5' },
+    { path: 'tests/sqlite_pager/proofs/Lib.antt', rule: 'rule 5' },
     { path: 'packages/sqlite_pager/src/pager.rs', rule: 'rule 1' },
   ];
 
@@ -377,6 +471,11 @@ describe('findGrowthBreaches', () =>
       closedNames: ['A'],
     },
     { name: 'a listed tuple struct', definition: 'pub struct A(pub (u8, u8), pub u8);', closedNames: ['A'] },
+    {
+      name: 'a listed struct with an invariant',
+      definition: 'pub struct A { pub b: u8, ghost is_small: { b < 9, c }, }',
+      closedNames: ['A'],
+    },
     { name: 'a struct with a private field', definition: 'pub struct A { pub b: u8, c: Vec<u8> }', closedNames: [] },
     { name: 'a field for the crate', definition: 'pub struct A { pub b: u8, pub(crate) c: u8 }', closedNames: [] },
     { name: 'a unit struct', definition: 'pub struct A;', closedNames: [] },

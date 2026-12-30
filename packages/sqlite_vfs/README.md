@@ -5,7 +5,20 @@ and random bytes behind the traits `Vfs` and `VfsFile`. `LinuxVfs` works on the 
 memory. Everything above the traits does no IO of its own. Every fault is an `Err`, never a panic, and no error holds a
 path or content.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/core/byte_range.rt` state in the words of
+`specs/ByteRange.antt`:
+
+- Every `ByteRange` holds at least one byte and ends at most at 2^63 - 1, the largest offset of Linux.
+- `ByteRange::new` returns the range with exactly the start and the length it was given where these two are such a
+  range, and `InvalidByteRange` exactly where they are none.
+- `start` and `length` return the two numbers, and `end` returns their sum, which never overflows.
+- These four functions are total: none panics and each ends, so a `#[total]` caller can call them.
+
+Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet. That
+holds for what a file system reads, writes, and locks, for how `MemoryVfs` finds that two ranges overlap, and for the
+texts that `Display` and `Debug` write.
 
 ## Example
 

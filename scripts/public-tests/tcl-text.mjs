@@ -1,5 +1,7 @@
 // The words and the lists of Tcl, as far as they can be read without running anything.
 
+import { findNestedBlockEnd } from '../text/nested-block.mjs';
+
 const escapes = { a: '\u0007', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
 const escapePattern = /\\(?:\n[ \t]*|x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|([0-7]{1,3})|([^]))/gu;
 
@@ -28,33 +30,13 @@ const failAt = (text, place, fault) =>
   throw new Error(`line ${countLines(text.slice(0, place)) + 1}: ${fault}`);
 };
 
+// A brace behind a backslash counts for nothing in Tcl, unless that backslash stands behind another one.
+const braceMarks = { pattern: /(?<=(?<!\\)(?:\\\\)*)[{}]/gu, opening: '{' };
+
 // The place behind the brace that closes the one at start.
 const findBraceEnd = (text, start) =>
 {
-  let depth = 0;
-
-  for (let i = start; i < text.length; i += 1)
-  {
-    if (text[i] === '\\')
-    {
-      i += 1;
-    }
-    else if (text[i] === '{')
-    {
-      depth += 1;
-    }
-    else if (text[i] === '}')
-    {
-      depth -= 1;
-
-      if (depth === 0)
-      {
-        return i + 1;
-      }
-    }
-  }
-
-  return failAt(text, start, 'no end of a brace');
+  return findNestedBlockEnd(text, start, braceMarks) ?? failAt(text, start, 'no end of a brace');
 };
 
 // The place behind the bracket that closes the one at start.

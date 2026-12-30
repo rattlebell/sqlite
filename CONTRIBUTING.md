@@ -1,17 +1,22 @@
 # Contributing
 
 Each package follows the rules below. They are the rules of [fundamentals](https://github.com/rattlebell/fundamentals),
-the model of this repository, and exist so that every package can later take its proofs without a change of shape. Rules
-1 and 5 differ from it for one package, and rule 7 is new here; each says why. `docs/GUIDE.md` of the Rattle repository
+the model of this repository, and exist so that every package can take its proofs without a change of shape. Rule 1
+differs from it for the files that do IO, and rule 7 is new here; each says why. `docs/GUIDE.md` of the Rattle repository
 and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms.
 
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
-   `mod` lines, and `pub use` lines; a module is public only under `#[doc(hidden)]`, as rule 7 describes. Every other
-   module starts with `#![dialect(Rust)]`. A plain root keeps the crate confined, so it can do no IO; the dialect keeps
-   overflow, index, and cast checked at run time, which leaves no proof goal. Every function is therefore partial, and
-   the package README says so in one line.
+   `mod` lines, `pub use` lines, and `#![total]` once every function of the package is proven total; a module is public
+   only under `#[doc(hidden)]`, as rule 7 describes. Every other module starts with `#![dialect(Rust)]`, also one that
+   states contracts. A plain root keeps the crate confined, so it can do no IO; the dialect keeps overflow, index, and
+   cast checked at run time, which leaves no proof goal in a function that is not total.
+
+   A function is partial until it is proven total, and carries `#[total]` from then on. Once every function of the
+   package is, `#![total]` in the root takes the place of the single marks. A function that does IO is never total, since
+   a system call may block, so a package that holds one keeps the single marks. The package README says which of its
+   functions are total.
 
    A database reads and writes files, so one file differs from `fundamentals`: `packages/sqlite_vfs/src/linux.rt`, the
    implementation of the file system trait over Linux, marks its functions `#[unconfined]`. Everything above the trait
@@ -65,13 +70,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    holds what belongs to no one package, such as a page number or a file system that fails. What builds on one package,
    such as a program of `sqlite_vm` or a connection of `sqlite_schema`, stands in a public module of the test crate of
    that package, which the tests of the packages above it take by path.
-5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet.
-
-   One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
-   default tactic. The calls of `std::os::linux` for a descriptor, for a lock, for random bytes, and for the monotonic
-   clock state a `requires`: on the length of the buffer, on the numbers that may pass, or on both. Without a tactic the
-   verified build leaves these goals open and refuses the package. `scripts/check.sh` refuses the key, and a proof file
-   anywhere else.
+5. **No `proof` key in a manifest**, also not in a package with proofs. The key is only the word of the publisher, which
+   the registry does not verify, while the platform checks each version itself, as "Using a version early" in the README
+   says. What a package proves stands in its README. `scripts/check.sh` refuses the key, and holds the files of a proof
+   to "Contracts and proofs" below.
 6. **No `minimumReleaseAgeExclude` in any manifest.** bell reads it only in the root project of an install, so in a
    package it does nothing, and `scripts/check.sh` refuses it there. The README shows the line a project of a user adds.
 7. **Decisions stand apart from IO.** In a package that works on files or on pages, `src/core/` holds what is decided,
@@ -109,6 +111,51 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sqlite_format", "version": "^0.1.0" }`, since a publish needs the version.
+
+## Contracts and proofs
+
+A package may state contracts, and `bell check` then proves them. The smallest example is `ByteRange` in
+`packages/sqlite_vfs/src/core/byte_range.rt`, with its words in `specs/ByteRange.antt` of that package. The default
+tactic proves it alone; `packages/hex` of `fundamentals` shows a loop invariant, a written proof, and laws. Each part
+has its place:
+
+- `src/`: the contract of a function stands between its signature and its body, as `ensures`, also in a module of the
+  Rust dialect. What holds for every value of a type stands in the type, as a `ghost` field. The contract of a public
+  function is part of the public surface of the package, and so are the specs it names. A public function states no
+  `requires`, since each caller would owe a proof, also a program and the test crates, which have no proof files: bad
+  input is an `Err`, as rule 3 says.
+- `specs/`: the words the contracts are written in. A spec stands apart from the code: it follows the file format, the
+  documents of SQLite, or the standard of what it describes, and names no function and no constant of the package, since
+  it would change along with a fault there. A word that only the contract of a private function writes stands last in its
+  file, under a comment that says so, since it may change with that function.
+- `lemmas/`: what follows from the specs. `Laws.antt` is for the proofs of other packages to import, and any other file
+  there serves the proofs of the package alone. A package with lemmas has the file `specs/Lemmas.antt`, which names each
+  file in a line such as `pub mod Laws`, under a comment that says whom it serves, and the line `pub mod Lemmas` in
+  `specs/Lib.antt`. By these two lines a proof reaches `lemmas/Laws.antt` as `specs.Lemmas.Laws`.
+- `proofs/`: the loop invariants in `Invariants.antt`, and an answer to each goal the tactic leaves open. `Lib.antt`
+  names the default tactic, without which no contract of the dialect is proven, and no call of a function that states a
+  `requires`, such as those of `std::os::linux` for a descriptor, a lock, or random bytes.
+
+**One file per module.** The words of the contracts in `byte_range.rt` stand in `specs/ByteRange.antt`, and
+`specs/Lib.antt` holds export lines alone, sorted by name: `pub mod ByteRange`, and
+`pub use Rattle.rattlebell__sqlite_vfs.specs.ByteRange as byte_range`, by which a contract writes
+`specs.byte_range.IsRange`. So two pull requests that add contracts to one package meet in these lines alone, and where
+git calls that a conflict, both sides stay. The proofs split in the same way, and so do the invariants: a file for each
+module below `proofs/Invariants/`, which `proofs/Invariants.antt` exports, as `packages/postgres` of `fundamentals` does.
+
+**What another package may name.** The proofs of a package name of another one the parts of its `specs`, its laws as
+`specs.Lemmas.Laws`, and its `types`, each by its name, as in `from Rattle.rattlebell__sqlite_vfs.specs use byte_range`
+or `use Rattle.rattlebell__sqlite_vfs.specs.ByteRange as byte_range`. No proof takes in `specs` as a whole, since its
+other lemmas would come along: these and the proofs of a package may change freely.
+
+**No proof takes an axiom**, and none leaves a hole. Before a contract is merged, plant a fault in the code or in the
+contract and see that `bell check` answers `refused`, be it for a goal left open or for a written proof that the fault
+breaks. The README of the package says what is proven, in words a caller reads without the specs, and names what is not.
+
+The verified build refuses an axiom, a hole, an unproven goal, and a proof file that no `mod` line names.
+`scripts/check.sh` refuses the first two as well, sooner, and what the verified build lets pass: a proof file outside of
+the three folders, any other line in `specs/Lib.antt`, a `requires` of a `pub fn`, and a name past what another package
+offers.
 
 ## The SQLite the port follows
 
@@ -169,6 +216,9 @@ Whoever raises one of the two pins probes these forms again:
 - **A closure of a generic function that asks an `Option` over a type which holds an associated type of the parameter**,
   such as `is_some()` of an `Option<LoopPlan<Q>>` with a field of the type `Q::LoopNotes`. The log names "a call at a
   type that isn't known to be live". The function itself may ask, as `LevelPlan::unmatched` of `sqlite_planner` does.
+- **A call of a function that states a `requires`, in a crate without a default tactic**, also where the caller states no
+  contract. The log counts an unproved goal, whose name ends in `-requires`. A package gets the line of
+  `packages/sqlite_vfs/proofs/Lib.antt`, which is all that package needs for its calls of `std::os::linux`.
 
 ## The title of a pull request
 
