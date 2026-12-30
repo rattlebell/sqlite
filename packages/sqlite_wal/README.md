@@ -14,9 +14,8 @@ caller cannot call them yet.
 
 ## What is proven
 
-`bell check` proves these claims in the words of `specs/`. The contracts in `src/core/` state them, but for three that
-are lemmas: the bytes added in two parts and the numbers read back in `lemmas/Checksum.antt`, and that later frames
-change no answer in `lemmas/PageFrames.antt`. Those of `checksum.rt`:
+`bell check` proves these claims in the words of `specs/`. The contracts in `src/core/` state what one function does,
+and the lemmas in `lemmas/` what follows for a whole log. Of the checksum (`checksum.rt`):
 
 - The checksum of any bytes, in either byte order and from any two sums on, is the one that
   [the format](https://sqlite.org/fileformat2.html#checksum_algorithm) states. The format has none for bytes whose count
@@ -26,7 +25,7 @@ change no answer in `lemmas/PageFrames.antt`. Those of `checksum.rt`:
   there without a change to any other byte. They read back as they were written, and no such read or write goes past the
   end of the bytes.
 
-Those of `log/page_frames.rt`, the list of the pages that the frames of a log hold:
+Of the list of the pages that the frames of a log hold (`log/page_frames.rt`):
 
 - The frame that is looked up for a page is the last one with that page at or before a given frame, and it is `None`
   exactly where no frame up to that one holds the page.
@@ -37,8 +36,8 @@ Those of `log/page_frames.rt`, the list of the pages that the frames of a log ho
 
 None of these functions panics, and each ends.
 
-The contracts behind these claims are those of the hidden module `core`, and the lemmas serve its proofs alone, so both
-may change with any version.
+The contracts and the lemmas behind these claims speak of the hidden module `core`, so both may change with any
+version.
 
 Not proven, only tested:
 
