@@ -6,7 +6,12 @@ typed instructions with a builder that checks them, transactions with savepoints
 functions a program calls, the traits of virtual tables, and a sorter that goes to a temporary file. It parses no SQL,
 resolves no name, and chooses no plan: the planner builds programs with the builder.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves the claims below, which contracts beside the functions state in the words of `specs/`. They are about
+what the package decides, over values alone.
+
+Not proven: every other function is partial and states no contract, so a `#[total]` caller cannot call it yet.
 
 ## Example
 
