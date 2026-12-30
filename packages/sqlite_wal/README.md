@@ -76,8 +76,9 @@ Of the index beside the log, for any bytes that it holds:
 - What is written of a header reads back the same, where one with a frame states a database, as each commit does.
 - The read mark that a transaction shares (`index/marks.rt`) is the greatest of the four up to the frame that it reads
   to, the last one of several, and it is `None` exactly where all four lie above that frame.
-- The count of the frames that the database file has (`index/counts.rt`) is raised one byte at a time. It is never above
-  the new count between two of these writes, and is the new count behind the last. No other byte of the index changes.
+- The count of the frames that the database file has (`index/counts.rt`) is raised one byte at a time. Where it is not
+  above the new count before, it is not above it between two of these writes either. Behind the last it is the new
+  count, and no other byte of the index has changed.
 
 None of these functions panics, and each ends.
 
@@ -93,8 +94,9 @@ Not proven, only tested:
   a log that starts anew (`core/log/format`).
 - That a transaction looks up to the last frame of the commit it began with and to its own frames behind that one
   (`core/state`).
-- The header that a recovery, a commit, and a new start of the log give the index (`core/index/header`), and the marks
-  that a recovery and a new start leave (`core/index/marks`).
+- The header that a recovery, a commit, and a new start of the log give the index, and whether two headers tell of the
+  same commit (`core/index/header`). The marks that a recovery and a new start leave (`core/index/marks`), and the lock
+  that keeps what a transaction reads in its place (`core/index/lock`).
 - The page numbers of the index and the hash slots by which other programs find them (`core/index/segment`).
 - That a connection builds an index anew whose header does not count (`src/begin.rt`).
 - That the frame a checkpoint is given lies at or before the mark of each open transaction, that it writes each copy to
@@ -107,7 +109,8 @@ That the files of `specs/` say what the format says is for a reader to compare.
 
 What this README says of a whole log also rests on what no proof here can show: that a file gives back what was written
 to it, that it is durable once a sync of it succeeded, that every program that shares the log takes the locks, that it
-sees the writes to the index in their order, and that no torn or older frame has a checksum that fits by chance.
+sees the writes to the index in their order, and that no torn or older frame has a checksum that fits by chance, nor a
+damaged header of the index that is the same in both copies.
 
 ## Example
 
