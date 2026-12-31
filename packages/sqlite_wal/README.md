@@ -66,6 +66,20 @@ Of the plan of a checkpoint (`checkpoint_plan.rt`):
 - A database that is larger than the file, the frames of the log, and 65536 bytes account for is
   `WalFault::PageCount`, and nothing is copied.
 
+Of the index beside the log, for any bytes that it holds:
+
+- Its header (`index/header.rt`) counts only where the two copies of it are the same, somebody has written it, and its
+  checksum is right. Nothing of any other is taken, which is `None`. One that counts and is of another version is
+  `WalFault::UnknownVersion`. One with an unused number, a flag, a page size, or a last page that
+  [the format](https://sqlite.org/walformat.html#the_wal_index_header) does not have, or with a frame and no database,
+  is `WalFault::DamagedIndex`.
+- What is written of a header reads back the same, where one with a frame states a database, as each commit does.
+- The read mark that a transaction shares (`index/marks.rt`) is the greatest of the four up to the frame that it reads
+  to, the last one of several, and it is `None` exactly where all four lie above that frame.
+- The count of the frames that the database file has (`index/counts.rt`) is raised one byte at a time. Where it is not
+  above the new count before, it is not above it between two of these writes either. Behind the last it is the new
+  count, and no other byte of the index has changed.
+
 None of these functions panics, and each ends.
 
 The contracts and the lemmas behind these claims speak of the hidden module `core`, so both may change with any
@@ -80,20 +94,23 @@ Not proven, only tested:
   a log that starts anew (`core/log/format`).
 - That a transaction looks up to the last frame of the commit it began with and to its own frames behind that one
   (`core/state`).
-- The offsets in the index, what the numbers there mean, and the numbers of 16 bits, which are its page size and its
-  hash slots.
+- The header that a recovery, a commit, and a new start of the log give the index, and whether two headers tell of the
+  same commit (`core/index/header`). The marks that a recovery and a new start leave (`core/index/marks`), and the lock
+  that keeps what a transaction reads in its place (`core/index/lock`).
+- The page numbers of the index and the hash slots by which other programs find them (`core/index/segment`).
+- That a connection builds an index anew whose header does not count (`src/begin.rt`).
 - That the frame a checkpoint is given lies at or before the mark of each open transaction, that it writes each copy to
   the place of its page, and that it raises the count of the copied frames only once the copies are written
   (`src/checkpoint.rt`). A commit that makes the database larger has to hold each page it adds, which is up to the
   caller: else the file keeps what it has of a page that an earlier commit cut off.
-- The rest of the index (`core/index`), the pauses and the levels (`core/retry`, `core/sync`), and everything that reads
-  or writes a file.
+- The pauses and the levels (`core/retry`, `core/sync`), and everything that reads or writes a file.
 
 That the files of `specs/` say what the format says is for a reader to compare.
 
 What this README says of a whole log also rests on what no proof here can show: that a file gives back what was written
-to it, that it is durable once a sync of it succeeded, that every program that shares the log takes the locks, and that
-no torn or older frame has a checksum that fits by chance.
+to it, that it is durable once a sync of it succeeded, that every program that shares the log takes the locks, that it
+sees the writes to the index in their order, and that no torn or older frame has a checksum that fits by chance, nor a
+damaged header of the index that is the same in both copies.
 
 ## Example
 
