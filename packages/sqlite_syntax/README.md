@@ -24,10 +24,11 @@ log that may not hold the one may not hold the other.
 - Parts of the tokenizer are total as well and follow the rules of SQLite, written down in `specs/Tokens.antt` and
   `specs/Grammar.antt`, whatever the bytes are. A string, a name between `"` or backticks, and a blob get their kind and
   their length, a comment from `/*` on the place where it ends or `None` while it is open, and a word its keyword, in
-  either case of the letters, or the kind of a name. Of the signs, such as `<` and `<<`, the longest that stands there
-  counts, and a byte that begins none is illegal. Of a decimal number it is proven how far its digits, its fraction, and
-  its exponent reach, and whether they make an integer or a float, not yet what a letter behind them or a separator among
-  them makes of the token.
+  either case of the letters, or the kind of a name. Where the tokenizer looks for a sign, such as `<` or `<<`, the
+  longest that stands there counts, and a byte that begins none is illegal. That it looks for one only where no other
+  token begins, such as the comment at `--`, is not proven yet. Of a decimal number it is proven how far its digits, its
+  fraction, and its exponent reach, and whether they make an integer or a float, not yet what a letter behind them or a
+  separator among them makes of the token.
 - What the parser reads out of a token that is a blob or a number follows `specs/Literals.antt`. A blob gives the bytes
   that its pairs of digits write. A number gives its form and its digits without the separators, or, exactly where a
   separator lacks a digit on one of its sides, the text that the message of SQLite shows. The digits are proven for a
