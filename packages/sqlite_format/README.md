@@ -9,8 +9,9 @@ content of a database.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`, written after the
-document of the file format:
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The words are written
+after the document of the file format. Where it says nothing, on how to read the reserved types of a record, its header
+alone, and the rowid of an index entry, they follow the function of SQLite that each one names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
@@ -22,10 +23,16 @@ document of the file format:
   database at least 480 bytes of each page: the types have no other value. How many bytes of a payload stay in a cell,
   how many pages its overflow chain has, where a page lies in the file, and which one holds the lock bytes follow the
   formulas of the format exactly. So do the flags of a `PageKind`.
+- **Records.** `encode_record` writes exactly the header and the content that the format gives for any values and any
+  schema format, with the smallest type of each integer. `RecordReader` gives exactly the values of any bytes, and
+  behind them the fault that ends it, where there is one. By the header alone, `RecordLayout` does the same with the
+  places of the values, and its `header_length` gives exactly the length of the header, or the fault in it.
+  `ValuePlace::read` gives exactly the value of a place, and `rowid_of_entry` the rowid of an index entry, or its fault.
 - **Schema formats.** A `SchemaFormat` is a number from 0 to 4.
 
-All of these but `put_u16` and `put_u32` are total: none panics and each ends, so a `#[total]` caller can call them.
-Each error is the one that the contract names, with what it holds.
+All of these but `put_u16`, `put_u32`, and `encode_record` are total: none panics and each ends, so a `#[total]` caller
+can call them. `encode_record` panics only for a text or a blob from 2^63 - 6 bytes on, whose type is no number of 64
+bits. Each error is the one that the contract names, with what it holds.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
@@ -37,11 +44,13 @@ Each error is the one that the contract names, with what it holds.
 - A cell holds at most the X bytes of its payload that the format allows, and at least M of one that spills. The
   overflow chain has room for the rest, and no page more than that takes.
 - A page ends before each later one begins, and the lock-byte page begins at the byte 1073741824 for every page size.
+- A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
+  the length of its header are numbers of 64 bits. That length counts itself.
 
-Not proven yet, so partial, and a `#[total]` caller cannot call them: the records and their order, the cells, the
-headers of pages, overflow pages, the freelist, the pointer map, `PageSet`, the database header but for its
-`SchemaFormat`, and everything about texts. Tests alone hold these. No proof says that `specs/` says what the document
-of the format says, which a reader has to compare.
+Not proven yet, so partial, and a `#[total]` caller cannot call them: the order of records, `read_damaged_value`,
+`Value` but for `nan_as_null`, the cells, the headers of pages, overflow pages, the freelist, the pointer map,
+`PageSet`, the database header but for its `SchemaFormat`, and everything about texts. Tests alone hold these. No proof
+says that `specs/` says what the document of the format says, which a reader has to compare.
 
 ## Example
 
