@@ -24,11 +24,12 @@ Of a node (`core/node.rt`), for any bytes that a file holds:
 
 - They are a node exactly where they are as many as the nodes of the tree have and say no more cells than fit. All
   others are damage, and no read or write of a cell goes past the end of the node.
-- A cell is read exactly as the bytes state it. One that is written reads back with its id and each bit of its
-  coordinates.
+- A cell is read exactly as its bytes state it. One that is written reads back with its id and each bit of the
+  coordinates that the tree has, and with 0 for those it does not have. So a cell that was read reads back as it is,
+  from whatever node of the tree it is written to.
 - A cell that is put behind the others, in place of one, or taken out changes no other cell and not their order. One
-  that does not fit is refused, and nothing changes. A node that is cleared has no cell. None of this changes the depth
-  that the first node says, and a new depth changes no cell.
+  that does not fit is refused, and nothing changes. None of this changes the depth that the first node says, and a new
+  depth changes no cell.
 - These functions panic only where they are asked for a cell that the node does not have.
 
 Not proven, only tested:
