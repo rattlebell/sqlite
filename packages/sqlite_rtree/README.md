@@ -40,6 +40,13 @@ Of a split (`core/split.rt`, `core/tree/insertion.rt`):
 - Each of the two has at least the fewest cells that SQLite leaves in a node, and at most as many as fit.
 - This holds whatever the boxes are, also around a NaN, since it does not rest on how they compare.
 
+Of a search (`core/search.rt`, `core/search/constraint.rt`):
+
+- A search takes a constraint only on a coordinate that its tree has, two for each dimension. A list with any other one
+  gives no search.
+- So the comparison of a row or a node with a value never reads past its coordinates, and this stays so for the whole
+  search, whatever a query function does or answers.
+
 Of a polygon (`core/polygon.rt`) and its text (`geopoly/json.rt`):
 
 - A polygon has 3 to 16,777,215 vertices: the type has no other value.
@@ -60,7 +67,10 @@ Not proven, only tested:
   search for an id in one.
 - Which cells go to which of the two nodes, and that a split ends and does not panic.
 - That the two nodes of a split are written, numbered, and mapped as SQLite does it.
-- Where a cell goes and how a tree is condensed, what a search visits, and what `rtreecheck` finds.
+- Where a cell goes and how a tree is condensed, and what `rtreecheck` finds.
+- Whether a comparison answers rightly, since the coordinates are floating-point numbers.
+- Which nodes and rows a search meets, in which order they leave its queue, and how many it says are queued.
+- That a search ends without a panic.
 - Which polygon a text stands for, and that the reader of a single number, which is that of `sqlite_vm`, ends and never
   panics.
 - The arithmetic over polygons: the area, the box around one, a transform, a regular one, where a point lies, and how
