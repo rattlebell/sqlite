@@ -9,13 +9,13 @@ never a panic, and no error holds a path or content.
 
 Most callers want `rattlebell__sqlite_pager`, which drives this package for a database in WAL mode.
 
-Of its proofs only those of the checksum stand so far. The functions of the API are partial, so a `#[total]` caller
-cannot call them yet.
+Its proofs cover the checksum and the lookup of a frame so far. The functions of the API are partial, so a `#[total]`
+caller cannot call them yet.
 
 ## What is proven
 
-`bell check` proves these claims in the words of `specs/`. The contracts in `src/core/checksum.rt` state them, but for
-the bytes added in two parts and the numbers read back, which are lemmas in `lemmas/Checksum.antt`:
+`bell check` proves these claims in the words of `specs/`. The contracts in `src/core/` state what one function does,
+and the lemmas in `lemmas/` what follows for a whole log. Of the checksum (`checksum.rt`):
 
 - The checksum of any bytes, in either byte order and from any two sums on, is the one that
   [the format](https://sqlite.org/fileformat2.html#checksum_algorithm) states. The format has none for bytes whose count
@@ -24,20 +24,32 @@ the bytes added in two parts and the numbers read back, which are lemmas in `lem
 - The numbers of 32 bits, in the log and in its index, are read as the bytes at the given offset state them, and written
   there without a change to any other byte. They read back as they were written, and no such read or write goes past the
   end of the bytes.
-- None of these functions panics, and each ends.
 
-The contracts and the lemmas behind these claims speak of the hidden module `core`, so they serve this package alone and
-may change with any version.
+Of the list of the pages that the frames of a log hold (`log/page_frames.rt`):
+
+- The frame that is looked up for a page is the last one with that page at or before a given frame, and it is `None`
+  exactly where no frame up to that one holds the page.
+- Frames that are appended behind the given one change no such answer. So what others commit later changes nothing for
+  a transaction that looks up to the frame it began with.
+- An appended frame gets the next number, up to the 2^32 - 1 frames a log can count, and a cut leaves the frames before
+  it as they are.
+
+None of these functions panics, and each ends.
+
+The contracts and the lemmas behind these claims speak of the hidden module `core`, so both may change with any
+version.
 
 Not proven, only tested:
 
 - That each offset is the one the format names, and what the numbers there mean.
 - The numbers of 16 bits in the index, which are its page size and its hash slots.
-- Which frames of a log count, and which of them a transaction reads (`core/log`, `core/state`).
-- The rest of the index (`core/index`), what a checkpoint copies (`core/checkpoint_plan`), the pauses and the levels
-  (`core/retry`, `core/sync`), and everything that reads or writes a file.
+- Which frames of a log count (`core/log`), and that a transaction looks up to the last frame of the commit it began
+  with and to its own frames behind that one (`core/state`).
+- What a checkpoint copies (`core/checkpoint_plan`, and `newest_frames` in `core/log/page_frames`).
+- The rest of the index (`core/index`), the pauses and the levels (`core/retry`, `core/sync`), and everything that reads
+  or writes a file.
 
-That `specs/Checksum.antt` says what the format says is for a reader to compare.
+That the files of `specs/` say what the format says is for a reader to compare.
 
 What this README says of a whole log also rests on what no proof here can show: that a file gives back what was written
 to it, that it is durable once a sync of it succeeded, that every program that shares the log takes the locks, and that
