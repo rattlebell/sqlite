@@ -33,6 +33,13 @@ Of a node (`core/node.rt`), for any bytes that a file holds:
   depth changes no cell.
 - These functions panic only where they are asked for a cell that the node does not have.
 
+Of a split (`core/split.rt`, `core/tree/insertion.rt`):
+
+- A cell that is put into a node with room stands behind the others. Where the node is full, two new nodes of the same
+  tree have its cells and the new one: none is lost, and none comes twice.
+- Each of the two has at least the fewest cells that SQLite leaves in a node, and at most as many as fit.
+- This holds whatever the boxes are, also around a NaN, since it does not rest on how they compare.
+
 Of a polygon (`core/polygon.rt`) and its text (`geopoly/json.rt`):
 
 - A polygon has 3 to 16,777,215 vertices: the type has no other value.
@@ -51,7 +58,9 @@ Not proven, only tested:
 - What stands behind the last cell of a node, where one that was taken out leaves its bytes, as in SQLite.
 - The arithmetic over boxes, whose coordinates are floating-point numbers, the box around all cells of a node, and the
   search for an id in one.
-- Where a cell goes, how a node is split and a tree condensed, what a search visits, and what `rtreecheck` finds.
+- Which cells go to which of the two nodes, and that a split ends and does not panic.
+- That the two nodes of a split are written, numbered, and mapped as SQLite does it.
+- Where a cell goes and how a tree is condensed, what a search visits, and what `rtreecheck` finds.
 - Which polygon a text stands for, and that the reader of a single number, which is that of `sqlite_vm`, ends and never
   panics.
 - The arithmetic over polygons: the area, the box around one, a transform, a regular one, where a point lies, and how
