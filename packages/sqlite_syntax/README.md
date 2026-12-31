@@ -11,7 +11,7 @@ log that may not hold the one may not hold the other.
 ## What is proven
 
 `bell check` proves these claims, which the contracts in `src/text.rt`, `src/settings.rt`, `src/tokens.rt`,
-`src/literals.rt`, and `src/complete.rt` state in the words of `specs/`:
+`src/literals.rt`, `src/tree/name.rt`, and `src/complete.rt` state in the words of `specs/`:
 
 - A `Text` never holds a NUL. `Text::new` returns `None` exactly for bytes that hold one, and else a text of exactly
   these bytes, which `as_bytes` returns.
@@ -31,12 +31,13 @@ log that may not hold the one may not hold the other.
   separator lacks a digit on one of its sides, the text that the message of SQLite shows. The digits are proven for a
   token of ASCII, which each number is, as the law `number_is_ascii` says. Both readings end, and only a token outside
   of the text can make them panic, or, where a blob is due, a token that is none.
-- What `is_complete` keeps from one part of a text to the next follows the state table of `sqlite3_complete`, written
-  down in `specs/Complete.antt`, for each state and each kind of a part. Of how it splits a text into these parts only
-  where a comment, a quoted text, and a word end is proven, so not yet what it answers.
+- A name that the parser reads says what `unquote` of `sqlite_format` gives, or the word as it is written, and how it
+  was quoted.
+- `is_complete` is total, and its answer is the one that the state table of `sqlite3_complete` gives for the parts of
+  the text. Both the table and the parts are written down in `specs/Complete.antt`.
 
 Not proven: every other public function is partial, so a `#[total]` caller cannot call it yet, and no contract says what
-`is_complete`, the parser, and the printer return. That holds as well for what `Display` and `Debug` write.
+the parser and the printer return. That holds as well for what `Display` and `Debug` write.
 
 ## Example
 
