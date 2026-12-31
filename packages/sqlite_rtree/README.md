@@ -5,7 +5,43 @@ overlaps a box without a look at every row, and the tables of polygons and the f
 [Geopoly](https://sqlite.org/geopoly.html) adds. The tables are modules of `sqlite_vm`, and their trees have the format
 of SQLite byte for byte, so each of the two reads and changes what the other wrote.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+The section below says what its proofs cover. The functions of the API are partial, so a `#[total]` caller cannot call
+them yet.
+
+## What is proven
+
+`bell check` proves these claims in the words of `specs/`, which follow the description of the format in `rtree.c` of
+SQLite. The contracts in `src/core/` state what one function does, and the lemmas in `lemmas/` what follows.
+
+Of what the nodes of one tree have in common (`core/shape.rt`):
+
+- A tree has 1 to 5 dimensions and nodes of 448 to 65,472 bytes: the type has no other value. The size of the nodes on
+  a page, how many cells fit into one, and how few a split leaves in one are those of SQLite.
+- So 9 to 4,091 cells fit into a node, and their count always fits into its 2 bytes. The fewest of a split are 3 at
+  least, and twice as many always fit.
+
+Of a node (`core/node.rt`), for any bytes that a file holds:
+
+- They are a node exactly where they are as many as the nodes of the tree have and say no more cells than fit. All
+  others are damage, and no read or write of a cell goes past the end of the node.
+- A cell is read exactly as the bytes state it. One that is written reads back with its id and each bit of its
+  coordinates.
+- A cell that is put behind the others, in place of one, or taken out changes no other cell and not their order. One
+  that does not fit is refused, and nothing changes. A node that is cleared has no cell. None of this changes the depth
+  that the first node says, and a new depth changes no cell.
+- These functions panic only where they are asked for a cell that the node does not have.
+
+Not proven, only tested:
+
+- That the changes and the searches ask only for cells that are there, and that a change of a node ends: the writes of
+  `sqlite_format` that it calls do not state it.
+- What stands behind the last cell of a node, where one that was taken out leaves its bytes, as in SQLite.
+- The arithmetic over boxes, whose coordinates are floating-point numbers, the box around all cells of a node, and the
+  search for an id in one.
+- Where a cell goes, how a node is split and a tree condensed, what a search visits, and what `rtreecheck` finds.
+- The polygons, the plans, and everything that reads or writes a table.
+
+That the files of `specs/` say what the format says is for a reader to compare.
 
 ## Example
 
