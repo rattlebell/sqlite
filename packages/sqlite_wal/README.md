@@ -9,8 +9,8 @@ never a panic, and no error holds a path or content.
 
 Most callers want `rattlebell__sqlite_pager`, which drives this package for a database in WAL mode.
 
-Its proofs cover the checksum and the lookup of a frame so far. The functions of the API are partial, so a `#[total]`
-caller cannot call them yet.
+Its proofs cover the checksum, the recovery of a log, and the lookup of a frame so far. The functions of the API are
+partial, so a `#[total]` caller cannot call them yet.
 
 ## What is proven
 
@@ -24,6 +24,25 @@ and the lemmas in `lemmas/` what follows for a whole log. Of the checksum (`chec
 - The numbers of 32 bits, in the log and in its index, are read as the bytes at the given offset state them, and written
   there without a change to any other byte. They read back as they were written, and no such read or write goes past the
   end of the bytes.
+
+Of the header of a log and of its frames (`log/format.rt`), for any bytes:
+
+- A header is valid exactly where its magic number, the size of its pages, and its checksum are those of
+  [the format](https://sqlite.org/fileformat2.html#wal_file_format). One that is valid and of another version is
+  `WalFault::UnknownVersion`, and every other one is no log.
+- A frame is valid exactly where it is there whole, repeats the salts of the header, names a page, and states the
+  checksum that goes on from the header over each frame before it to its own.
+- What is written of a header and of a frame is valid, and says the same when it is read, but for the bytes that each
+  page keeps free at its end: a log states nothing of them, so a header that is read has none.
+
+Of a recovery (`log/recovery.rt`), for any bytes behind the header:
+
+- The frames that count are the longest run of valid ones from the first on, up to the last of them that commits. No log
+  counts more than 2^32 - 1 frames. A recovery that begins behind the commits it knows adds the ones behind them in the
+  same way.
+- No bytes behind a commit change what counts up to it. They add to it only where they hold valid frames that go on from
+  it, up to one that commits, and never behind a frame that is not valid. So what a crash leaves of a transaction counts
+  as never written.
 
 Of the list of the pages that the frames of a log hold (`log/page_frames.rt`):
 
@@ -41,10 +60,15 @@ version.
 
 Not proven, only tested:
 
-- That each offset is the one the format names, and what the numbers there mean.
-- The numbers of 16 bits in the index, which are its page size and its hash slots.
-- Which frames of a log count (`core/log`), and that a transaction looks up to the last frame of the commit it began
-  with and to its own frames behind that one (`core/state`).
+- That the loop in `src/recovery.rt` gives a recovery the bytes that the claims on it assume: those at the offset it
+  asks for, as many as a frame has or as are left, until the log ends. And that the commits which `core/state` hands to
+  a recovery as known are still those of the file.
+- Where a frame, its page, and its checksum stand in the file for a writer, a reader, and a checkpoint, and the salts of
+  a log that starts anew (`core/log/format`).
+- That a transaction looks up to the last frame of the commit it began with and to its own frames behind that one
+  (`core/state`).
+- The offsets in the index, what the numbers there mean, and the numbers of 16 bits, which are its page size and its
+  hash slots.
 - What a checkpoint copies (`core/checkpoint_plan`, and `newest_frames` in `core/log/page_frames`).
 - The rest of the index (`core/index`), the pauses and the levels (`core/retry`, `core/sync`), and everything that reads
   or writes a file.
