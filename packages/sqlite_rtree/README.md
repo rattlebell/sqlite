@@ -10,9 +10,9 @@ them yet.
 
 ## What is proven
 
-`bell check` proves these claims in the words of `specs/`, which follow the descriptions of the formats in `rtree.c`
-and `geopoly.c` of SQLite. The contracts in `src/` state what one function does, and the lemmas in `lemmas/` what
-follows.
+`bell check` proves these claims in the words of `specs/`, which follow `rtree.c` and `geopoly.c` of SQLite and its
+pages on the R-tree and on Geopoly. The contracts in `src/` state what one function does, and the lemmas in `lemmas/`
+what follows.
 
 Of what the nodes of one tree have in common (`core/shape.rt`):
 
@@ -40,6 +40,13 @@ Of a split (`core/split.rt`, `core/tree/insertion.rt`):
 - Each of the two has at least the fewest cells that SQLite leaves in a node, and at most as many as fit.
 - This holds whatever the boxes are, also around a NaN, since it does not rest on how they compare.
 
+Of a search (`core/search.rt`, `core/search/constraint.rt`):
+
+- A search takes a constraint only on a coordinate that its tree has, two for each dimension. A list with any other one
+  gives no search.
+- So the comparison of a row or a node with a value never reads past its coordinates, and this stays so for the whole
+  search, whatever a query function does or answers.
+
 Of a polygon (`core/polygon.rt`) and its text (`geopoly/json.rt`):
 
 - A polygon has 3 to 16,777,215 vertices: the type has no other value.
@@ -60,14 +67,17 @@ Not proven, only tested:
   search for an id in one.
 - Which cells go to which of the two nodes, and that a split ends and does not panic.
 - That the two nodes of a split are written, numbered, and mapped as SQLite does it.
-- Where a cell goes and how a tree is condensed, what a search visits, and what `rtreecheck` finds.
+- Where a cell goes and how a tree is condensed, and what `rtreecheck` finds.
+- Whether a comparison answers rightly, since the coordinates are floating-point numbers.
+- Which nodes and rows a search meets, in which order they leave its queue, and how many it says are queued.
+- That a search ends without a panic.
 - Which polygon a text stands for, and that the reader of a single number, which is that of `sqlite_vm`, ends and never
   panics.
 - The arithmetic over polygons: the area, the box around one, a transform, a regular one, where a point lies, and how
   two lie to each other.
 - The plans, and everything that reads or writes a table.
 
-That the files of `specs/` say what the format says is for a reader to compare.
+That the files of `specs/` say what SQLite says is for a reader to compare.
 
 ## Example
 
@@ -141,10 +151,13 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
   stops it later.
 - **While a scan of the table stands on a row, the table takes no change**: `database table is locked`. So a statement
   that changes the rows it finds gathers them first, as the planner of SQLite has it.
-- **Damaged shadow tables are an error and never a panic**, `database disk image is malformed`: a node that is missing,
-  is too small for its cells, or is reached twice, a tree of more than 40 levels, a row without its leaf. A search holds
-  at most five nodes and meets each one once, so it ends. `rtreecheck` ends too, where cells lead to the same nodes
-  again and again.
+- **Damaged shadow tables are never a panic.** What a statement finds is an error, `database disk image is malformed`:
+  a node that is missing, is too small for its cells, or is reached twice, a tree of more than 40 levels, a row without
+  its leaf. A search holds at most five nodes and meets each one once, so it ends. `rtreecheck` ends too, where cells
+  lead to the same nodes again and again.
+- **Not every damage is found, as in SQLite.** Where `_rowid` leads a row to a node above the leaves, and a cell there
+  has the number of the row, a DELETE of the row takes out every row below that cell in place of it, without an error.
+  `rtreecheck` finds this damage before and after.
 - **A query function gets what the file has.** In a damaged tree the least coordinate can be above the greatest one, or
   be no number. The coordinates of `rtree_i32` come as `f64` too, which holds each of them.
 - **The value of a query function** means something behind MATCH in the same statement alone. No text of SQL and no file
