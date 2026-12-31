@@ -66,6 +66,19 @@ Of the plan of a checkpoint (`checkpoint_plan.rt`):
 - A database that is larger than the file, the frames of the log, and 65536 bytes account for is
   `WalFault::PageCount`, and nothing is copied.
 
+Of a power loss, in the words that [`sqlite_vfs`](../sqlite_vfs/README.md#words-for-a-crash) has for what one leaves of a
+file, where a write that no sync followed can be there, be missing, or be torn between two sectors (`lemmas/Crash.antt`):
+
+- The commits that a sync of the log made durable are there whole, where every change since then stands behind them. A
+  recovery finds them, and behind them only valid frames, up to one that commits.
+- A page that the database file held whole at its last sync has the bytes that it had then, where each write since lies in
+  the place of one other page, whole or cut off, and no change of the size cuts the page off. So whichever pages a
+  checkpoint was copying, and wherever it ended, the file has each other page as before, which is what the plan of the
+  next checkpoint needs.
+
+Both hold behind a killed program too: its changes are all there, the last one up to where the kill cut it off, and a
+power loss can leave the same, which is `kill_is_ordered` in the laws of `sqlite_vfs`.
+
 Of the index beside the log, for any bytes that it holds:
 
 - Its header (`index/header.rt`) counts only where the two copies of it are the same, somebody has written it, and its
@@ -129,14 +142,19 @@ Not proven, only tested:
   the place of its page, and that it raises the count of the copied frames only once the copies are written
   (`src/checkpoint.rt`). A commit that makes the database larger has to hold each page it adds, which is up to the
   caller: else the file keeps what it has of a page that an earlier commit cut off.
+- That above `WalSync::Never` a writer changes the log only behind the last commit that the index tells of, until the
+  database file durably has the whole log (`src/commit.rt`), and that a checkpoint syncs the log before it copies from
+  it. A commit that failed, or whose program was killed before the answer, can stand in the log and not in the index:
+  the next writer replaces it, also where it was durable.
 - The pauses and the levels (`core/retry`, `core/sync`), and everything that reads or writes a file.
 
 That the files of `specs/` say what the format says is for a reader to compare.
 
 What this README says of a whole log also rests on what no proof here can show: that a file gives back what was written
-to it, that it is durable once a sync of it succeeded, that every program that shares the log takes the locks, that it
-sees the writes to the index in their order, and that no torn or older frame has a checksum that fits by chance, nor a
-damaged header of the index that is the same in both copies.
+to it, that it is durable once a sync of it succeeded, that a power loss leaves of the changes since then what the words
+of `sqlite_vfs` say, that every program that shares the log takes the locks, that it sees the writes to the index in
+their order, and that no torn or older frame has a checksum that fits by chance, nor a damaged header of the index that
+is the same in both copies.
 
 ## Example
 
