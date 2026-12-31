@@ -32,6 +32,17 @@ Of a node (`core/node.rt`), for any bytes that a file holds:
   depth changes no cell.
 - These functions panic only where they are asked for a cell that the node does not have.
 
+Of a polygon (`core/polygon.rt`) and its text (`geopoly/json.rt`):
+
+- A polygon has 3 to 16,777,215 vertices: the type has no other value.
+- Any bytes are read as a blob exactly as the format states it, in both orders of the bytes, or refused: where they are
+  too few or too many for the number of vertices they say, where the first byte stands for no order, and where the
+  vertices are fewer than 3. No read goes past the end.
+- A polygon is written as the format states it, with the lowest byte of each coordinate first, and reads back as the
+  same polygon with each bit of its coordinates, also those of a NaN and the sign of a zero.
+- The reader of a text ends, reads inside the text, and never panics, whatever the text is, as long as the reader of a
+  single number does the same.
+
 Not proven, only tested:
 
 - That the changes and the searches ask only for cells that are there, and that a change of a node ends: the writes of
@@ -40,7 +51,11 @@ Not proven, only tested:
 - The arithmetic over boxes, whose coordinates are floating-point numbers, the box around all cells of a node, and the
   search for an id in one.
 - Where a cell goes, how a node is split and a tree condensed, what a search visits, and what `rtreecheck` finds.
-- The polygons, the plans, and everything that reads or writes a table.
+- Which polygon a text stands for, and that the reader of a single number, which is that of `sqlite_vm`, ends and never
+  panics.
+- The arithmetic over polygons: the area, the box around one, a transform, a regular one, where a point lies, and how
+  two lie to each other.
+- The plans, and everything that reads or writes a table.
 
 That the files of `specs/` say what the format says is for a reader to compare.
 
