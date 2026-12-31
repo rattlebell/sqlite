@@ -34,8 +34,8 @@ log that may not hold the one may not hold the other.
   token of ASCII, which each number is, though no proof says so yet. Both readings end, and only a token outside of
   the text can make them panic, or, where a blob is due, a token that is none.
 - What `is_complete` keeps from one part of a text to the next follows the state table of `sqlite3_complete`, written
-  down in `specs/Complete.antt`, for each state and each kind of a part. How it splits a text into these parts, and so
-  what it answers, is not proven yet.
+  down in `specs/Complete.antt`, for each state and each kind of a part. Of how it splits a text into these parts only
+  the end of a comment and of a quoted text is proven, so not yet what it answers.
 
 Not proven: every other public function is partial, so a `#[total]` caller cannot call it yet, and no contract says what
 the tokenizer as a whole, `is_complete`, the parser, and the printer return. That holds as well for what `Display` and
