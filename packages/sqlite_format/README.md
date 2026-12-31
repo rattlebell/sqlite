@@ -12,8 +12,9 @@ content of a database.
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The words are written
 after the document of the file format. Where it says nothing, on how to read the reserved types of a record, its header
 alone, and the rowid of an index entry, on how many cells a page can have and how few bytes one takes, on a version of 0
-and what the header of a new database states, on the start of a text and its quotes, and on a text that is damaged or
-goes from one encoding to another, they follow the function of SQLite that each one names.
+and what the header of a new database states, on the start of a text and its quotes, on a text that is damaged or goes
+from one encoding to another, and on how a record compares with a key, they follow the function of SQLite that each one
+names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
@@ -73,12 +74,19 @@ goes from one encoding to another, they follow the function of SQLite that each 
   `tail_length` counts at the start of a text and `count_tail_bytes` in all of it. `append_character` writes exactly the
   bytes of a code, also of one that is no character. `to_utf8` and `from_utf8` give exactly the text in the other
   encoding, and `encoded_length` exactly the length of what `from_utf8` gives.
+- **Values.** `to_value` and `as_value_ref` give the same value, `nan_as_null` changes a NaN alone, and `into_encoding`
+  and `into_utf8` a text alone, to exactly what `from_utf8` and `to_utf8` give. `Value::from` gives exactly the value of
+  each content it takes, and `byte_count` exactly the length of a text or a blob.
+- **The order of values and of keys.** Under the collations `Binary`, `NoCase`, and `RTrim`, `compare_values` gives
+  exactly the order of any two values, an integer and a real by their exact numbers, and `compare_record` exactly how
+  any bytes order against the values of a search, or the first fault before the column that decides. Under a
+  `Collation::Custom` the contracts say nothing, since a function of the caller may panic or never end.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
 that no `usize` holds, and `encode_record` for a text or a blob from 2^63 - 6 bytes on, whose type is no number of 64
-bits. All the others are total: they never panic and always end, so a `#[total]` caller can call them. Each error is the
-one that the contract names, with what it holds.
+bits. All the others are total, a comparison under the three collations above: they never panic and always end, so a
+`#[total]` caller can call them. Each error is the one that the contract names, with what it holds.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
@@ -111,11 +119,15 @@ one that the contract names, with what it holds.
   `decode_character` reads takes at most 4. A text has no more bytes of tails than bytes.
 - A character reads back as it was written where no byte of a tail stands behind it. The characters of whole UTF-8 are
   those of the standard, and such a text comes back out of each encoding.
+- The order of texts under each of the three collations, that of values, and that of keys are total orders. In each of
+  them two that differ may be equal, such as the integer 1 and the real 1.0.
+- In a sorted list of keys those that are less than the wanted values come first, and those that are greater last, for
+  each `on_prefix`, so a binary search finds its place. The record that is written of a key compares as the key does.
 
-Not proven yet, so partial, and a `#[total]` caller cannot call them: the order of records, `read_damaged_value`,
-`Value` but for `nan_as_null`, and `PageSet`. The `Default` of `NewDatabase` is total, but no contract says what it
-holds. Tests alone hold these. No proof says that `specs/` says what the document of the format or the functions of
-SQLite say, which a reader has to compare.
+Not proven yet, so partial, and a `#[total]` caller cannot call them: `read_damaged_value`, `compare_damaged_record`,
+`PageSet`, the loose `==` of `Value`, and what `Debug` and `Display` write. The `Default` of `NewDatabase` is total, but
+no contract says what it holds. Tests alone hold these. No proof says that `specs/` says what the document of the format
+or the functions of SQLite say, which a reader has to compare.
 
 ## Example
 
