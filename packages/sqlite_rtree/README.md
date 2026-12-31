@@ -151,10 +151,13 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
   stops it later.
 - **While a scan of the table stands on a row, the table takes no change**: `database table is locked`. So a statement
   that changes the rows it finds gathers them first, as the planner of SQLite has it.
-- **Damaged shadow tables are an error and never a panic**, `database disk image is malformed`: a node that is missing,
-  is too small for its cells, or is reached twice, a tree of more than 40 levels, a row without its leaf. A search holds
-  at most five nodes and meets each one once, so it ends. `rtreecheck` ends too, where cells lead to the same nodes
-  again and again.
+- **Damaged shadow tables are never a panic.** What a statement finds is an error, `database disk image is malformed`:
+  a node that is missing, is too small for its cells, or is reached twice, a tree of more than 40 levels, a row without
+  its leaf. A search holds at most five nodes and meets each one once, so it ends. `rtreecheck` ends too, where cells
+  lead to the same nodes again and again.
+- **Not every damage is found, as in SQLite.** Where `_rowid` leads a row to a node above the leaves, and a cell there
+  has the number of the row, a DELETE of the row takes out every row below that cell in place of it, without an error.
+  `rtreecheck` finds this damage before and after.
 - **A query function gets what the file has.** In a damaged tree the least coordinate can be above the greatest one, or
   be no number. The coordinates of `rtree_i32` come as `f64` too, which holds each of them.
 - **The value of a query function** means something behind MATCH in the same statement alone. No text of SQL and no file
