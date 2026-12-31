@@ -10,9 +10,9 @@ them yet.
 
 ## What is proven
 
-`bell check` proves these claims in the words of `specs/`, which follow the descriptions of the formats in `rtree.c`
-and `geopoly.c` of SQLite. The contracts in `src/` state what one function does, and the lemmas in `lemmas/` what
-follows.
+`bell check` proves these claims in the words of `specs/`, which follow `rtree.c` and `geopoly.c` of SQLite and its
+pages on the R-tree and on Geopoly. The contracts in `src/` state what one function does, and the lemmas in `lemmas/`
+what follows.
 
 Of what the nodes of one tree have in common (`core/shape.rt`):
 
@@ -77,7 +77,7 @@ Not proven, only tested:
   two lie to each other.
 - The plans, and everything that reads or writes a table.
 
-That the files of `specs/` say what the format says is for a reader to compare.
+That the files of `specs/` say what SQLite says is for a reader to compare.
 
 ## Example
 
