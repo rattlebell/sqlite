@@ -2,8 +2,7 @@
 
 //! How SQLite reads a record that nobody has checked: each fault counts for something, and none is told.
 
-use std::cmp::Ordering;
-use std::mem::discriminant;
+use std::marker::Model;
 
 use crate::record::{content_length, read_content, read_content_or_null, split_header, FIRST_BLOB_TYPE};
 use crate::value::ValueRef;
@@ -12,7 +11,10 @@ use crate::varint::Varint;
 /// The value of one column of a record that can be damaged, the first one being 0, or `None` where the record ends or a
 /// fault stands before the end of that value. The reserved types 10 and 11 are NULL. `sqlite3Stat4Column` in
 /// `vdbemem.c`.
-pub fn read_damaged_value(record: &[u8], column: usize) -> Option<ValueRef<'_>> {
+#[total]
+pub fn read_damaged_value(record: &[u8], column: usize) -> Option<ValueRef<'_>>
+    ensures { specs.damaged_record.lent_found result ≡ specs.damaged_record.damaged_value record.now column }
+{
     let (mut types, mut content) = split_header(record).ok()?;
     for _ in 0..column {
         (_, types, content) = read_first(types, content)?;
@@ -22,84 +24,110 @@ pub fn read_damaged_value(record: &[u8], column: usize) -> Option<ValueRef<'_>> 
 }
 
 /// The value of the first of some types, and the types and the content behind it.
-fn read_first<'a>(types: &'a [u8], content: &'a [u8]) -> Option<(ValueRef<'a>, &'a [u8], &'a [u8])> {
+#[total]
+fn read_first<'a>(types: &'a [u8], content: &'a [u8]) -> Option<(ValueRef<'a>, &'a [u8], &'a [u8])>
+    ensures { specs.damaged_record.lent_first result ≡ specs.damaged_record.first_value types.now content.now }
+{
     let serial_type = Varint::read(types)?;
     let value = read_content_or_null(serial_type.value, content).ok()?;
     Some((value, types.get(serial_type.length..)?, content.get(content_length(serial_type.value) as usize..)?))
 }
 
-/// A record that can be damaged, whose values are compared with others one by one.
+/// A record that can be damaged, whose values are read one by one, each to be compared with another.
 pub(crate) struct ComparedRecord<'a> {
-    record: &'a [u8],
-    header_length: usize,
-    /// Where the type and the content of the next value begin, or `None` behind the last one that SQLite looks at.
-    next: Option<(usize, usize)>,
+    /// The bytes from the next type on and those from its content on, both up to the end of the record, or `None`
+    /// behind the last value that SQLite looks at.
+    next: Option<(&'a [u8], &'a [u8])>,
+    /// How many bytes the record has behind its header.
+    behind_header: usize,
+}
+
+impl<'a> Model for ComparedRecord<'a> {
+    ghost Value = { specs.damaged_record.Compared };
+    ghost ComparedRecord = { λ next behind_header. (specs.damaged_record.lent_places next, behind_header) };
 }
 
 impl<'a> ComparedRecord<'a> {
-    pub(crate) fn new(record: &'a [u8]) -> ComparedRecord<'a> {
-        let (length, first_type) = varint_at(record, 0);
-        let header_length = length as usize;
+    #[total]
+    pub(crate) fn new(record: &'a [u8]) -> ComparedRecord<'a>
+        ensures { result ≡ specs.damaged_record.compared_from record.now }
+    {
+        let (header_length, first_type) = varint_or_most(record);
         // SQLite looks at the first type also where the header ends before it.
-        let next = (header_length <= record.len()).then_some((first_type, header_length));
-        ComparedRecord { record, header_length, next }
+        let types = record.get(first_type..).unwrap_or_default();
+        match record.get(header_length as usize..) {
+            Some(content) => ComparedRecord { next: Some((types, content)), behind_header: content.len() },
+            None => ComparedRecord { next: None, behind_header: 0 },
+        }
     }
 
-    /// How the next value orders against `wanted` by `compare`, or `None` where the record ends or a fault does not let
-    /// SQLite tell. One round of the loop of `sqlite3VdbeRecordCompareWithSkip` in `vdbeaux.c`.
-    pub(crate) fn compare_next(
-        &mut self,
-        wanted: ValueRef<'_>,
-        compare: impl Fn(ValueRef<'_>) -> Ordering,
-    ) -> Option<Ordering> {
-        let (type_start, content_start) = self.next.take()?;
+    /// The next value as SQLite compares it with `wanted`, or `None` where the record ends or a fault does not let it
+    /// tell. One round of the loop of `sqlite3VdbeRecordCompareWithSkip` in `vdbeaux.c`.
+    #[total]
+    pub(crate) fn next_beside(&mut self, wanted: ValueRef<'_>) -> Option<ValueRef<'a>>
+        ensures {
+            specs.damaged_record.FindsBeside self.old (specs.value.lent_value wanted)
+              (specs.damaged_record.lent_found result) self.new
+        }
+    {
+        let (types, content) = self.next.take()?;
         let is_beside_bytes = matches!(wanted, ValueRef::Text(_) | ValueRef::Blob(_));
         // Beside a number or NULL SQLite takes the first byte for the whole type.
         let serial_type = if is_beside_bytes {
-            varint_at(self.record, type_start).0
+            varint_or_most(types).0
         } else {
-            u64::from(self.record.get(type_start).copied().unwrap_or(0))
+            u64::from(types.first().copied().unwrap_or(0))
         };
         // It steps on by the bytes that the type needs, whatever it took.
-        let next_type = type_start + Varint::length_of(serial_type);
-        let next_content = content_start + content_length(serial_type) as usize;
-        let is_there = next_type < self.header_length && next_content <= self.record.len();
-        self.next = is_there.then_some((next_type, next_content));
+        let other_types = types.get(Varint::length_of(serial_type)..).unwrap_or_default();
+        if other_types.len() > self.behind_header {
+            if let Some(other_content) = content.get(content_length(serial_type) as usize..) {
+                self.next = Some((other_types, other_content));
+            }
+        }
         Some(match serial_type {
-            10 => compare(ValueRef::Null),
-            // The other reserved type is more than each number and less than each text.
-            11 => compare(if is_beside_bytes { ValueRef::Null } else { ValueRef::Blob(&[]) }),
-            FIRST_BLOB_TYPE.. => match read_content(serial_type, self.record.get(content_start..)?) {
-                Ok(value) => compare(value),
+            // More than each number and less than each text.
+            11 => if is_beside_bytes { ValueRef::Null } else { ValueRef::Blob(&[]) },
+            FIRST_BLOB_TYPE.. => match read_content(serial_type, content) {
+                Ok(value) => value,
                 // Of content that is cut only the kind counts, which says nothing beside a value of the same kind.
-                Err(_) => {
-                    let cut = if serial_type % 2 == 0 { ValueRef::Blob(&[]) } else { ValueRef::Text(&[]) };
-                    if discriminant(&cut) == discriminant(&wanted) {
-                        return None;
-                    }
-                    compare(cut)
-                }
+                Err(_) => match (serial_type % 2 == 0, wanted) {
+                    (true, ValueRef::Blob(_)) | (false, ValueRef::Text(_)) => return None,
+                    (true, _) => ValueRef::Blob(&[]),
+                    (false, _) => ValueRef::Text(&[]),
+                },
             },
-            _ => compare(read_content(serial_type, &padded(self.record, content_start)).ok()?),
+            // Built anew, since the value read borrows the bytes that end with this function.
+            _ => match read_content_or_null(serial_type, &padded(content)) {
+                Ok(ValueRef::Integer(integer)) => ValueRef::Integer(integer),
+                Ok(ValueRef::Real(real)) => ValueRef::Real(real),
+                _ => ValueRef::Null,
+            },
         })
     }
 }
 
-/// The varint at `start`, of which SQLite keeps 32 bits and the largest that they hold for a larger one, and where it
-/// ends. `sqlite3GetVarint32` in `util.c`.
-fn varint_at(record: &[u8], start: usize) -> (u64, usize) {
-    match Varint::read(&padded(record, start)) {
-        Some(varint) => (varint.value.min(u64::from(u32::MAX)), start + varint.length),
-        None => (0, start),
+/// The varint at the start of `bytes`, of which SQLite keeps 32 bits and the largest that they hold for a larger one,
+/// and how many bytes it takes. `sqlite3GetVarint32` in `util.c`.
+#[total]
+fn varint_or_most(bytes: &[u8]) -> (u64, usize)
+    ensures { result ≡ specs.damaged_record.varint_or_most bytes.now }
+{
+    match Varint::read(&padded(bytes)) {
+        Some(varint) => (varint.value.min(u64::from(u32::MAX)), varint.length),
+        // Nine bytes always hold one.
+        None => (0, 0),
     }
 }
 
-/// The bytes from `start` on, with the zeros behind the record that SQLite puts there so that it may read past the end.
-/// They hold every varint, and every number of the content, which takes fewer bytes. `loadStatTbl` in `analyze.c`.
-fn padded(record: &[u8], start: usize) -> [u8; Varint::MAX_LENGTH] {
-    let mut bytes = [0; Varint::MAX_LENGTH];
-    for (byte, found) in bytes.iter_mut().zip(record.get(start..).unwrap_or_default()) {
-        *byte = *found;
-    }
-    bytes
+/// The first bytes, with the zeros behind them that SQLite puts behind a record so that it may read past the end. They
+/// hold every varint, and every number of the content, which takes fewer bytes. `loadStatTbl` in `analyze.c`.
+#[total]
+fn padded(bytes: &[u8]) -> [u8; Varint::MAX_LENGTH]
+    ensures { result ≡ specs.damaged_record.padded 9 bytes.now }
+{
+    let mut padded = [0; Varint::MAX_LENGTH];
+    let length = bytes.len().min(Varint::MAX_LENGTH);
+    padded[..length].copy_from_slice(&bytes[..length]);
+    padded
 }
