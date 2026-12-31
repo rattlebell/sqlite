@@ -56,9 +56,10 @@ SQLite that each one names.
   `PageLength` where the bytes are fewer than the usable ones of the map page, and `PointerMapKind` or
   `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one.
 - **The start of a text and its quotes.** For any bytes, `until_nul`, `without_leading_spaces`, `without_start`, and
-  `leading_integer` give exactly what stands at the start of a text, `unquote` exactly what its quotes hold and how many
-  bytes they take, and `in_quotes` exactly the quoted text. `is_space`, `is_name_byte`, and `is_quote` hold for exactly
-  the bytes that SQLite takes for one.
+  `leading_integer` give exactly what stands at the start of a text, and `begins_with` whether the text has that start.
+  `unquote` gives exactly what its quotes hold and how many bytes they take, `in_quotes` exactly the quoted text, and
+  `closing_quote` exactly the quote that closes what a quote opens. `is_space`, `is_name_byte`, and `is_quote` hold for
+  exactly the bytes that SQLite takes for one.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
@@ -90,7 +91,8 @@ one that the contract names, with what it holds.
   the length of its header are numbers of 64 bits. That length counts itself.
 - A text comes back out of its quotes, whatever stands behind them but a second quote that closes. What `unquote` takes
   is at least one byte, and none behind the end of the text.
-- What stands before the first NUL of a text holds none, and a text that goes on behind it holds one.
+- The bytes that pass a test at the start of a text are the beginning of that text of just that length.
+- What stands before the first NUL of a text holds none, and is the whole text or has a NUL directly behind it.
 
 Not proven yet, so partial, and a `#[total]` caller cannot call them: the order of records, `read_damaged_value`,
 `Value` but for `nan_as_null`, `PageSet`, and the characters and the encodings of texts. The `Default` of `NewDatabase`
