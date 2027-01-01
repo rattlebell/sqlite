@@ -115,8 +115,8 @@ total only under the three collations above. Each error is the one that the cont
 - No cell reaches behind the usable bytes of its page, whatever these are, and no entry of the pointer map does. A cell
   offset that `cell_offset` gives leaves room there for the 4 bytes that the least cell takes.
 - The free blocks of any bytes lie one behind the other in the cell content, each with at least 4 bytes and at least 4
-  more up to the next one. So there is at most one for every 8 bytes, and at most one fault, behind all of them. Blocks
-  that lie so read back as they were written, all of them in their order.
+  more up to the next one. So n bytes of cell content hold at most (n + 4) / 8 of them, and at most one fault stands
+  behind them all. Blocks that lie so read back as they were written, all of them in their order.
 - A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
 - A leaf that is written to a trunk, as `add_leaf` does at its end and `take_leaf` in the place of the one that leaves,
   reads back from there, and every other leaf stays.
