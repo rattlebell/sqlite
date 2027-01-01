@@ -65,6 +65,58 @@ Of a key of the index (`core/index/keys.rt`):
 - It is the byte of its index and the bytes of the term. How many bytes two terms share at their start, and how many the
   first characters of a term take, are exactly what SQLite counts.
 
+Of a leaf (`core/index/leaf.rt`), for any bytes that a file holds:
+
+- It is a leaf exactly where its header is sound: the content ends behind the four bytes of the header and not behind
+  the block. Every question to one ends without a panic, at any offset.
+- The offsets of its terms end, and each takes at least one byte of the footer.
+- What it has of a list that goes on from the leaf before is the start of its content, at most as long as the rest of
+  the list. There is none where a row or a term begins before the list is over.
+- A leaf is written only where each term stands in the content and behind the one in front of it, and where the first
+  rowid and the end of the content fit two bytes. It reads back with its content, its first rowid, and its terms.
+
+Of the entries of a doclist (`core/index/entry.rt`), for any bytes that a file holds:
+
+- They are read as exactly the rows that their bytes lead to, with zeros behind the end. Each takes at least one byte,
+  so a reader of them ends.
+- Rows that are written one behind the other read back, where each has another rowid than the one before it and a list
+  of fewer than 2^30 bytes. With `detail=none`, where a row has no list, its entry has to say that the row has the term
+  or is deleted.
+
+Of the filter of columns (`core/index/column_filter.rt`), for any bytes that a file holds:
+
+- It ends without a panic. It cuts a list at each byte 1 where a number could begin, and appends exactly the parts of
+  the columns asked for. With `detail=column` it appends those of the columns in the list that are asked for.
+- It refuses a list exactly where a number is cut off, and with `detail=column` also where a step is below 2 or leads to
+  a column that the table does not have. What stands in front of the damage was appended then.
+- Of a list that was written for places that read back, as said above, it keeps the list that is written for those in
+  the columns asked for, and so those places.
+- On a damaged list it can keep other places than a reader finds, as in SQLite. Of the bytes `80 01 05 02` a reader
+  gives a place in column 5, and the filter takes them all for column 0. Of `01 03 01 05 02` the filter keeps a place in
+  column 5, and a reader gives none.
+
+Of a page of tombstones (`core/index/tombstones.rt`), for any bytes that a file holds:
+
+- Its header and the rowid in any slot are read as if zeros stood behind the end.
+- Whether it holds row 0 is answered by its header, and any other row by the slots from the one of its rowid on, up to
+  the first free one. Each slot is looked at once at most, also where none is free.
+
+Of a page of a doclist index (`core/index/doclist/index.rt`), for any bytes that a file holds:
+
+- It is read as exactly the entries that its bytes name, with zeros behind the end, and always as at least one. Behind
+  the first one, a zero is a leaf without a rowid, and no entry names a page past the lowest number that no leaf can
+  have.
+- A reader stands on an entry at any time. A step goes to the next one in its direction, or stays and is at the end.
+
+Of the merge of the doclists of many terms (`core/index/doclist/merge.rt`), for any rows and any bytes as their lists:
+
+- It ends without a panic, and damage is its only error.
+- A row stands with exactly its bytes at the end of the doclist that grows, or begins another one where its rowid is not
+  behind the last one. Only there can it fail.
+- The lists of one row merge exactly where at least two of them begin with a place. Any others are refused as damage.
+- With `detail=none`, two doclists become the one with the rowids of both, always the lower one of the two that come
+  next, and a rowid that both have next once.
+
 Of a text with its locale (`locale.rt`):
 
 - Any bytes behind the mark are read as the locale up to the first NUL and the text behind it, or refused without one. A
@@ -76,12 +128,17 @@ Not proven, only tested:
   iterator of the caller. That what two sets share is found in the end, which the library does not state of its `&`.
 - That the numbers of the record fit into memory: a segment is kept only once it was read, and never more than the
   record said, which is at most 2,000.
-- That no two segments have the same id, which a structure that is read does not promise: a change of the index looks for
-  it first. Which id is free, which levels a merge reads, and how a segment moves up to another level.
+- That no two segments have the same id, which a structure that is read does not promise: a change of the index looks
+  for it first. Which id is free, which levels a merge reads, and how a segment moves up to another level.
 - Which rowid a block has, and that no two blocks have the same one.
 - Which prefix indexes a token goes into, and with which start of it.
 - That the mark of a locale belongs to its connection.
-- The pages of the index: the leaves with their entries, the doclist indexes, and the tombstones.
+- That a walk over the terms and the rows of a segment, of many segments at once, or under a filter of columns ends and
+  never panics on damaged leaves, and which rows it gives.
+- Which pages of the index a reader loads, and that its walk over the levels of a doclist index ends. How a write
+  spreads terms and rows over leaves, and which slot of the tombstones a deleted row gets.
+- Which rows and places the merge of doclists with position lists gives, and that equal ones come in the order of
+  SQLite.
 - The queries, the tokenizers, the auxiliary functions, and everything that reads or writes a table.
 
 That the files of `specs/` say what SQLite does is for a reader to compare.
