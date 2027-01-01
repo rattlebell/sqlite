@@ -59,14 +59,15 @@ Of the pages that are spread anew (`sibling_cells.rt`):
 - A page of another kind than its neighbours is `TreeFault::WrongKind`. A cell between two pages that is no cell of an
   interior page is `TreeFault::Format`, except between the leaves of a table, where nothing reads it.
 
-A damaged page is an `Err` to these functions, never a panic. Only the arguments of a caller can make two of them panic:
-`replace_dividers` where the parent does not have the cells it names, and `FreeSpace::write_to` where the page is too
-short. Each of the functions also ends, which is not stated of `FreeSpace::write_to` and of the edits of a page: they
-rest on functions of `sqlite_format` that state when they panic, but not that they end.
+A damaged page makes none of these functions panic. What they read of it and cannot use is an `Err`. An edit that reads
+nothing of the damage succeeds, and the page is as damaged as before. Only the arguments of a caller can make two of the
+functions panic: `replace_dividers` where the parent does not have the cells it names, and `FreeSpace::write_to` where
+the page is too short. Each of the functions also ends, which is not stated of `FreeSpace::write_to` and of the edits of
+a page: they rest on functions of `sqlite_format` that state when they panic, but not that they end.
 
-Not proven, only tested: that the pages are as evenly full as in SQLite, which cells an edit leaves on a page that is not
-sound, and everything above one page and its neighbours, such as the cursors, the freelist, a vacuum, and the integrity
-check.
+Not proven, only tested: that the pages are as evenly full as in SQLite, that a page which these edits alone filled has
+at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, and everything above one page and
+its neighbours, such as the cursors, the freelist, a vacuum, and the integrity check.
 
 ## Example
 
