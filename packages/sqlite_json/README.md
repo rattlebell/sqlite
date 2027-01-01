@@ -41,8 +41,8 @@ function of SQLite that each word names.
 - **A text of SQL** gets exactly the bytes of the characters that its escapes name, but for two that SQLite leaves out
   as well: U+99999, since nothing tells it from an escape without a meaning, which only a damaged blob holds, and a NUL
   with which the text ends behind a line break.
-- **Two labels are the same** exactly where their bytes are, or, where one of them has escapes, where the two stand for
-  the same characters up to the first NUL.
+- **Two labels are the same** exactly where their bytes are, if neither has escapes. If one has some, only what the two
+  stand for up to the first NUL counts.
 
 ### The check of a damaged blob
 
