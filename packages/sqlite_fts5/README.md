@@ -73,7 +73,7 @@ Of a text with its locale (`locale.rt`):
 Not proven, only tested:
 
 - That `<` on places answers as their order does, and that a set of columns is made without a panic, since that runs the
-  iterator of the caller.
+  iterator of the caller. That what two sets share is found in the end, which the library does not state of its `&`.
 - That the numbers of the record fit into memory: a segment is kept only once it was read, and never more than the
   record said, which is at most 2,000.
 - That no two segments have the same id, which a structure that is read does not promise: a change of the index looks for
