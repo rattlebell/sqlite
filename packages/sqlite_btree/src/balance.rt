@@ -1,16 +1,16 @@
 #![dialect(Rust)]
 
 use std::mem;
-use std::ops::RangeInclusive;
+use std::ops::Range;
 
 use rattlebell__sqlite_format::{PageKind, PageNumber, PageRole, PointerMapEntry, TreeKind};
 use rattlebell__sqlite_pager::Pager;
 
 use crate::allocation::{allocate_page, free_page, PageChoice};
 use crate::core::distribution::InsertOrder;
-use crate::core::page_cells::PageCells;
+use crate::core::page_cells::{CellBytes, PageCells};
 use crate::core::pages_in_use::PagesInUse;
-use crate::core::sibling_cells::{dividers_around, Sibling, SiblingCells, Spread};
+use crate::core::sibling_cells::{dividers_around, Sibling, Siblings};
 use crate::core::tree_fault::TreeFault;
 use crate::error::{on_page, BtreeError};
 use crate::page_cells::put_cell;
@@ -159,22 +159,20 @@ fn spread_siblings(
     insert_order: InsertOrder,
 ) -> Result<(), BtreeError> {
     let geometry = geometry_of(pager)?;
-    let old_parent = match parent.overfull.take() {
+    let mut new_parent = match parent.overfull.take() {
         Some(overfull) => overfull,
         None => PageCells::read(pager, parent.page, tree)?,
     };
-    if parent.index > old_parent.cells.len() {
+    if parent.index > new_parent.cells.len() {
         return Err(BtreeError::corrupt(parent.page, TreeFault::UsedTwice));
     }
-    let dividers = dividers_around(parent.index, old_parent.cells.len(), insert_order);
-    let children = dividers.start..=dividers.end;
-    let siblings = read_siblings(pager, used, tree, parent, &old_parent, children, level)?;
-    let mut pages: Vec<PageNumber> = siblings.iter().map(|sibling| sibling.page).collect();
-    let cells = on_page(parent.page, SiblingCells::join(siblings, &old_parent, dividers, &geometry))?;
-    let ranges = on_page(parent.page, cells.distribute(insert_order))?;
+    let dividers = dividers_around(parent.index, new_parent.cells.len(), insert_order);
+    let siblings = read_siblings(pager, used, tree, parent, &new_parent, dividers.clone(), level)?;
+    let mut pages = siblings.pages();
+    let cells = on_page(parent.page, siblings.distribute(insert_order, &geometry))?;
 
     let mut near = pages[0];
-    while pages.len() < ranges.len() {
+    while pages.len() < cells.page_count() {
         let choice = match insert_order {
             InsertOrder::Any => PageChoice::Near(near),
             InsertOrder::Ascending => PageChoice::Near(PageNumber::FIRST),
@@ -183,18 +181,19 @@ fn spread_siblings(
         pages.push(near);
     }
     // The last of the old pages become free, whatever their numbers.
-    let surplus = pages.split_off(ranges.len());
+    let surplus = pages.split_off(cells.page_count());
     // In ascending order, so that a scan reads the file forwards.
     pages.sort();
-    let spread = on_page(parent.page, cells.spread(&ranges, &pages, old_parent))?;
-    let Spread { contents, parent: new_parent } = spread;
+    let (before, last) = on_page(parent.page, cells.spread(&pages))?.into_parts();
+    let (before, new_dividers): (Vec<Sibling>, Vec<CellBytes>) = before.into_iter().unzip();
+    new_parent.replace_dividers(dividers, new_dividers, last.page);
 
-    if is_root && new_parent.cells.is_empty() && contents[0].fits(parent.page, &geometry) {
+    if is_root && new_parent.cells.is_empty() && last.content.fits(parent.page, &geometry) {
         // One page is left below the root, so its cells move up and the tree has one level less.
-        contents[0].write(pager, parent.page)?;
-        free_page(pager, used, pages[0])?;
+        last.content.write(pager, parent.page)?;
+        free_page(pager, used, last.page)?;
     } else {
-        for (page, content) in pages.iter().zip(&contents) {
+        for Sibling { page, content } in before.iter().chain([&last]) {
             content.write(pager, *page)?;
         }
         if new_parent.fits(parent.page, &geometry) {
@@ -209,21 +208,19 @@ fn spread_siblings(
     Ok(())
 }
 
-/// Reads the children `indices` of the parent, of which `level` is the one the way goes down to. They have to be pages
-/// of one kind, and all but `level` new to `used`, which they join.
+/// Reads the children of the parent beside its cells `dividers`, of which `level` is the one the way goes down to. They
+/// have to be pages of one kind, and all but `level` new to `used`, which they join.
 fn read_siblings(
     pager: &mut Pager,
     used: &mut PagesInUse,
     tree: TreeKind,
     parent: &Level,
     parent_cells: &PageCells,
-    indices: RangeInclusive<usize>,
-    level: Level,
-) -> Result<Vec<Sibling>, BtreeError> {
+    dividers: Range<usize>,
+    mut level: Level,
+) -> Result<Siblings, BtreeError> {
     let geometry = geometry_of(pager)?;
-    let mut overfull = level.overfull;
-    let mut siblings: Vec<Sibling> = Vec::new();
-    for index in indices {
+    let mut read = |index| -> Result<Sibling, BtreeError> {
         let Some(page) = on_page(parent.page, parent_cells.child(index, &geometry))? else {
             return Err(BtreeError::corrupt(parent.page, TreeFault::NoSuchPage));
         };
@@ -234,15 +231,17 @@ fn read_siblings(
             // The parent no longer names the page that changed, whose cells would be lost.
             return Err(BtreeError::corrupt(parent.page, TreeFault::UsedTwice));
         }
-        let kept = if is_level { overfull.take() } else { None };
-        let content = match kept {
+        let overfull = if is_level { level.overfull.take() } else { None };
+        let content = match overfull {
             Some(content) => content,
             None => PageCells::read(pager, page, tree)?,
         };
-        if siblings.first().is_some_and(|sibling| sibling.content.role.kind() != content.role.kind()) {
-            return Err(BtreeError::corrupt(page, TreeFault::WrongKind));
-        }
-        siblings.push(Sibling { page, content });
+        Ok(Sibling { page, content })
+    };
+    let mut siblings = Siblings::new(read(dividers.start)?);
+    for index in dividers {
+        let sibling = read(index + 1)?;
+        on_page(sibling.page, siblings.push(parent_cells.cells[index].clone(), sibling))?;
     }
     Ok(siblings)
 }

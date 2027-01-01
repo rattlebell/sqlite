@@ -4,10 +4,10 @@ use std::ops::Range;
 
 use rattlebell__sqlite_btree::core::content_pages::{last_content_page, next_content_page, takes_content};
 use rattlebell__sqlite_btree::core::distribution::{InsertOrder, Packing};
-use rattlebell__sqlite_btree::core::page_cells::PageCells;
+use rattlebell__sqlite_btree::core::page_cells::{CellBytes, PageCells};
 use rattlebell__sqlite_btree::core::page_edit;
 use rattlebell__sqlite_btree::core::pages_in_use::PagesInUse;
-use rattlebell__sqlite_btree::core::sibling_cells::{dividers_around, Sibling, SiblingCells};
+use rattlebell__sqlite_btree::core::sibling_cells::{dividers_around, Sibling, Siblings};
 use rattlebell__sqlite_btree::core::vacuum_plan::VacuumPlan;
 use rattlebell__sqlite_btree::{PageMove, SecureDelete, TreeFault, TreeKind};
 use rattlebell__sqlite_format::{
@@ -24,6 +24,7 @@ pub fn run() {
     check_dividers_around();
     check_spread_table();
     check_spread_index();
+    check_refused_siblings();
     check_content_pages();
     check_vacuum_plan();
     check_pages_in_use();
@@ -215,11 +216,12 @@ fn check_dividers_around() {
 /// its key, and behind them the right child.
 type PageParts = (Vec<(u32, i64)>, u32);
 
+/// A page of 512 bytes has room for 4 of these rows or keys, and for 71 cells of the interior pages of a table.
 fn page_cells(tree: TreeKind, (cells, right_child): PageParts, geometry: &PageGeometry) -> PageCells {
     let bytes_of = |(child, key): (u32, i64)| match (tree, PageNumber::new(child)) {
-        (TreeKind::Table, None) => whole(NewCell::row(key, &[7; 20], geometry)),
+        (TreeKind::Table, None) => whole(NewCell::row(key, &[7; 100], geometry)),
         (TreeKind::Table, Some(child)) => NewCell::divider(child, key),
-        (TreeKind::Index, child) => whole(NewCell::key(child, &[key as u8; 20], geometry)),
+        (TreeKind::Index, child) => whole(NewCell::key(child, &[key as u8; 100], geometry)),
     };
     let cells = cells.into_iter().map(|cell| bytes_of(cell).into()).collect();
     PageCells { role: role(tree, right_child), cells }
@@ -235,66 +237,122 @@ fn page_parts(content: &PageCells, geometry: &PageGeometry) -> PageParts {
     (cells, number_or_zero(content.role.right_child))
 }
 
-/// What the new `pages` and `parent` hold after the pages below `parent` that stand beside its cells `dividers` were
-/// spread by `ranges`.
+/// A leaf with `keys`, or with these rowids.
+fn leaf(keys: Range<i64>) -> PageParts {
+    (keys.map(|key| (0, key)).collect(), 0)
+}
+
+/// An interior page with `keys`, or with these rowids. The page 30 + n stands before the cell n.
+fn interior(keys: Range<i64>) -> PageParts {
+    let right_child = 30 + keys.end as u32;
+    (keys.map(|key| (30 + key as u32, key)).collect(), right_child)
+}
+
+/// The pages below `parent` that stand beside its cells `dividers`.
+fn siblings_below(
+    tree: TreeKind,
+    parent: &PageCells,
+    dividers: Range<usize>,
+    pages: Vec<(u32, PageParts)>,
+    geometry: &PageGeometry,
+) -> Siblings {
+    let sibling = |(number, parts)| Sibling { page: page(number), content: page_cells(tree, parts, geometry) };
+    let mut pages = pages.into_iter().map(sibling);
+    let mut siblings = Siblings::new(pages.next().unwrap());
+    for (divider, page) in parent.cells[dividers].iter().zip(pages) {
+        siblings.push(divider.clone(), page).unwrap();
+    }
+    siblings
+}
+
+/// What `new_pages` and `parent` hold after `pages` were spread, which stand beside the cells `dividers` of `parent`.
 fn spread(
     tree: TreeKind,
     parent: PageParts,
     dividers: Range<usize>,
-    siblings: Vec<(u32, PageParts)>,
-    ranges: &[Range<usize>],
-    pages: &[u32],
+    pages: Vec<(u32, PageParts)>,
+    new_pages: &[u32],
 ) -> (Vec<PageParts>, PageParts) {
     let geometry = geometry(512, 0);
-    let parent = page_cells(tree, parent, &geometry);
-    let sibling = |(number, parts)| Sibling { page: page(number), content: page_cells(tree, parts, &geometry) };
-    let siblings = siblings.into_iter().map(sibling).collect();
-    let cells = SiblingCells::join(siblings, &parent, dividers, &geometry).unwrap();
-    let pages: Vec<PageNumber> = pages.iter().map(|number| page(*number)).collect();
-    let spread = cells.spread(ranges, &pages, parent).unwrap();
-    let contents = spread.contents.iter().map(|content| page_parts(content, &geometry)).collect();
-    (contents, page_parts(&spread.parent, &geometry))
+    let mut parent = page_cells(tree, parent, &geometry);
+    let old_pages: Vec<PageNumber> = pages.iter().map(|(number, _)| page(*number)).collect();
+    let siblings = siblings_below(tree, &parent, dividers.clone(), pages, &geometry);
+    assert_eq!(siblings.pages(), old_pages);
+
+    let cells = siblings.distribute(InsertOrder::Any, &geometry).unwrap();
+    assert_eq!(cells.page_count(), new_pages.len());
+    let new_pages: Vec<PageNumber> = new_pages.iter().map(|number| page(*number)).collect();
+    let siblings = cells.spread(&new_pages).unwrap();
+    assert_eq!(siblings.pages(), new_pages);
+
+    let (before, last) = siblings.into_parts();
+    let (mut contents, new_dividers): (Vec<PageParts>, Vec<CellBytes>) =
+        before.into_iter().map(|(sibling, divider)| (page_parts(&sibling.content, &geometry), divider)).unzip();
+    contents.push(page_parts(&last.content, &geometry));
+    parent.replace_dividers(dividers, new_dividers, last.page);
+    (contents, page_parts(&parent, &geometry))
 }
 
 fn check_spread_table() {
-    let rows = |rowids: Range<i64>| -> PageParts { (rowids.map(|rowid| (0, rowid)).collect(), 0) };
-    // Three leaves in the middle become four. A divider repeats the last rowid of its page, and the cell behind the
-    // last of them keeps its rowid.
-    let parent = || (vec![(10, 3), (11, 6), (12, 9), (13, 15), (14, 20)], 15);
-    let siblings = vec![(11, rows(4..7)), (12, rows(7..10)), (13, rows(10..14))];
-    let (contents, new_parent) =
-        spread(TreeKind::Table, parent(), 1..3, siblings, &[0..2, 2..5, 5..7, 7..10], &[11, 12, 13, 20]);
-    assert_eq!(contents, [rows(4..6), rows(6..9), rows(9..11), rows(11..14)]);
-    assert_eq!(new_parent, (vec![(10, 3), (11, 5), (12, 8), (13, 10), (20, 15), (14, 20)], 15));
+    // Three leaves in the middle, one of them overfull, become four. A divider repeats the last rowid of its page, and
+    // the cell behind the last of them keeps its rowid.
+    let parent = || (vec![(10, 3), (11, 7), (12, 12), (13, 18), (14, 20)], 15);
+    let pages = vec![(11, leaf(4..8)), (12, leaf(8..13)), (13, leaf(13..17))];
+    let (contents, new_parent) = spread(TreeKind::Table, parent(), 1..3, pages, &[11, 12, 13, 20]);
+    assert_eq!(contents, [leaf(4..8), leaf(8..12), leaf(12..15), leaf(15..17)]);
+    assert_eq!(new_parent, (vec![(10, 3), (11, 7), (12, 11), (13, 14), (20, 18), (14, 20)], 15));
 
     // The last three become two, the last of which is the new right child.
-    let siblings = vec![(13, rows(10..11)), (14, rows(16..17)), (15, rows(21..23))];
-    let (contents, new_parent) = spread(TreeKind::Table, parent(), 3..5, siblings, &[0..2, 2..4], &[13, 14]);
-    assert_eq!(contents, [(vec![(0, 10), (0, 16)], 0), rows(21..23)]);
-    assert_eq!(new_parent, (vec![(10, 3), (11, 6), (12, 9), (13, 16)], 14));
+    let pages = vec![(13, leaf(13..15)), (14, leaf(19..20)), (15, leaf(21..24))];
+    let (contents, new_parent) = spread(TreeKind::Table, parent(), 3..5, pages, &[13, 14]);
+    assert_eq!(contents, [(vec![(0, 13), (0, 14), (0, 19)], 0), leaf(21..24)]);
+    assert_eq!(new_parent, (vec![(10, 3), (11, 7), (12, 12), (13, 19)], 14));
 
     // Above the leaves the divider itself moves, and the child of the one that goes up is the last of its page.
-    let siblings = vec![(10, (vec![(30, 1), (31, 2)], 32)), (11, (vec![(33, 4)], 34))];
-    let (contents, new_parent) =
-        spread(TreeKind::Table, (vec![(10, 3)], 11), 0..1, siblings, &[0..1, 2..4], &[10, 11]);
-    assert_eq!(contents, [(vec![(30, 1)], 31), (vec![(32, 3), (33, 4)], 34)]);
-    assert_eq!(new_parent, (vec![(10, 2)], 11));
+    let pages = vec![(10, interior(1..70)), (11, interior(71..100))];
+    let (contents, new_parent) = spread(TreeKind::Table, (vec![(10, 70)], 11), 0..1, pages, &[10, 11]);
+    assert_eq!(contents, [interior(1..50), interior(51..100)]);
+    assert_eq!(new_parent, (vec![(10, 50)], 11));
 }
 
 fn check_spread_index() {
     // Each key stands once, so the one between two leaves goes down and another goes up.
-    let siblings = vec![(10, (vec![(0, 1), (0, 2)], 0)), (11, (vec![(0, 4), (0, 5)], 0))];
-    let (contents, new_parent) =
-        spread(TreeKind::Index, (vec![(10, 3), (11, 6)], 12), 0..1, siblings, &[0..1, 2..5], &[11, 20]);
-    assert_eq!(contents, [(vec![(0, 1)], 0), (vec![(0, 3), (0, 4), (0, 5)], 0)]);
-    assert_eq!(new_parent, (vec![(11, 2), (20, 6)], 12));
+    let pages = vec![(10, leaf(1..2)), (11, leaf(3..7))];
+    let (contents, new_parent) = spread(TreeKind::Index, (vec![(10, 2), (11, 9)], 12), 0..1, pages, &[11, 20]);
+    assert_eq!(contents, [leaf(1..4), leaf(5..7)]);
+    assert_eq!(new_parent, (vec![(11, 4), (20, 9)], 12));
+
+    // So it is above the leaves, where the child of the key that goes up stays below.
+    let pages = vec![(10, interior(1..2)), (11, interior(3..7))];
+    let (contents, new_parent) = spread(TreeKind::Index, (vec![(10, 2)], 11), 0..1, pages, &[10, 11]);
+    assert_eq!(contents, [interior(1..4), interior(5..7)]);
+    assert_eq!(new_parent, (vec![(10, 4)], 11));
 
     // One page is left, which takes the key of the parent and leaves it without one.
-    let siblings = vec![(10, (vec![(30, 1)], 31)), (11, (vec![(32, 3)], 33))];
-    let (contents, new_parent) =
-        spread(TreeKind::Index, (vec![(10, 2)], 11), 0..1, siblings, &[0..3], &[10]);
-    assert_eq!(contents, [(vec![(30, 1), (31, 2), (32, 3)], 33)]);
+    let pages = vec![(10, interior(1..2)), (11, interior(3..4))];
+    let (contents, new_parent) = spread(TreeKind::Index, (vec![(10, 2)], 11), 0..1, pages, &[10]);
+    assert_eq!(contents, [interior(1..4)]);
     assert_eq!(new_parent, (vec![], 10));
+}
+
+/// Pages that do not belong together, and a cell of the parent that is none, are an `Err`.
+fn check_refused_siblings() {
+    let geometry = geometry(512, 0);
+    let parent = page_cells(TreeKind::Index, (vec![(10, 2)], 11), &geometry);
+    let leaves = || vec![(10, leaf(1..2)), (11, leaf(3..7))];
+
+    let mut siblings = siblings_below(TreeKind::Index, &parent, 0..1, leaves(), &geometry);
+    for content in [(TreeKind::Table, leaf(8..9)), (TreeKind::Index, interior(8..9))] {
+        let other = Sibling { page: page(12), content: page_cells(content.0, content.1, &geometry) };
+        assert_eq!(siblings.push(parent.cells[0].clone(), other), Err(TreeFault::WrongKind));
+    }
+    assert_eq!(siblings.pages(), [page(10), page(11)]);
+    let cells = siblings.distribute(InsertOrder::Any, &geometry).unwrap();
+    assert!(matches!(cells.spread(&[page(10)]), Err(TreeFault::NoSuchPage)));
+
+    let cut_off = PageCells { role: parent.role, cells: vec![parent.cells[0].as_slice()[..50].to_vec().into()] };
+    let siblings = siblings_below(TreeKind::Index, &cut_off, 0..1, leaves(), &geometry);
+    assert!(matches!(siblings.distribute(InsertOrder::Any, &geometry), Err(TreeFault::Format(_))));
 }
 
 /// Pages of the pointer map and the one of the lock bytes take no content.
