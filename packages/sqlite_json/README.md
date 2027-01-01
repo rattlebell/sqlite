@@ -91,6 +91,8 @@ first fault of any other lies, in the order in which `jsonbValidityCheck` of SQL
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
 - Which texts are JSON5, and which value one stands for. So a text could be refused that is JSON5, or read as another
   value. Of a fault only the bounds of its place are proven, and not that SQLite tells the same place.
+- For which texts of JSON5 the check finds no fault in their JSONB. It finds one in that of the text with U+99999 named
+  above, and that there is no other such text is not proven.
 - Which JSONB `parse_written` of `src/parse.rt` gives for a text that is no such JSON, as the package writes one from a
   damaged blob. Only that it ends on every text and never panics is proven.
 - Anything of the functions outside of these six files, which have no contract.
