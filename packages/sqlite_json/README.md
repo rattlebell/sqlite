@@ -53,18 +53,22 @@ first fault of any other lies, in the order in which `jsonbValidityCheck` of SQL
   has at most 1000 levels, itself among them, and else it gives the place of the first fault. It never panics, and it
   ends on every blob.
 - **A fault lies in the blob.** By the law `fault_is_inside` its place is a byte of the blob, or the end of it, where
-  the last label of an object has no value.
-- **A blob is taken for JSONB** exactly where SQLite takes it for that: one element fills it, and it is well-formed
-  where a short text of JSON could begin like it.
-- As in SQLite a text with escapes of JSON may hold a backslash before a NUL, and in JSON5 any two bytes behind `\x`.
+  the blob is empty or the last label of an object has no value.
+- **A blob is taken for JSONB** exactly where SQLite takes it for that: one element of a known type fills it, `null`,
+  `true`, and `false` have no payload, and it is well-formed where a short text of JSON could begin like it.
+- **The check departs from the documents where SQLite does.** A text with escapes of JSON may hold a backslash before a
+  NUL, and in JSON5 any two bytes behind `\x`. JSON5 with U+99999 directly behind a line break with a backslash is a
+  fault, although the parser takes it, since SQLite uses that number for an escape without a meaning. Whether the bytes
+  from 0x80 on are UTF-8 is not checked.
 
 ### Not proven yet
 
 - That a public function is total. None is yet, neither `register` nor `modules`, so a `#[total]` caller cannot call
-  one. The claims above are those of `src/element.rt`, `src/escape.rt`, and `src/validity.rt`, inside the package.
+  one. The claims above are those of `src/bytes.rt`, `src/element.rt`, `src/escape.rt`, and `src/validity.rt`, inside
+  the package.
 - In `src/element.rt` the number that the payload of an integer writes, which `parse_integer_payload` reads, and the
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
-- Anything of the functions outside of these three files, which have no contract.
+- Anything of the functions outside of these four files, which have no contract.
 
 No proof says that `specs/` says what the format of JSONB, RFC 8259, JSON5, and the functions of SQLite say, which a
 reader has to compare.
