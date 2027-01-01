@@ -63,9 +63,9 @@ key, and on what a damaged record holds, they follow the function of SQLite that
 - **Sets of pages.** A `PageSet` is the set that its calls make: `new` holds no page, `insert` adds exactly the one page
   and answers whether it is new, `contains` holds for exactly the pages that were added, and `len` is how many they are.
   Each of them is total for every page, also one out of a damaged file. The pages stand in ascending order, and each is
-  a number from 1 to 2^32 - 1: the type has no other value. A set never has more than 131072 blocks, a list of about 3
-  MiB, and each has no words or the 4 KiB of its 32768 pages. What a `Vec` keeps in reserve comes on top, and no
-  contract counts it.
+  a number from 1 to 2^32 - 1: the type has no other value. A set keeps one bit for each page, in blocks of 32768 pages.
+  It never has more than 131072 blocks, whose list takes about 3 MiB, and each block is empty or has all of its 4 KiB.
+  What a `Vec` keeps in reserve comes on top, and no contract counts it.
 - **The start of a text and its quotes.** For any bytes, `until_nul` gives exactly what stands before the first NUL of a
   text, or all of it without one, `without_leading_spaces` what stands behind the white space at its start, and
   `without_start` what stands behind a given start, or `None` for a text that does not begin with it, which `begins_with`
