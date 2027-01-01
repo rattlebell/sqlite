@@ -40,7 +40,10 @@ Of the cells of a page in memory (`page_cells.rt`):
 
 - A cell that is read has the bytes of the page that it states, and lies inside that page for any bytes. Else the answer
   is an error.
-- The cells fit on a page exactly where they take no more with their pointers than it has behind its header.
+- A page that is read has the cells that its pointers lead to, in their order. Where a pointer leads to none, or the
+  cells do not fit on a page together, the answer is an error.
+- The cells fit on a page exactly where they take no more with their pointers than it has behind its header. What they
+  leave is the count of its free bytes.
 - Where new cells divide the pages below a parent, they stand in the place of the old ones, and the cell behind them, or
   the right child, names the last new page. Everything else in the parent stays as it was.
 
@@ -56,10 +59,10 @@ Of the pages that are spread anew (`sibling_cells.rt`):
 - A page of another kind than its neighbours is `TreeFault::WrongKind`. A cell between two pages that is no cell of an
   interior page is `TreeFault::Format`, except between the leaves of a table, where nothing reads it.
 
-None of these functions panics, a damaged page is an `Err` to them. Two state less: `replace_dividers` panics where its
-caller names cells that the parent does not have, and `FreeSpace::write_to` where its caller gives it a page that is too
-short. Each of them ends, but for the edits of a page that is not stated, because the functions of `sqlite_format` that
-write a header, a cell pointer, or a free block say when they panic and not that they end.
+A damaged page is an `Err` to these functions, never a panic. Only the arguments of a caller can make two of them panic:
+`replace_dividers` where the parent does not have the cells it names, and `FreeSpace::write_to` where the page is too
+short. Each of the functions also ends, which is not stated of `FreeSpace::write_to` and of the edits of a page: they
+rest on functions of `sqlite_format` that state when they panic, but not that they end.
 
 Not proven, only tested: that the pages are as evenly full as in SQLite, which cells an edit leaves on a page that is not
 sound, and everything above one page and its neighbours, such as the cursors, the freelist, a vacuum, and the integrity
