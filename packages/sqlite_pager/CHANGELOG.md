@@ -2,6 +2,28 @@
 
 What changed for a user of `rattlebell__sqlite_pager` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0 and `rattlebell__sqlite_wal` 0.3.0 (#137, #143, #162)
+  - Types such as `NewDatabase`, `PageGeometry`, and `CheckpointMode` are those of these versions. A program that names
+    one of the two packages itself raises it along, and changes nothing else for this package.
+
+### Features
+
+- prove that a power loss leaves the old or the new database (#149)
+  - The work of SuarezPM. It holds for a journal that is deleted or overwritten, at `Synchronous::Full` and
+    `Synchronous::Extra`, and not at `Synchronous::Normal`, where a power loss can damage a database in SQLite too. "What
+    is proven" of the README names what it rests on.
+  - Its proof rests on what `rattlebell__sqlite_vfs` 0.2.1 states of a file, so the package takes no older one.
+
+### Fixes
+
+- tell a damaged index of a log from one that others keep busy (#144)
+  - It is `PagerError::Log` with `WalFault::DamagedIndex`, where each transaction beside another connection was
+    `PagerError::Protocol`.
+
 ## 0.2.0
 
 ### Breaking changes

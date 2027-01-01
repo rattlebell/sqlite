@@ -10,24 +10,23 @@ The port follows **SQLite 3.55.0**, released on 2026-12-07 with the source id `c
 The port is large, so it grows package by package. Each folder of `packages/` is one package, published under the scope
 `rattlebell` as `@rattlebell/<folder>`; its crate name is `rattlebell__<folder>`. The column "Builds on" names the
 direct dependencies of a package, without the prefix `sqlite_`, and `scripts/check.sh` compares it with the manifests.
-"Ready" means that a package is complete at version 0.1.0 and waits for its release.
 
-| Package            | What it holds                                                                             | Builds on              | State   |
-| ------------------ | ----------------------------------------------------------------------------------------- | ---------------------- | ------- |
-| `sqlite_vfs`       | the file system trait, over the files of Linux and in memory: files, locks, clock, random | none                   | ready   |
-| `sqlite_format`    | the file format: records, pages, cells; of texts white space, starts, name bytes, quotes  | none                   | ready   |
-| `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks, WAL mode         | vfs, format, wal       | ready   |
-| `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | ready   |
-| `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree and its way back to SQL          | format                 | ready   |
-| `sqlite_schema`    | the schema in memory, name resolution, DDL, views, triggers and foreign keys as declared  | format, syntax, vm, functions | ready   |
-| `sqlite_vm`        | the program of a statement and its execution, virtual tables, sorting                     | btree, pager, vfs, format | ready   |
-| `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, functions, vm, syntax, format | ready   |
-| `sqlite_functions` | scalar, aggregate, and window functions, dates, the registry that finds a function        | vm, format             | ready   |
-| `sqlite_json`      | the JSON functions, JSON5 and JSONB, `json_each` and `json_tree`                          | functions, vm, format  | ready   |
-| `sqlite_wal`       | the write-ahead log that connections share: frames, index, recovery, checkpoints          | vfs, format            | ready   |
-| `sqlite_fts5`      | full text search: FTS5 and `fts5vocab`, tokenizers, the query language, `bm25`, `snippet` | functions, vm, format  | ready   |
-| `sqlite_rtree`     | the R-tree with queries by a program, and the polygons of Geopoly with their functions    | functions, vm, syntax, format | ready   |
-| `sqlite`           | the package a program uses: connections, statements, typed rows, transactions, settings   | btree, format, fts5, functions, json, pager, planner, rtree, schema, syntax, vfs, vm | ready   |
+| Package            | What it holds                                                                             | Builds on              |
+| ------------------ | ----------------------------------------------------------------------------------------- | ---------------------- |
+| `sqlite_vfs`       | the file system trait, over the files of Linux and in memory: files, locks, clock, random | none                   |
+| `sqlite_format`    | the file format: records, pages, cells; of texts white space, starts, name bytes, quotes  | none                   |
+| `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks, WAL mode         | vfs, format, wal       |
+| `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          |
+| `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree and its way back to SQL          | format                 |
+| `sqlite_schema`    | the schema in memory, name resolution, DDL, views, triggers and foreign keys as declared  | format, syntax, vm, functions |
+| `sqlite_vm`        | the program of a statement and its execution, virtual tables, sorting                     | btree, pager, vfs, format |
+| `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, functions, vm, syntax, format |
+| `sqlite_functions` | scalar, aggregate, and window functions, dates, the registry that finds a function        | vm, format             |
+| `sqlite_json`      | the JSON functions, JSON5 and JSONB, `json_each` and `json_tree`                          | functions, vm, format  |
+| `sqlite_wal`       | the write-ahead log that connections share: frames, index, recovery, checkpoints          | vfs, format            |
+| `sqlite_fts5`      | full text search: FTS5 and `fts5vocab`, tokenizers, the query language, `bm25`, `snippet` | functions, vm, format  |
+| `sqlite_rtree`     | the R-tree with queries by a program, and the polygons of Geopoly with their functions    | functions, vm, syntax, format |
+| `sqlite`           | the package a program uses: connections, statements, typed rows, transactions, settings   | btree, format, fts5, functions, json, pager, planner, rtree, schema, syntax, vfs, vm |
 
 A database in WAL mode is shared as in SQLite: any number of `Pager`s and of programs with the C library read it while
 one of them writes.
@@ -131,7 +130,7 @@ answers.
    `packages/<name>/rattlebell.json` and run `node scripts/write-changelog.mjs <name>`. It writes the section of that
    version into `packages/<name>/CHANGELOG.md`, which it creates when missing (see "The title of a pull request" in
    CONTRIBUTING.md). A new package already holds the version `0.1.0` with its section, so its first release starts at
-   step 3.
+   step 3. Packages released together name each other at their new versions, also where an older one would do.
 2. Merge the branch to `main` through a pull request titled `release(<name>): <version>`.
 3. Wait for the run of CI on `main` for that merge to pass. Then tag the merge with `<name>-v<version>`, such as
    `sqlite_vfs-v0.1.0`, and push the tag.
@@ -147,8 +146,7 @@ a time and wait for its run to end: of the runs that wait behind a running publi
 cancels the others.
 
 rattlebell.com then proves the version and everything below it from nothing. It stops a first attempt after 30 minutes
-and the last one after 60. On 4 cores that proof takes 15 minutes for `sqlite`, 11 for `sqlite_planner`, and less for
-each other package.
+and the last one after 60. On 4 cores that proof takes about 20 minutes for `sqlite`, and less for each other package.
 
 ## What the owner sets up
 

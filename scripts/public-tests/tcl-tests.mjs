@@ -35,6 +35,7 @@ const reasons = {
   otherFile: 'attaches a second file',
   module: 'needs a virtual table that is no part of the port',
   hour: 'has an answer that depends on the hour of the day',
+  chance: 'has an answer that depends on chance',
 };
 
 const missingModules = ['fts3', 'fts4', 'fts3tokenize', 'fts4aux', 'geopoly', 'rtree', 'rtree_i32'].join('|');
@@ -56,6 +57,15 @@ const sqlNeeds = [
   [reasons.build, (sql) => buildPattern.test(sql)],
   [reasons.otherFile, (sql) => /\battach\s+(?:database\s+)?['"](?!:memory:|['"])/iu.test(sql)],
   [reasons.module, (sql) => modulePattern.test(sql)],
+];
+
+// The texts of SQL whose answer changes from run to run, in SQLite too, each with its reason.
+const unsteadyAnswers = [
+  // As a number the time is 0 between midnight and one o'clock.
+  [reasons.hour, (sql) => /\bcurrent_time\b/iu.test(sql)],
+  // Lines 327 and 331 of distinct2.test of SQLite 3.55.0 each take 50 draws of abs(random())%5 and expect all five
+  // values. In about 1 of 14,000 runs such a test misses one, by 5 * 0.8^50.
+  [reasons.chance, (sql) => /\babs\(random\(\)\)%5\b/iu.test(sql)],
 ];
 
 // Commands that change neither the database nor the connection, beside what their words hold.
@@ -100,10 +110,8 @@ const isFactMet = (fact) =>
 // The value of an expression of ifcapable, such as "!vtab || view && trigger". One place has a single &.
 const isCapable = (expression) => expression.split('||').some((term) => term.split(/&+/u).every(isFactMet));
 
-const findSqlReason = (sql) => sqlNeeds.find(([, isNeeded]) => isNeeded(sql))?.[0] ?? null;
-
-// As a number the time is 0 between midnight and one o'clock.
-const isReadingHour = (sql) => /\bcurrent_time\b/iu.test(sql);
+// The reason of the first row of sqlNeeds or unsteadyAnswers that holds for the text, or null.
+const findReason = (rows, sql) => rows.find(([, isMet]) => isMet(sql))?.[0] ?? null;
 
 // { sql, isCaught } for a command that runs a constant SQL, { reason } for one that runs another, or null for any other
 // command.
@@ -129,7 +137,7 @@ const readSqlCommand = ({ words }) =>
     return { reason: reasons.connection };
   }
 
-  const reason = findSqlReason(sql);
+  const reason = findReason(sqlNeeds, sql);
 
   return reason === null ? { sql: sql, isCaught: values[0] === 'catchsql' } : { reason: reason };
 };
@@ -345,17 +353,19 @@ const createReader = () =>
       return leaveOut(command, reasons.tcl);
     }
 
-    const reason = isOtherDatabase(database) ? reasons.connection : findSqlReason(sqlWord.value);
+    const reason = isOtherDatabase(database) ? reasons.connection : findReason(sqlNeeds, sqlWord.value);
 
     if (reason !== null)
     {
       return leaveOut(command, reason);
     }
 
-    if (type === 'rows' && isReadingHour(sqlWord.value))
+    const unsteadyReason = type === 'rows' ? findReason(unsteadyAnswers, sqlWord.value) : null;
+
+    if (unsteadyReason !== null)
     {
       // Later tests may need what its statements leave, so they still run.
-      steps.push({ type: 'leftOut', line: command.line, count: 1, reason: reasons.hour, isChanging: false });
+      steps.push({ type: 'leftOut', line: command.line, count: 1, reason: unsteadyReason, isChanging: false });
 
       return addRecord(command.line, sqlWord.value, { type: 'taken' });
     }

@@ -2,10 +2,38 @@
 
 What changed for a user of `rattlebell__sqlite_format` in each release, the newest first.
 
-## 0.2.1
+## 0.3.0
+
+### Breaking changes
+
+- let the header of a page state only what has room on it (#162)
+  - The fields of a `PageHeader` read as before, and none can be set any more. Copy them by `*header`, change the copy,
+    which is a `PageHeaderFields`, and give it to `PageHeader::with_fields`. It answers the new header, or the error of
+    the first field that the page has no room for.
+- prove the database header, the freelist, and the pointer map (#143)
+  - `WriteVersion::Unknown` holds a `LaterVersion` in place of a `u8`. `WriteVersion::from_number` makes the variant of a
+    number, and `LaterVersion::get` gives the number.
+- prove the cells and the headers of pages (#137)
+  - `PageHeader::put_cell_offset` stands only on a header whose links are checked, as `write_to` does: on one of
+    `PageHeader::parse` or `PageHeader::empty`. One of `PageHeader::parse_unlinked` serves reading alone.
+
+### Features
+
+- prove the set of pages and the places of the pointer map (#166)
+- prove how a damaged record is read and compared (#160)
+- prove the order of values and of keys (#159)
+- prove the characters of a text and its encodings (#158)
+  - `characters` gives the type `Characters`, which a program can name.
+- prove what is found at the start of a text and between its quotes (#157)
+- prove how records are written and read (#136)
+- prove the numbers, the varint, and the page sizes (#124)
+  - `PageNumber`, `PageSize`, and `SchemaFormat` print another text by `Debug`.
 
 ### Fixes
 
+- answer a leaf that lies far behind its page with an error (#143)
+  - With a `leaf_count` that a program set itself, `FreelistTrunk::leaf` takes any index. Where the place of that one is
+    more than a `usize` holds, a debug build panicked and a release build gave another leaf.
 - judge a damaged record by its layout as SQLite reads a column (#111)
   - `ValuePlace::read` gives NULL for the reserved types 10 and 11, where it was `RecordError::ReservedType`.
   - `RecordLayout` has no values for a header that states a length of 0, where it was `RecordError::HeaderLength`. A

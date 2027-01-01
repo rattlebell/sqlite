@@ -2,6 +2,64 @@
 
 What changed for a user of `rattlebell__sqlite` in each release, the newest first.
 
+## 0.2.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0 and the packages that are released with it (#137, #143, #162)
+  - No call of this package changes. A program that names one of the packages below itself raises it along, since types
+    such as `Value` and `Module` are those of that version: to 0.3.0 `sqlite_btree`, `sqlite_format`, `sqlite_json`,
+    `sqlite_pager`, `sqlite_schema`, `sqlite_syntax`, and `sqlite_wal`, to 0.4.0 `sqlite_functions` and `sqlite_vm`, and
+    to 0.2.0 `sqlite_fts5`, `sqlite_planner`, and `sqlite_rtree`.
+
+### Features
+
+- let a virtual table say which shadow tables it keeps (#119)
+  - `Table::keeps_shadow` tells for a module of a program which shadow tables `ALTER TABLE … RENAME TO` takes along. It
+    is true by default, so a module that is there already needs no change.
+
+### Performance
+
+- plan a view and a query behind FROM as a part of the query around it (#113, #116)
+  - A condition on a view, or on a query with GROUP BY, DISTINCT, or UNION, searches the indexes of the tables inside,
+    and MATCH finds the rows of an fts5 table through a view.
+  - Without an ORDER BY the rows can come in another order than before, as in SQLite. A result that nobody reads is not
+    computed, and one that is read is computed at each place that names it, so `SELECT x = x FROM (SELECT random() AS x
+    FROM t)` gives 0, where it gave 1.
+  - The conditions that come together so count against the limits of SQLite, such as 200 sources in one FROM.
+- read a record only up to the column that is asked for (#111)
+  - A column in front of a large value costs none of the overflow pages of that.
+- plan a long condition in one pass (#114)
+  - A condition with 990 times `AND 1` behind it took seconds.
+- read a long script in the time of its length (#163)
+  - With many numbers in it the time grew with the square of the length.
+
+### Fixes
+
+- find by an index every text that fits a LIKE or GLOB pattern (#183)
+  - A search by the beginning of a pattern could miss rows in four rare cases, such as a pattern with bytes that are no
+    UTF-8. SQLite 3.55.0 has three of these faults too, so its rows can differ there.
+- keep a transaction from a commit while a foreign key is violated (#127)
+  - A statement that was undone could commit the transaction although another one had left a violation that waits for the
+    commit. And a rollback could forget the violation that a running statement had counted, which then ended well.
+- judge a damaged record as SQLite does, column by column (#111)
+  - A column of a type that the format reserves is NULL and the ones behind it give their values, where both were errors.
+    The last column of a record that does not end with it is `ErrorKind::Corrupt`, where it gave a value.
+- read past the damaged rows of a schema as SQLite does (#171)
+  - With `writable_schema` a sound trigger is there also behind a refused one of the same name.
+- drop, rename, and check the shadow tables of fts5 and of the R-tree as SQLite does (#118, #119)
+  - A table of the user keeps its name where the virtual table beside it does not keep it, and a virtual table in the
+    place of a shadow table goes with its owner.
+- end a change that an authorizer ignores in part as SQLite does (#117)
+- count a column, a literal, or a call without arguments alone against `Limits::expression_depth` as SQLite does (#112)
+  - It is one level now wherever SQLite counts one, such as in a view or a trigger, so a text at the very edge of the
+    limit can be refused.
+- take the subtype of a value away by a CAST as SQLite does (#138)
+  - `json_array(CAST(CAST(json('[1]') AS BLOB) AS TEXT))` gives `["[1]"]`, where it gave `[[1]]`.
+- keep the bytes of a damaged character behind a line break in JSON5 as SQLite does (#169)
+- tell a damaged `-shm` from one that others keep busy (#144)
+  - It is `ErrorKind::Corrupt`, where each transaction beside another connection was `ErrorKind::Busy`.
+
 ## 0.1.0
 
 ### Features

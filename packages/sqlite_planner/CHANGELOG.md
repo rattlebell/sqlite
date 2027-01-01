@@ -2,10 +2,19 @@
 
 What changed for a user of `rattlebell__sqlite_planner` in each release, the newest first.
 
-## 0.1.1
+## 0.2.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0, `rattlebell__sqlite_functions` 0.4.0, `rattlebell__sqlite_schema` 0.3.0,
+  `rattlebell__sqlite_syntax` 0.3.0, and `rattlebell__sqlite_vm` 0.4.0 (#137, #143, #162)
+  - It plans a `PreparedStatement` of this `rattlebell__sqlite_schema` and gives a `Program` of this
+    `rattlebell__sqlite_vm`. A program that names one of the five packages itself raises it along, and changes nothing
+    else for this package.
 
 ### Features
 
+- prove that the range of a LIKE or GLOB pattern loses no text (#183)
 - put queries behind FROM into the one around them and drop orders nobody sees (#113)
   - A query behind FROM, a view, or a common table is planned as a part of the query around it wherever SQLite does so,
     each query of a UNION ALL too. So a condition on a view searches the indexes of its tables, and MATCH finds the rows
@@ -31,10 +40,15 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 ### Fixes
 
+- find by an index every text that fits a LIKE or GLOB pattern (#183)
+  - A search of an index by the beginning of a pattern could miss rows in four rare cases: behind an ESCAPE that is a
+    single byte past ASCII, by a pattern with bytes that are no UTF-8, by a GLOB in a database of UTF-16BE whose
+    beginning ends in several U+007F behind a character from U+E000 on, and over a column of numbers where the
+    beginning ends at an escape and the range at a whole number. The first two could give a row that does not fit too.
+  - SQLite 3.55.0 has all but the first of these faults, so its rows can differ there.
 - judge damaged records as SQLite does in the checks of a database (#111)
   - `PRAGMA integrity_check` and `foreign_key_check` take a column of the reserved types 10 and 11 for NULL, and a
-    record whose header states a length of 0 for one without columns. Both were errors. The package builds on
-    `rattlebell__sqlite_format` 0.2.1 and `rattlebell__sqlite_vm` 0.3.1 for it.
+    record whose header states a length of 0 for one without columns. Both were errors.
 
 ## 0.1.0
 

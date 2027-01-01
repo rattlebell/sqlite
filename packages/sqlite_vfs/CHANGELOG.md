@@ -2,6 +2,15 @@
 
 What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- prove the file in memory and the path walk (#130)
+- prove that no two locks exclude each other (#129)
+- say what a crash leaves of a file (#128)
+- prove what a range of bytes is (#121)
+
 ## 0.2.0
 
 ### Breaking changes

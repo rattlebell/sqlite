@@ -2,10 +2,24 @@
 
 What changed for a user of `rattlebell__sqlite_vm` in each release, the newest first.
 
-## 0.3.1
+## 0.4.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_btree` 0.3.0, `rattlebell__sqlite_format` 0.3.0, and `rattlebell__sqlite_pager` 0.3.0
+  (#137, #143, #162)
+  - `Machine::new` takes a `Btree` of this version, and a `Value` is that of this `rattlebell__sqlite_format`. A program
+    that names one of the three packages itself raises it along, and changes nothing else for this package.
 
 ### Features
 
+- prove the conversions, comparisons, and operators of values (#176)
+- prove how texts and numbers turn into each other (#173)
+- prove that a call stays within its routine (#138)
+- prove that a built program names only what it has (#135)
+- prove when routines call each other in a ring (#132)
+- prove what a failure and a commit do to the transaction (#127)
+- prove what savepoints, schemas, and temporary files answer (#125)
 - let a virtual table say which shadow tables it keeps (#119)
   - `Table::keeps_shadow` says whether a table keeps something under a suffix that `Module::is_shadow_name` takes, so
     that `ALTER TABLE` gives that one its new name too. It is true by default, so a module that is there already needs
@@ -17,16 +31,23 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 - read a record only up to the column that is asked for (#111)
   - `Instruction::Column` read every overflow page of a row for its first column too. Now a column in front of a large
-    value costs none of the pages of that, and one without bytes, such as NULL, none wherever it stands. The package
-    builds on `rattlebell__sqlite_btree` 0.2.1 for it.
+    value costs none of the pages of that, and one without bytes, such as NULL, none wherever it stands.
 
 ### Fixes
 
+- keep a transaction from a commit while a foreign key is violated (#127)
+  - A statement that was undone could commit the transaction although another one had left a violation that waits for the
+    commit. And a rollback could forget the violation that a running statement had counted, which then ended well.
+- take the subtype of a value away by a CAST as SQLite does (#138)
+  - `json_array(CAST(CAST(json('[1]') AS BLOB) AS TEXT))` gives `["[1]"]`, where it gave `[[1]]`.
+- refuse a routine that is written for another number of arguments (#135)
+  - It is `BuildFault::ForeignRoutine`, where the program took the routine and dropped the arguments. EXPLAIN shows the
+    name also of a routine that was written before it was named.
 - judge a damaged record as SQLite does, column by column (#111)
   - The last column of a record that does not end with it is an error of the code `SQLITE_CORRUPT`, where it gave a
     value. A column of a type that the format reserves is NULL and one behind it gives its value, where both were an
     error. A record whose header states a length of 0 has no column, where each was an error, and one whose header holds
-    no type is an error for each. The package builds on `rattlebell__sqlite_format` 0.2.1 for it.
+    no type is an error for each.
 - keep the cursor of a program where it stands beside an open value (#111)
   - `Machine::read_blob` and `Machine::write_blob` go by a cursor of their own. They moved that of `LocateValue`, so a
     program that had stepped on and went on behind its row read the columns of another row.

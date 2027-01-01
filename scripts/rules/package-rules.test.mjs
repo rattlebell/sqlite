@@ -8,8 +8,8 @@ const buildReadme = (rows) =>
   return [
     '# sqlite',
     '',
-    '| Package | What it holds | Builds on | State |',
-    '| ------- | ------------- | --------- | ----- |',
+    '| Package | What it holds | Builds on |',
+    '| ------- | ------------- | --------- |',
     ...rows,
     '',
     '| Path | What it holds |',
@@ -19,8 +19,8 @@ const buildReadme = (rows) =>
 };
 
 const readme = buildReadme([
-  '| `sqlite_pager` | page cache | vfs, format | planned |',
-  '| `sqlite_vfs` | files | none | planned |',
+  '| `sqlite_pager` | page cache | vfs, format |',
+  '| `sqlite_vfs` | files | none |',
 ]);
 
 const pagerDependencies = { rattlebell__sqlite_format: {}, rattlebell__sqlite_vfs: {} };

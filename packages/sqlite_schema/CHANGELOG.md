@@ -2,10 +2,21 @@
 
 What changed for a user of `rattlebell__sqlite_schema` in each release, the newest first.
 
-## 0.2.1
+## 0.3.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0, `rattlebell__sqlite_functions` 0.4.0, `rattlebell__sqlite_syntax` 0.3.0,
+  and `rattlebell__sqlite_vm` 0.4.0 (#137, #143, #162)
+  - The statements, the functions, the virtual tables, and the values that it takes and gives are those of these
+    versions. A program that names one of the four packages itself raises it along, and changes nothing else for this
+    package.
 
 ### Features
 
+- prove that a damaged schema table stays within its bounds (#181)
+- prove where a name is looked for and what ATTACH changes (#179)
+- prove how names are found and what affinity a type has (#177)
 - tell how high the conditions and the results of a query are (#112)
   - `Numbering::condition_height` gives the levels that WHERE and the conditions of the joins of a query have together,
     by the count of `Limit::ExpressionDepth`, and `Numbering::result_height` those of one of its results.
@@ -21,9 +32,16 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- read past the damaged rows of a schema as SQLite does (#171)
+  - A `CREATE TRIGGER` that is refused no longer keeps its name, so a sound trigger of the same name behind it is there.
+    It counted as damaged and was missing.
+  - Of several indexes of a table that share a root page each one is told as damaged, where only the first two were.
+- end a change that an authorizer ignores in part as SQLite does (#117)
+  - An UPDATE whose INTEGER PRIMARY KEY is ignored leaves the rowid as it is, but still looks at the foreign keys over
+    the column. An INSERT whose own query is ignored ends there, with `changes()` at 0.
 - rename with a virtual table what it keeps, and nothing else (#119)
-  - `ALTER TABLE … RENAME TO` goes by `keeps_shadow` of `rattlebell__sqlite_vm` 0.3.1. It took every table with the name
-    of a shadow table for one that gets a new name, so a table of the user under such a name, or a view over it, had the
+  - `ALTER TABLE … RENAME TO` goes by `keeps_shadow` of `rattlebell__sqlite_vm`. It took every table with the name of a
+    shadow table for one that gets a new name, so a table of the user under such a name, or a view over it, had the
     rename refused.
   - What a virtual table in the place of a shadow table keeps gets a new name too, so a view over it is in the way of
     the rename, as in SQLite. It was left behind broken.
