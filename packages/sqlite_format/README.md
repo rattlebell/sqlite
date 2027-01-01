@@ -35,8 +35,11 @@ key, and on what a damaged record holds, they follow the function of SQLite that
 - **Pages of a tree.** `PageHeader::parse` gives exactly the header in any bytes, or the first fault: `PageLength` where
   they are fewer than the usable bytes of the page, `PageFlags` for a kind that no page has, `CellCount`,
   `ContentStart`, or `FragmentedBytes` for a number that the page has no room for, and `MissingPage` for a right child
-  of 0. `write_to` writes exactly its bytes. `cell_offset` finds a cell only inside of the cell content. `free_blocks`
-  gives exactly the free blocks up to the first fault, and ends for every damaged page.
+  of 0. A `PageHeader` states only what its page has room for: the type has no other value. `with_fields` gives exactly
+  the header of the same page with other fields, or the first of these faults, and `FreeBlock` for a first free block
+  that two bytes cannot name. `write_to` writes exactly its bytes, and panics only where the page ends before its cell
+  pointers begin. `cell_offset` finds a cell only inside of the cell content. `free_blocks` gives exactly the free
+  blocks up to the first fault, and ends for every damaged page.
 - **Cells.** `Cell::parse` gives exactly the parts of the cell in any bytes, or `CellLength` where one runs past the
   usable bytes of the page, or `MissingPage` where a page that the cell names is 0. `NewCell` gives exactly the bytes of
   a new cell and the part of the payload that its overflow chain has to hold.
@@ -109,7 +112,11 @@ total only under the three collations above. Each error is the one that the cont
   trunk, and an entry of the pointer map read back as they were written, also where the pages that a header or a cell
   names have to be pages. What stays of a payload in its cell stands where the cell says. An overflow page that was read
   stays as it was where that is written to it again.
-- No cell reaches behind the usable bytes of its page, whatever these are, and no entry of the pointer map does.
+- No cell reaches behind the usable bytes of its page, whatever these are, and no entry of the pointer map does. A cell
+  offset that `cell_offset` gives leaves room there for the 4 bytes that the least cell takes.
+- The free blocks of any bytes lie one behind the other in the cell content, each with at least 4 bytes and at least 4
+  more up to the next one. So there is at most one for every 8 bytes, and at most one fault, behind all of them. Blocks
+  that lie so read back as they were written, all of them in their order.
 - A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
 - A leaf that is written to a trunk, as `add_leaf` does at its end and `take_leaf` in the place of the one that leaves,
   reads back from there, and every other leaf stays.
@@ -168,9 +175,11 @@ let NewCell::Whole(cell) = NewCell::row(42, &row, &geometry) else {
 
 let mut page = vec![0; 512];
 let leaf = PageRole { tree: TreeKind::Table, right_child: None };
-let mut header = PageHeader::empty(leaf, number, &geometry);
-header.content_start -= cell.len();
-header.cell_count = 1;
+let empty = PageHeader::empty(leaf, number, &geometry);
+let mut fields = *empty;
+fields.content_start -= cell.len();
+fields.cell_count = 1;
+let header = empty.with_fields(fields).unwrap();
 page[header.content_start..].copy_from_slice(&cell);
 header.put_cell_offset(&mut page, 0, header.content_start);
 header.write_to(&mut page);
@@ -300,8 +309,10 @@ Pages:
 - `PageRole { tree: TreeKind, right_child }`: what a page holds, with the page an interior one names beside its cells. A
   page without a right child is a leaf. `kind()` is its `PageKind`.
 - `PageHeader`: the header of a page of a tree. `parse(page, number, geometry)`, `empty(role, number, geometry)`, and
-  `write_to(page)`. Fields `role`, `first_free_block`, `cell_count`, `content_start`, and `fragmented_bytes`; `kind()`
-  answers from the role.
+  `write_to(page)`. It lends its `PageHeaderFields`: `role`, `first_free_block`, `cell_count`, `content_start`, and
+  `fragmented_bytes`. To change them, copy them with `*header`, change the copy, and give it to `with_fields(fields)`,
+  which is an `Err` for what the page has no room for. `PageHeaderFields::empty(role, geometry)` are those of a page
+  without cells. `kind()` answers from the role.
   - `pointers_start()` and `pointers_end()`: where the cell pointers lie. `cell_offset(page, index)` and
     `put_cell_offset(page, index, offset)` read and write one, and `cell_offsets()` is the range one may have.
   - `free_blocks(page)`: the iterator `FreeBlocks` over each `FreeBlock { offset, size }` in ascending order, up to the
