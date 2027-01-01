@@ -31,8 +31,8 @@ the payload behind that.
 [JSON5](https://spec.json5.org) adds. What a damaged escape stands for, and when two labels are the same, follows the
 function of SQLite that each word names.
 
-- **An escape gives exactly the character it names**, and the two halves of a surrogate pair give one. The character
-  behind a line break counts for an escape that is such a break, since that stands for nothing. Any bytes can be read:
+- **An escape gives exactly the character it names**, and the two halves of a surrogate pair give one. A backslash
+  before a line break stands for nothing, so such an escape gives the character behind the break. Any bytes can be read:
   an escape without a meaning gives `INVALID_CHARACTER`, which is the number of U+99999 too.
 - **Every read moves on.** By the law `escape_is_inside` an escape takes at least one byte, and none behind the end of
   its text.
@@ -41,16 +41,34 @@ function of SQLite that each word names.
 - **A text of SQL** gets exactly the bytes of the characters that its escapes name, but for two that SQLite leaves out
   as well: U+99999, since nothing tells it from an escape without a meaning, which only a damaged blob holds, and a NUL
   with which the text ends behind a line break.
-- **Two labels are the same** exactly where their bytes are, or, where one of them has escapes, where the two stand for
-  the same characters up to the first NUL.
+- **Two labels are the same** exactly where their bytes are, if neither has escapes. If one has some, only what the two
+  stand for up to the first NUL counts.
+
+### The check of a damaged blob
+
+`specs/Validity.antt` says which elements are well-formed, as the format and RFC 8259 or JSON5 have them, and where the
+first fault of any other lies, in the order in which `jsonbValidityCheck` of SQLite looks for one.
+
+- **The check is exact.** For any bytes it finds no fault exactly where the element they begin with is well-formed and
+  has at most 1000 levels, itself among them, and else it gives the place of the first fault. It never panics, and it
+  ends on every blob.
+- **A fault lies in the blob.** By the law `fault_is_inside` its place is a byte of the blob, or the end of it, where
+  the blob is empty or the last label of an object has no value.
+- **A blob is taken for JSONB** exactly where SQLite takes it for that: one element of a known type fills it, `null`,
+  `true`, and `false` have no payload, and it is well-formed where a short text of JSON could begin like it.
+- **The check departs from the documents where SQLite does.** A text with escapes of JSON may hold a backslash before a
+  NUL, and in JSON5 any two bytes behind `\x`. JSON5 with U+99999 directly behind a line break with a backslash is a
+  fault, although the parser takes it, since SQLite uses that number for an escape without a meaning. Whether the bytes
+  from 0x80 on are UTF-8 is not checked.
 
 ### Not proven yet
 
 - That a public function is total. None is yet, neither `register` nor `modules`, so a `#[total]` caller cannot call
-  one. The claims above are those of `src/element.rt` and `src/escape.rt`, inside the package.
+  one. The claims above are those of `src/bytes.rt`, `src/element.rt`, `src/escape.rt`, and `src/validity.rt`, inside
+  the package.
 - In `src/element.rt` the number that the payload of an integer writes, which `parse_integer_payload` reads, and the
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
-- Anything of the functions outside of these two files, which have no contract.
+- Anything of the functions outside of these four files, which have no contract.
 
 No proof says that `specs/` says what the format of JSONB, RFC 8259, JSON5, and the functions of SQLite say, which a
 reader has to compare.
