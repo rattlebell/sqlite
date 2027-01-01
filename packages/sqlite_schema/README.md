@@ -11,9 +11,10 @@ as in `no such column: x`. Treat it as you treat the statement and the schema, w
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. But for the types of
-places, they are about functions within the package and no part of its API. `lemmas/Laws.antt` holds the law for the
-proofs of a caller, who imports it from `Rattle.rattlebell__sqlite_schema.specs.Lemmas.Laws`.
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. But for the databases of a
+connection and the types of places, they are about functions within the package and no part of its API.
+`lemmas/Laws.antt` holds the law for the proofs of a caller, who imports it from
+`Rattle.rattlebell__sqlite_schema.specs.Lemmas.Laws`.
 
 Of names, in `src/definition/names.rt` and `src/definition/named_list.rt`:
 
@@ -33,6 +34,22 @@ Of names, in `src/definition/names.rt` and `src/definition/named_list.rt`:
 - **A text that the package writes**, be it a word or parts one behind the other, has the bytes it was made of as they
   are where these hold no NUL, and can panic only where they hold one. An owner, a dot, and a name are joined without a
   panic, whatever the two are, and the collation that counts where nothing names another one is `BINARY`.
+
+Of the databases of a connection, in `src/catalog.rt` and `src/definition/schema.rt`:
+
+- **The name of a table or a view** with no database before it means the one of the first schema that has the name: that
+  of the temporary database, then the main one, then the attached ones in their order. Behind a database it is looked for
+  there alone. The same holds of an index. Nothing is found behind a database that is not there.
+- **The schema tables** answer to further names where nothing else has them: `sqlite_schema` means that of the main
+  database and `sqlite_temp_schema` that of the temporary one, and behind a database each name that SQLite knows for its
+  schema table means that.
+- **The name of a database** means the first one in the same order that goes by it, and `main` the main one where none
+  does. This search ends and never panics.
+- **`attach`** puts a schema behind the attached ones, and an earlier one of its database goes. **`detach`** takes out the
+  attached schema of the database that it names, and nothing changes where there is none. Both leave the others, the main
+  one, and the temporary one as they were.
+- **`replace`** and `replace_after_own_change` put a schema where the one of its database stood and leave each other one
+  as it was, and all of them where that database is not there.
 
 Of common tables, in `src/binder/reach.rt`:
 
@@ -57,7 +74,14 @@ Of types and places:
 
 - Every other function that the package exports is partial, so a `#[total]` caller cannot call it, and no contract says
   what it returns. That holds for all that reads a schema, binds a statement, or plans a change.
-- In which order the databases of a connection are searched for a name.
+- That a search in a catalog and a change of it end, and do so without a panic. Both compare the ids of databases, and
+  `sqlite_vm` proves to no other package that this ends. A schema also holds syntax trees, of which no proof knows that
+  letting go of one ends. Only the search for a database by its name is proven to end without a panic.
+- That the schemas a catalog is made of are those of the main and the temporary database, and that `attach` takes that of
+  an attached one. A debug build checks both.
+- Which trigger a name means, which triggers a table has, and what becomes of the temporary ones whose table went with a
+  DETACH.
+- That `databases` goes through the same order, since it returns an `impl Iterator`, which can state nothing.
 - That the key a WITH keeps for each table is the one of the name of that table, since `Name::text` of `sqlite_syntax`
   states no contract. Proven is that there is one key for each table. For the same reason no proof says that a WITH can
   be entered without a panic.
@@ -66,7 +90,7 @@ Of types and places:
 - That the order of ANALYZE and REINDEX is the one of the hash table of SQLite. No document promises it, and the tests
   hold it against SQLite 3.55.0.
 - That ANALYZE and REINDEX visit the relation at each place of that order, since the functions that give them these
-  relations return an `impl Iterator`, which can state nothing.
+  relations return an `impl Iterator` too.
 
 No proof says that `specs/` says what a name or a type means in SQLite, which a reader has to compare.
 
