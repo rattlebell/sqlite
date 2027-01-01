@@ -5,7 +5,31 @@ for [JSONB](https://sqlite.org/jsonb.html), the aggregates, and `json_each` and 
 functions join the registry of `sqlite_functions`, and the tables are modules of `sqlite_vm`. It parses no SQL and runs
 no statement: the planner builds the programs that call them.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves what the contracts in `src/` state in the words of `specs/`. `lemmas/Laws.antt` holds the laws for
+the proofs of a caller, who imports them from `Rattle.rattlebell__sqlite_json.specs.Lemmas.Laws`.
+
+### The elements of JSONB
+
+`specs/Element.antt` has an element as the format describes it: its type and the size of its payload in a header, and
+the payload behind that.
+
+- **Any bytes can be read.** At any place of any bytes a read gives exactly the element that begins there, or nothing
+  where its header or its payload runs past the end. It never panics, and the payload it names lies within the bytes.
+  As in SQLite a size of 4 GiB or more is read as running past the end.
+- **What is written reads back.** An element is written with the shortest header that holds its size, and changes no
+  byte before it. By the law `element_reads_back` one with a payload below 4 GiB reads back with its type and its
+  payload, whatever stands before and behind it.
+- **A new size of a container** changes its header alone. Every byte before the header and behind it stays, also where
+  the new header is longer or shorter. This write panics only where the place of the header lies outside the bytes.
+
+### Not proven yet
+
+- Every function that stands in none of these lists, `register` and `modules` among them, so a `#[total]` caller cannot
+  call one yet.
+
+No proof says that `specs/` says what JSONB is, which a reader has to compare.
 
 ## Example
 
