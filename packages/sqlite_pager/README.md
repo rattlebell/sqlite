@@ -7,7 +7,54 @@ in WAL mode goes through the write-ahead log of [`rattlebell__sqlite_wal`](../sq
 the database share: they read on while one of them writes. What a page holds is up to the layers above, but for the
 database header. Every fault is an `Err`, never a panic, and no error holds a path or content.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims in the words of `specs/` and of what
+[`sqlite_vfs`](../sqlite_vfs/README.md#words-for-a-crash) says that a power loss leaves of a file. The contracts in
+`src/core/journal_format.rt` and `src/core/sync_plan.rt` state those on functions, and `lemmas/Laws.antt` lists the
+others:
+
+- **A power loss at any moment of a commit leaves the database before it or the one after it**, with a rollback journal
+  that is deleted or whose header is overwritten with zeros, at `Synchronous::Full` and `Synchronous::Extra`. That holds
+  before the first step of the commit, after the last one, and between any two, for the steps in the order of
+  `SyncPlan`, down to the bytes of the journal, and whatever an older transaction left in its file.
+- A power loss while the next open plays the journal back does no harm either, however often that happens: the playback
+  after it brings the old database back.
+- Once the last step is done, a power loss does not take the commit back: at `Extra` with `JournalMode::Delete`, and at
+  both levels with `JournalMode::Persist`.
+- The journal is read as it was written. A header, a record, and the count of the records have the bytes that
+  `specs/JournalFormat.antt` states, and the walk through a journal finds the records in it, up to the first header or
+  record that is cut off or not valid. The page count of the header is lowered only where no power loss explains it.
+- With `Synchronous::Normal` the first claim is false. `lemmas/Normal.antt` has a commit of one page and a power loss
+  after which the playback writes a byte into the database that was never there, since the checksum of a record sees
+  every 200th byte alone. The same commit at `Full` is safe.
+
+The first claims rest on these assumptions:
+
+- A file system leaves of a file what `LeftByPowerLoss` says, with one exception: no journal starts with the magic of a
+  header unless its first sector took the write of it. Else the bytes that a file system shows behind the end of what
+  arrived could be a whole journal. That need not be chance: a file system that gives a new file its blocks before the
+  data has arrived may show what they held, such as the journal of an older transaction that was deleted.
+- Each page of the old database is in the journal before the commit writes it or cuts it off. So a commit that cuts off
+  the page of the lock bytes, which has no record, is not covered.
+- The journal began with no magic, as the end of each transaction leaves it, and has one section. A transaction that
+  writes pages before its commit, for want of room in the cache, can have more.
+- The size of the old database is a multiple of its page size, and the commit leaves some page.
+
+Not proven, only tested:
+
+- That `src/journal.rt`, `src/journal_commit.rt`, and `src/recovery.rt` take the steps in that order. The tests compare
+  the writes and syncs of a commit with it in every mode and at every level.
+- `JournalMode::Persist` with a `journal_size_limit`. Once the header is overwritten, and synced where the level asks for
+  it, `sync_erased_journal` cuts a longer journal to the limit, and the steps of the proof do not have that cut.
+- `JournalMode::Truncate`. In the words for a crash, a cut can take the end of a journal and leave its header, and then
+  only the checksums tell.
+- A journal that names a super-journal, savepoints, the cache, the locks, and WAL mode, of which
+  [`sqlite_wal`](../sqlite_wal/README.md) proves a part.
+- That no function here panics, but for those that `core/journal_format.rt` marks as `#[total]`. Every function of the
+  API is partial, so a `#[total]` caller cannot call it yet.
+
+That `specs/JournalFormat.antt` and `specs/SyncPlan.antt` say what `pager.c` does is for a reader to compare.
 
 ## Example
 
