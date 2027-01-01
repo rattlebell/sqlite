@@ -22,7 +22,8 @@ the payload behind that.
   byte before it. By the law `element_reads_back` one with a payload below 4 GiB reads back with its type and its
   payload, whatever stands before and behind it.
 - **A new size of a container** changes its header alone. Every byte before the header and behind it stays, also where
-  the new header is longer or shorter. This write panics only where the place of the header lies outside the bytes.
+  the new header is longer or shorter. This write panics only where the place it is given for the header ends before it
+  begins, or past the end of the bytes.
 
 ### Not proven yet
 
@@ -30,7 +31,7 @@ the payload behind that.
   one. The claims above are those of `src/element.rt`, inside the package.
 - In that file the number that the payload of an integer writes, which `parse_integer_payload` reads, and the longer
   header that `stretched_to` gives an element to fill a place. The two have no contract yet.
-- Every function that stands in none of these lists.
+- Anything of the functions outside of that file, which have no contract.
 
 No proof says that `specs/` says what JSONB is, which a reader has to compare.
 
