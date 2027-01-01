@@ -9,9 +9,22 @@ The functions of its API are partial so far, so a `#[total]` caller cannot call 
 
 ## What is proven
 
-`bell check` proves these claims in the words of `specs/`. They are of what `src/core/` decides about neighbouring pages
-below one parent, whose cells are spread over new pages after a change. Of which cells go to which page
-(`distribution.rt`), for cells of any sizes:
+`bell check` proves these claims in the words of `specs/`. They are of what `src/core/` decides about the cells of one
+page, and about neighbouring pages below one parent, whose cells are spread over new pages after a change.
+
+Of the edits of a page (`page_edit.rt`, over the free bytes that `free_space.rt` keeps). A page is sound where its cells,
+its free blocks, and its fragments make up its whole cell content, and no byte belongs to two of them:
+
+- The cells of a sound page are a list. An insert puts the new cell between the others, a removal takes one out, and the
+  page is sound again, with the same right child.
+- A sound page refuses a cell of its kind only where the cell takes more with its pointer than the others leave free,
+  however scattered the free bytes are. It refuses a removal only where it has no such cell.
+- A page that is written anew holds the cells it is given, with zeros between its pointers and them.
+- Of a removed cell nothing is left but the head of a free block, 4 bytes, where `SecureDelete` is `On` or `Fast`.
+- Whatever bytes a page holds, an edit changes none in front of its header and none that the database does not use. An
+  edit that fails changes no byte at all.
+
+Of which cells go to which page (`distribution.rt`), for cells of any sizes:
 
 - Each cell goes to one page or into the parent, and all stay in their order. Between two pages one cell goes up, and
   between the leaves of a table none does.
@@ -43,11 +56,14 @@ Of the pages that are spread anew (`sibling_cells.rt`):
 - A page of another kind than its neighbours is `TreeFault::WrongKind`. A cell between two pages that is no cell of an
   interior page is `TreeFault::Format`, except between the leaves of a table, where nothing reads it.
 
-Each of these functions ends, and none panics but `replace_dividers`, and that one only where its caller names cells that
-the parent does not have.
+None of these functions panics, a damaged page is an `Err` to them. Two state less: `replace_dividers` panics where its
+caller names cells that the parent does not have, and `FreeSpace::write_to` where its caller gives it a page that is too
+short. Each of them ends, but for the edits of a page that is not stated, because the functions of `sqlite_format` that
+write a header, a cell pointer, or a free block say when they panic and not that they end.
 
-Not proven, only tested: that the pages are as evenly full as in SQLite, and everything that reads or writes a page,
-such as its edits, the cursors, the freelist, a vacuum, and the integrity check.
+Not proven, only tested: that the pages are as evenly full as in SQLite, which cells an edit leaves on a page that is not
+sound, and everything above one page and its neighbours, such as the cursors, the freelist, a vacuum, and the integrity
+check.
 
 ## Example
 
