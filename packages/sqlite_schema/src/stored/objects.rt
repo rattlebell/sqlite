@@ -3,8 +3,7 @@
 //! What the rows of a schema table define, as far as they were read. The lists name each other by places, and no row,
 //! however damaged, makes a place that is not there.
 
-use std::lang::rust::native::{BTreeSet, Eq, Ord, PartialEq, PartialOrd};
-use std::ops::Bound;
+use std::lang::rust::native::{BTreeMap, BTreeSet, Eq, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::PageNumber;
@@ -16,6 +15,7 @@ use crate::definition::named_list::NamedList;
 use crate::definition::names::NameKey;
 use crate::definition::table::{Relation, RelationKind, Table};
 use crate::definition::trigger::Trigger;
+use crate::place::taken_at;
 
 /// The place of a table.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,9 +36,9 @@ pub(super) struct StoredObjects {
     /// The names of those whose table is in this database. A temporary trigger that lost its table in another one
     /// leaves its name to the next, so its name is not here.
     trigger_names: BTreeSet<NameKey>,
-    /// For each index the place of its table, its root, and its own place, which keeps apart two indexes of a damaged
-    /// file that share a root.
-    roots: BTreeSet<(usize, PageNumber, usize)>,
+    /// How many indexes of the table at a place are at a root. In a damaged file that can be more than one, and the
+    /// root of the others stays taken when one of them gets another.
+    roots: BTreeMap<(usize, PageNumber), usize>,
 
     ghost relations_hold: { specs.stored_objects.RelationsHold (length tables) relations.values },
     ghost indexes_hold: { specs.stored_objects.IndexesHold (length tables) indexes.values },
@@ -117,7 +117,7 @@ impl StoredObjects {
             indexes: KeyedList::new(),
             triggers: Vec::new(),
             trigger_names: BTreeSet::new(),
-            roots: BTreeSet::new(),
+            roots: BTreeMap::new(),
         };
         match schema_table {
             Relation::Table(table) => objects.add_table(Arc::unwrap_or_clone(table), false),
@@ -144,8 +144,7 @@ impl StoredObjects {
     pub(super) fn find_relation(&self, name: &Text) -> Option<FoundRelation<'_>>
         ensures { specs.stored_objects.FindsRelation name.now.bytes self.now result }
     {
-        let place = self.relations.place_of(&NameKey::new(name))?;
-        let relation = self.relations.get(place)?;
+        let (_, relation) = self.relations.find(&NameKey::new(name))?;
         let body = match &relation.body {
             RelationBody::Table(place) => FoundBody::Table(*place, &at(&self.tables, place.0).table),
             RelationBody::Other(relation) => FoundBody::Other(relation),
@@ -165,8 +164,7 @@ impl StoredObjects {
     pub(super) fn find_index(&self, name: &Text) -> Option<FoundIndex<'_>>
         ensures { specs.stored_objects.FindsIndex name.now.bytes self.now result }
     {
-        let place = self.indexes.place_of(&NameKey::new(name))?;
-        let stored = self.indexes.get(place)?;
+        let (place, stored) = self.indexes.find(&NameKey::new(name))?;
         let table = &at(&self.tables, stored.table.0).table;
         Some(FoundIndex { place: IndexPlace(place), index: &stored.index, table_place: stored.table, table })
     }
@@ -183,8 +181,7 @@ impl StoredObjects {
     pub(super) fn has_index_at(&self, table: TablePlace, root: PageNumber) -> bool
         ensures { (result ≡ true) ↔ specs.stored_objects.HasIndexAt table.field-0 root self.now }
     {
-        let ends = (Bound::Included((table.0, root, 0)), Bound::Included((table.0, root, usize::MAX)));
-        self.roots.range(ends).next().is_some()
+        self.roots.contains_key(&(table.0, root))
     }
 
     /// Takes a table with the indexes of its constraints, in the order they were made.
@@ -246,10 +243,10 @@ impl StoredObjects {
         let old_root = stored.index.root;
         Arc::make_mut(&mut stored.index).root = root;
         if let Some(old_root) = old_root {
-            self.roots.remove(&(table, old_root, index.0));
+            count_down(&mut self.roots, table, old_root);
         }
         if let Some(root) = root {
-            self.roots.insert((table, root, index.0));
+            count_up(&mut self.roots, table, root);
         }
     }
 
@@ -281,10 +278,10 @@ impl StoredObjects {
               (specs.named_list.pairs_of result.1) (specs.named_list.pairs_of result.2)
         }
     {
-        let stored_indexes = self.indexes.into_values();
+        let indexes: Vec<Arc<Index>> = self.indexes.into_values().into_iter().map(|stored| stored.index).collect();
         let mut tables = Vec::with_capacity(self.tables.len());
         for stored in self.tables {
-            tables.push(Arc::new(stored.with_indexes(&stored_indexes)));
+            tables.push(Arc::new(stored.with_indexes(&indexes)));
         }
         let mut relations = Vec::new();
         for relation in self.relations.into_values() {
@@ -294,14 +291,8 @@ impl StoredObjects {
             };
             relations.push((NameKey::new(relation.name()), relation));
         }
-        let mut indexes = Vec::with_capacity(stored_indexes.len());
-        for stored in stored_indexes {
-            indexes.push((NameKey::new(&stored.index.name), stored.index));
-        }
-        let mut triggers = Vec::with_capacity(self.triggers.len());
-        for trigger in self.triggers {
-            triggers.push((NameKey::new(&trigger.name), trigger));
-        }
+        let indexes = indexes.into_iter().map(|index| (NameKey::new(&index.name), index)).collect();
+        let triggers = self.triggers.into_iter().map(|trigger| (NameKey::new(&trigger.name), trigger)).collect();
         (NamedList::from_named(relations), NamedList::from_named(indexes), NamedList::from_named(triggers))
     }
 
@@ -320,7 +311,7 @@ impl StoredObjects {
         let root = index.root;
         let place = self.indexes.push(key, StoredIndex { index, table });
         if let Some(root) = root {
-            self.roots.insert((table.0, root, place));
+            count_up(&mut self.roots, table.0, root);
         }
         place
     }
@@ -344,11 +335,7 @@ impl StoredObjects {
             pairs.push((position, self.push_index(index, table)));
         }
         pairs.sort_by(|one, other| Ord::cmp(&one.0, &other.0));
-        let mut places = Vec::with_capacity(pairs.len());
-        for (_, place) in pairs {
-            places.push(place);
-        }
-        places
+        pairs.into_iter().map(|(_, place)| place).collect()
     }
 }
 
@@ -356,14 +343,43 @@ impl StoredObjects {
 fn constraint_indexes(table: &Table) -> Vec<(usize, Arc<Index>)>
     ensures {
         specs.sort.Permᴰ (specs.table.constraint_places table.now.indexes) (specs.stored_objects.firsts result)
-        × specs.stored_objects.AreAt table.now.indexes result
+        × specs.place.IsAt table.now.indexes (specs.stored_objects.firsts result) (specs.stored_objects.seconds result)
     }
 {
-    let mut indexes = Vec::new();
-    for position in table.constraint_index_order() {
-        indexes.push((position, at(&table.indexes, position).clone()));
+    let order = table.constraint_index_order();
+    let indexes = taken_at(&table.indexes, &order);
+    order.into_iter().zip(indexes).collect()
+}
+
+/// Counts one index more of a table at a root.
+fn count_up(roots: &mut BTreeMap<(usize, PageNumber), usize>, table: usize, root: PageNumber)
+    ensures {
+        (numbers : ℕ → ℕ → ℕ) → specs.stored_objects.Counts numbers roots.old
+        → specs.stored_objects.Counts (specs.stored_objects.with_one table root numbers) roots.new
     }
-    indexes
+{
+    let key = (table, root);
+    let count = roots.get(&key).copied().unwrap_or(0);
+    roots.insert(key, count + 1);
+}
+
+/// Counts one index less of a table at a root. With the last one the root goes.
+fn count_down(roots: &mut BTreeMap<(usize, PageNumber), usize>, table: usize, root: PageNumber)
+    ensures {
+        (numbers : ℕ → ℕ → ℕ)
+        → specs.stored_objects.Counts (specs.stored_objects.with_one table root numbers) roots.old
+        → specs.stored_objects.Counts numbers roots.new
+    }
+{
+    let key = (table, root);
+    match roots.get(&key).copied() {
+        Some(count) if count > 1 => {
+            roots.insert(key, count - 1);
+        }
+        _ => {
+            roots.remove(&key);
+        }
+    }
 }
 
 /// The value at a place. Whoever asks knows that the place is there.
@@ -386,23 +402,19 @@ fn at_mut<T>(values: &mut [T], place: usize) -> &mut T
 
 impl StoredTable {
     /// The table with its indexes, of which `indexes` holds those of all tables.
-    fn with_indexes(self, indexes: &[StoredIndex]) -> Table
+    fn with_indexes(self, indexes: &[Arc<Index>]) -> Table
         requires {
             specs.place.AreWithin (length indexes.now) self.constraint_indexes
             × specs.place.AreWithin (length indexes.now) self.statement_indexes
         }
         ensures { result ≡ specs.stored_objects.filled indexes.now self }
     {
-        let mut own = Vec::new();
         // The newest first. None of CREATE INDEX replaces rows, so all of them go before those of the constraints.
-        for place in self.statement_indexes.iter().rev() {
-            own.push(at(indexes, *place).index.clone());
-        }
-        for place in &self.constraint_indexes {
-            own.push(at(indexes, *place).index.clone());
-        }
+        let mut places = self.statement_indexes;
+        places.reverse();
+        places.extend_from_slice(&self.constraint_indexes);
         let mut table = self.table;
-        table.indexes = own;
+        table.indexes = taken_at(indexes, &places);
         table
     }
 }
