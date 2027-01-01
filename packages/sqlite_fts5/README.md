@@ -89,8 +89,8 @@ Of the filter of columns (`core/index/column_filter.rt`), for any bytes that a f
   the columns asked for. With `detail=column` it appends those of the columns in the list that are asked for.
 - It refuses a list exactly where a number is cut off, and with `detail=column` also where a step is below 2 or leads to
   a column that the table does not have. What stands in front of the damage was appended then.
-- Of a list that was written for places in ascending order it keeps the list that is written for those in the columns
-  asked for, and so those places.
+- Of a list that was written for places that read back, as said above, it keeps the list that is written for those in
+  the columns asked for, and so those places.
 - On a damaged list it can keep other places than a reader finds, as in SQLite. Of the bytes `80 01 05 02` a reader
   gives a place in column 5, and the filter takes them all for column 0. Of `01 03 01 05 02` the filter keeps a place in
   column 5, and a reader gives none.
@@ -114,8 +114,8 @@ Of the merge of the doclists of many terms (`core/index/doclist/merge.rt`), for 
 - A row stands with exactly its bytes at the end of the doclist that grows, or begins another one where its rowid is not
   behind the last one. Only there can it fail.
 - The lists of one row merge exactly where at least two of them begin with a place. Any others are refused as damage.
-- With `detail=none`, two doclists become the one with the rowids of both. Where those of both ascend, each comes once,
-  and the doclist reads back.
+- With `detail=none`, two doclists become the one with the rowids of both, always the lower one of the two that come
+  next, and a rowid that both have next once.
 
 Of a text with its locale (`locale.rt`):
 
@@ -133,6 +133,8 @@ Not proven, only tested:
 - Which rowid a block has, and that no two blocks have the same one.
 - Which prefix indexes a token goes into, and with which start of it.
 - That the mark of a locale belongs to its connection.
+- That a walk over the terms and the rows of a segment, of many segments at once, or under a filter of columns ends and
+  never panics on damaged leaves, and which rows it gives.
 - Which pages of the index a reader loads, and that its walk over the levels of a doclist index ends. How a write
   spreads terms and rows over leaves, and which slot of the tombstones a deleted row gets.
 - Which rows and places the merge of doclists with position lists gives, and that equal ones come in the order of
