@@ -170,8 +170,8 @@ routine does not have, or where no instruction is left.
 
 `DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one,
 `TableDeclaration::key_instead_of_rowid` answers `None` exactly for a table with a rowid, and `SubtypedValue::from`
-gives the value with nothing noted beside it. `Number::into_value` gives the same number as a value, `lent` lends a
-value as it is, and `ValueOrder::new` holds what it was given. They are total, as are `TableDeclaration::columns` and
+gives the value with nothing noted beside it. `Number::into_value` gives the same number as a value, and
+`ValueOrder::new` holds what it was given. They are total, as are `TableDeclaration::columns` and
 `RegisterRange::len`, so a `#[total]` caller can call them.
 
 Not proven: every other function is partial, and one not named here states no contract, so a `#[total]` caller cannot
