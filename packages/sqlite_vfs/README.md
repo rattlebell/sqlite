@@ -33,6 +33,10 @@ path or content.
 - None of these functions panics, and each ends. A `#[total]` caller can call the four of `ByteRange`, and
   `VfsError::without_errno`, which are public.
 
+`TracedFile` states what each call does to the trace of a file, which is a demand on whoever implements it. By that a
+function over any such file can prove which writes and syncs it makes, and in which order. An `OpenFile` keeps no trace,
+so its calls promise nothing by it, and that Linux does what it is asked stays an assumption.
+
 Not proven: every other public function is partial and states no contract, so a `#[total]` caller cannot call it yet.
 That holds for `Vfs`, `VfsFile`, and `SharedMemory`. So the claims end at what stands behind the lock around a file in
 memory: that its handles have numbers of their own and take turns is no part of them, and neither is that a write below
@@ -55,6 +59,8 @@ contract here states that a file system keeps to it: it is what such a proof ass
   makes the file longer, so a journal can end inside its last record. A byte behind the end of what its sector took can
   be anything.
 - `LeftByOrderedPowerLoss`: the same on a device that keeps the order of the changes, which loses the last ones alone.
+
+`specs.traced_file` says the same of a program that runs: its `after` makes such a `File` of a trace.
 
 `specs.Lemmas.Laws` holds what follows. A read after a write gives its bytes, every other byte stays, and a gap reads as
 zeros. A file without pending changes keeps every byte. Three laws are on a write that is the only pending change:
@@ -118,6 +124,10 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   no others.
 - `ByteRange::new(start: u64, length: u64) -> Result<ByteRange, InvalidByteRange>`: at least one byte, none past the
   largest offset of Linux, 2^63 - 1. `start`, `length`, and `end`, the offset after the last byte, read it.
+- `TracedFile`, for a function that states what it does to a file: `read_at`, `write_at`, `truncate`, `size`, and `sync`
+  as `VfsFile` has them, with contracts on a ghost `trace` of the writes, changes of the size, and syncs so far. An
+  `OpenFile` is one. It stands apart from `VfsFile`: with contracts on that trait object, a function that takes an
+  `OpenFile` and stores it could not be proven any more.
 - `OpenFile` is `Box<dyn VfsFile + Send>`, `SharedVfs` is `Arc<dyn Vfs + Send + Sync>`.
 - `open_companion_or_read(vfs: &SharedVfs, path, owner_path) -> Result<CompanionFile, VfsError>`: as `open_companion`,
   and a file that is there and that the user may not write is opened for reading alone. `CompanionFile` has the `file` and
