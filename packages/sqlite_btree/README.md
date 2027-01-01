@@ -12,13 +12,14 @@ The functions of its API are partial so far, so a `#[total]` caller cannot call 
 `bell check` proves these claims in the words of `specs/`. They are of what `src/core/` decides about the cells of one
 page, and about neighbouring pages below one parent, whose cells are spread over new pages after a change.
 
-Of the edits of a page (`page_edit.rt`, over the free bytes that `free_space.rt` keeps). A page is sound where its cells,
-its free blocks, and its fragments make up its whole cell content, and no byte belongs to two of them:
+Of the edits of a page (`page_edit.rt`, over the free bytes that `free_space.rt` keeps). A page is sound where its
+cells, its free blocks, and its fragments make up its whole cell content, and no byte belongs to two of them:
 
 - The cells of a sound page are a list. An insert puts the new cell between the others, a removal takes one out, and the
   page is sound again, with the same right child.
-- A sound page refuses a cell of its kind only where the cell takes more with its pointer than the others leave free,
-  however scattered the free bytes are. It refuses a removal only where it has no such cell.
+- At an index up to the number of its cells, a sound page refuses a cell of its kind only where the cell takes more with
+  its pointer than the others leave free, however scattered the free bytes are. It refuses a removal only where it has
+  no such cell.
 - A page that is written anew holds the cells it is given, with zeros between its pointers and them.
 - Of a removed cell nothing is left but the head of a free block, 4 bytes, where `SecureDelete` is `On` or `Fast`.
 - Whatever bytes a page holds, an edit changes none in front of its header and none that the database does not use. An
