@@ -1,16 +1,17 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{PageGeometry, PageNumber};
-use rattlebell__sqlite_vfs::{LockKind, OpenFile};
+use rattlebell__sqlite_vfs::{LockKind, OpenFile, VfsError};
 
-use crate::core::checksum::{ByteOrder, Checksum, CHECKSUM_LENGTH};
 use crate::core::index::header::IndexHeader;
 use crate::core::index::lock::{IndexLock, ReadSlot};
 use crate::core::index::marks::MarkSlot;
-use crate::core::log::format::{FrameFormat, FrameHeader, LogHeader, FRAME_HEADER_LENGTH};
-use crate::core::state::{CommitWork, FileNeed, LogBase, LogTransaction, PagePlace, Undo, WriteSlot};
+use crate::core::log::format::{FrameFormat, LogHeader, FRAME_HEADER_LENGTH};
+use crate::core::state::{LogTransaction, Undo, WriteSlot};
 use crate::core::sync::WalSync;
+use crate::core::writer::{CommitStep, CommitWork, FileStep, LogWriter, PagePlace};
 use crate::error::WalError;
+use crate::log_file::LogFile;
 use crate::wal::Wal;
 
 impl Wal {
@@ -24,7 +25,7 @@ impl Wal {
     pub fn begin_write(&mut self) -> Result<(), WalError> {
         let slot = match self.state.transaction() {
             LogTransaction::None => return Err(WalError::NoTransaction),
-            LogTransaction::Locked(_) | LogTransaction::Write(..) => return Ok(()),
+            LogTransaction::Locked(_) | LogTransaction::Write(..) | LogTransaction::Publish(..) => return Ok(()),
             LogTransaction::Read(slot) => *slot,
         };
         if !self.is_writable() {
@@ -104,17 +105,14 @@ impl Wal {
             WriteSlot::Mark(_) => false,
         };
         self.load_pages()?;
-        let base = match self.state.last_commit(geometry)? {
-            Some(commit) => commit,
-            None => LogBase::NewLog(self.design_log(geometry, is_restarted)?),
-        };
+        let new_log =
+            if self.state.continues_log(geometry)? { None } else { Some(self.design_log(geometry, is_restarted)?) };
         if self.state.has_spare_mark() {
             // The database file lacks what follows, so from here on the transaction reads the log by its mark. The lock
             // goes last, so that every error before leaves it.
             self.index.unlock(IndexLock::Database)?;
         }
-        self.state.begin_pages(base, sync);
-        Ok(())
+        self.state.begin_pages(new_log, sync).ok_or(WalError::NoTransaction)
     }
 
     /// Starts the log anew where the database file has all of it and nobody else reads it, or gives `false`
@@ -172,19 +170,14 @@ impl Wal {
     /// Writes `pages` before the commit, so that the caller need not keep them. The transaction reads them back, and
     /// may write each of them again. Nobody else sees them.
     ///
-    /// Once the write of a page failed, the log may hold a part of it: `read_page` may give that part, and only
+    /// Once the write of a page failed, the log may hold a part of it: `read_page` may give that part or fail, and only
     /// `roll_back` or `end_read` goes on. After any other error, such as a page of a wrong size, the transaction can go
     /// on and has the pages before that one.
     pub fn append(&mut self, pages: &[(PageNumber, &[u8])]) -> Result<(), WalError> {
-        if !self.state.is_ready() {
+        if !self.state.writer().is_some_and(LogWriter::is_open) {
             return Err(WalError::NoTransaction);
         }
-        self.index.grow_for(self.state.last_frame_with(pages.len()))?;
-        for (page, image) in pages {
-            self.prepare_file()?;
-            self.write_page(*page, image, None)?;
-        }
-        Ok(())
+        self.write_pages(pages)
     }
 
     /// Writes `pages` and commits what the transaction wrote, with a database that ends with `last_page`. The
@@ -195,29 +188,17 @@ impl Wal {
     /// Every page the database gains has to be among those written. After an error only `roll_back` or `end_read` goes
     /// on.
     pub fn commit(&mut self, pages: &[(PageNumber, &[u8])], last_page: PageNumber) -> Result<(), WalError> {
-        match self.state.begin_commit(pages.len()) {
+        match self.state.begin_commit(pages.len(), last_page) {
             None => return Err(WalError::NoTransaction),
-            Some(CommitWork::Nothing) => {
-                let has_spare_mark = self.state.has_spare_mark();
-                self.state.end_write();
-                return self.unlock_write(has_spare_mark, Ok(()));
-            }
+            // Where nothing is to commit, nothing is to undo either.
+            Some(CommitWork::Nothing) => return self.roll_back(),
             Some(CommitWork::Pages) => {}
         }
-        // Room for the index comes first, so that its lack is found before the log has anything.
-        self.index.grow_for(self.state.last_frame_with(pages.len()))?;
-        for (i, (page, image)) in pages.iter().enumerate() {
-            let last_page = (i + 1 == pages.len()).then_some(last_page);
-            self.prepare_file()?;
-            self.write_page(*page, image, last_page)?;
-        }
-        self.seal(last_page)?;
-        if self.state.is_commit_synced() {
-            self.file.sync()?;
-        }
-        let Some(header) = self.state.begin_publication(last_page) else { return Err(WalError::NoTransaction) };
+        self.write_pages(pages)?;
+        self.finish_log()?;
+        let header = self.state.begin_publication().ok_or(WalError::NoTransaction)?;
         self.index.publish(self.state.header(), &header, self.state.frames())?;
-        self.state.note_commit(header);
+        self.state.note_commit().ok_or(WalError::NoTransaction)?;
         // The commit stands. A lock that stays goes with the next transaction that writes, or with the file.
         let _ = self.index.unlock(IndexLock::Write);
         Ok(())
@@ -233,17 +214,10 @@ impl Wal {
     }
 
     fn undo(&mut self, undo: Undo) -> Result<(), WalError> {
-        // First, since a header that tells of frames which are gone would be worse than a commit that stays.
         if let Some(header) = undo.index_header {
             self.index.write_header(&header)?;
         }
-        if let Some(length) = undo.log_length {
-            self.file.truncate(length)?;
-            if undo.sync.keeps_order() {
-                self.file.sync()?;
-            }
-        }
-        Ok(())
+        Ok(run_steps(&mut self.file, &undo.log_steps)?)
     }
 
     /// Ends the transaction, and rolls it back before where it still writes. After an error it has ended too, and
@@ -256,73 +230,69 @@ impl Wal {
         }
     }
 
-    /// Writes `image` as `page` where it belongs, in a file that `prepare_file` made ready. The last page of a commit
-    /// comes with `last_page`.
-    fn write_page(&mut self, page: PageNumber, image: &[u8], last_page: Option<PageNumber>) -> Result<(), WalError> {
-        let place = self.state.place_page(page, image.len(), last_page)?;
-        let Some((format, place)) = self.state.format().zip(place) else { return Err(WalError::NoTransaction) };
-        match place {
-            PagePlace::Overwrite { frame } => {
-                self.file.write_at(image, format.image_offset(frame))?;
-                self.state.note_overwrite();
-            }
-            PagePlace::Append { frame, before, last_page } => {
-                let frame_header = FrameHeader { page, last_page };
-                let (start, checksum) = format.encode_frame_header(frame_header, image, before);
-                self.file.write_at(&[&start[..], image].concat(), format.frame_offset(frame))?;
-                self.state.note_frame(frame_header, checksum);
-            }
+    /// Writes `pages` into the log. Room for the index comes first, so that its lack is found before the log has
+    /// anything.
+    fn write_pages(&mut self, pages: &[(PageNumber, &[u8])]) -> Result<(), WalError> {
+        self.index.grow_for(self.state.last_frame_with(pages.len()))?;
+        for (page, image) in pages {
+            self.write_page(*page, image)?;
         }
         Ok(())
     }
 
-    /// Makes the file ready for the next frame. That has to be durable before the frame follows, else a power loss
-    /// could leave the frame under the header of the log before, or before frames that it makes valid.
-    fn prepare_file(&mut self) -> Result<(), WalError> {
-        let Some((need, sync)) = self.state.file_need() else { return Ok(()) };
-        let is_changed = match need {
-            FileNeed::Header(header) => {
-                self.file.write_at(&header.encode().0, 0)?;
-                true
+    /// Writes `image` as `page` where it belongs, in a file that is ready for it.
+    fn write_page(&mut self, page: PageNumber, image: &[u8]) -> Result<(), WalError> {
+        let writer = self.state.writer_mut().ok_or(WalError::NoTransaction)?;
+        prepare_file(&mut self.file, writer)?;
+        let format = writer.format();
+        match writer.place_page(page, image)?.ok_or(WalError::NoTransaction)? {
+            PagePlace::Overwrite { frame } => self.file.write_at(image, format.image_offset(frame))?,
+            PagePlace::Append { frame, header } => {
+                self.file.write_at(&[&header[..], image].concat(), format.frame_offset(frame))?;
             }
-            FileNeed::CutBehind { end, is_unread } => self.cut_behind(end, is_unread)?,
-        };
-        if is_changed && sync.keeps_order() {
-            self.file.sync()?;
         }
-        self.state.note_file_ready();
+        writer.note_done();
         Ok(())
     }
 
-    /// Cuts the file behind the frame `end` where a frame of this log stands there, or whatever does where that
-    /// `is_unread`. Gives whether it did.
-    fn cut_behind(&mut self, end: u32, is_unread: bool) -> Result<bool, WalError> {
-        let Some(format) = self.state.format() else { return Ok(false) };
-        let mut start = [0; FRAME_HEADER_LENGTH];
-        let length = self.file.read_at(&mut start, format.log_length(end))?;
-        let is_cut = if is_unread { length > 0 } else { format.is_own_frame(&start[..length]) };
-        if is_cut {
-            self.file.truncate(format.log_length(end))?;
-        }
-        Ok(is_cut)
-    }
-
-    /// Writes the headers again that do not fit yet, each with the checksum over its page as the file has it, so that
-    /// the frames of the transaction commit with `last_page` (`walRewriteChecksums` of `wal.c`).
-    fn seal(&mut self, last_page: PageNumber) -> Result<(), WalError> {
-        let plan = self.state.plan_seal(last_page);
-        let Some((format, plan)) = self.state.format().zip(plan) else { return Ok(()) };
-        let mut before = [0; CHECKSUM_LENGTH];
-        self.file.read_written(&mut before, format.checksum_offset(plan.before))?;
-        let mut checksum = Checksum::from_words(ByteOrder::Big.words(&before, 0));
+    /// Runs the steps of the commit behind its last page, until the log has it whole. Each header that is written again
+    /// gets the checksum over its page as the file has that.
+    fn finish_log(&mut self) -> Result<(), WalError> {
+        let writer = self.state.writer_mut().ok_or(WalError::NoTransaction)?;
+        let format = writer.format();
         let mut image = vec![0; format.geometry.page_size()];
-        for (frame, frame_header) in plan.frames {
-            self.file.read_written(&mut image, format.image_offset(frame))?;
-            let (start, next) = format.encode_frame_header(frame_header, &image, checksum);
-            self.file.write_at(&start, format.frame_offset(frame))?;
-            checksum = next;
+        loop {
+            match writer.next_step().ok_or(WalError::NoTransaction)? {
+                CommitStep::Seal { frame } => {
+                    self.file.read_written(&mut image, format.image_offset(frame))?;
+                    let header = writer.seal_frame(&image).ok_or(WalError::NoTransaction)?;
+                    self.file.write_at(&header, format.frame_offset(frame))?;
+                }
+                CommitStep::Sync => self.file.sync()?,
+                CommitStep::Publish => return Ok(()),
+            }
+            writer.note_done();
         }
-        self.state.note_seal(checksum);
-        Ok(())
     }
+}
+
+/// Makes `file` ready for the next frame of `writer`.
+fn prepare_file(file: &mut LogFile, writer: &mut LogWriter) -> Result<(), VfsError> {
+    let Some(offset) = writer.unready_offset() else { return Ok(()) };
+    let mut found = [0; FRAME_HEADER_LENGTH];
+    let length = file.read_at(&mut found, offset)?;
+    run_steps(file, &writer.file_steps(&found[..length]))?;
+    writer.note_file_ready();
+    Ok(())
+}
+
+fn run_steps(file: &mut LogFile, steps: &[FileStep]) -> Result<(), VfsError> {
+    for step in steps {
+        match step {
+            FileStep::Start(header) => file.write_at(header, 0)?,
+            FileStep::Cut(length) => file.truncate(*length)?,
+            FileStep::Sync => file.sync()?,
+        }
+    }
+    Ok(())
 }
