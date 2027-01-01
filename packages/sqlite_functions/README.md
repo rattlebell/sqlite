@@ -7,7 +7,8 @@ a call means and builds the program that calls it.
 
 ## What is proven
 
-`bell check` proves what the contracts in `src/` state in the words of `specs/`.
+`bell check` proves what the contracts in `src/` state in the words of `specs/`. `lemmas/Laws.antt` holds the laws for
+the proofs of a caller, who imports them from `Rattle.rattlebell__sqlite_functions.specs.Lemmas.Laws`.
 
 ### The calendar
 
@@ -26,13 +27,13 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 
 ### Quoted texts
 
-- **No content leaves its quotes.** `quoted_name` and `quoted_text` give exactly the text up to its first NUL between two
-  quotes, with each quote in it written twice. Where the bytes are no UTF-8, the replacement character stands for the
-  damage, and no quote is lost to it. By the law `quoted_text_reads_back` a statement reads UTF-8 back as it was, and the
-  quotes end where the result ends, whatever stands behind it but one more quote. `shown_reads_back` says so of a
-  damaged text with what is shown of it.
-- **In a format.** `%s`, `%q`, `%Q`, and `%w` put exactly what the precision leaves of a text into their field, quoted as
-  the letter and `#` ask for it: with each quote twice, and for `unistr` with each control character as `\u` and four
+- **No content leaves its quotes.** `quoted_name` and `quoted_text` give exactly the text up to its first NUL between
+  two quotes, with each quote in it written twice. Where the bytes are no UTF-8, the replacement character stands for
+  the damage, and no quote is lost to it. By the law `quoted_text_reads_back` a statement reads UTF-8 back as it was,
+  and the quotes end where the result ends, whatever stands behind it but one more quote. `shown_reads_back` says so of
+  a damaged text with what is shown of it.
+- **In a format.** `%s`, `%q`, `%Q`, and `%w` put exactly what the precision leaves of a text into their field, quoted
+  as the letter and `#` ask for it: with each quote twice, and for `unistr` with each control character as `\u` and four
   digits and each backslash twice. The word for NULL stands there without quotes.
 
 ### The limit
@@ -45,9 +46,6 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 - **A value that is given back.** `text_value` and `blob_value` give exactly their bytes as a value, a text in the
   encoding of the database, and fail for exactly those that are longer than the limit, which binds a text in UTF-8 too.
   `require_length` fails for exactly the lengths above the limit.
-
-`lemmas/Laws.antt` holds the laws for the proofs of a caller, who imports them from
-`Rattle.rattlebell__sqlite_functions.specs.Lemmas.Laws`.
 
 ### Not proven yet
 
