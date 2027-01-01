@@ -36,6 +36,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
 
 ### Fixes
 
+- find by an index every text that fits a LIKE or GLOB pattern (#183)
+  - A search by the beginning of a pattern could miss rows in four rare cases, such as a pattern with bytes that are no
+    UTF-8. SQLite 3.55.0 has three of these faults too, so its rows can differ there.
 - keep a transaction from a commit while a foreign key is violated (#127)
   - A statement that was undone could commit the transaction although another one had left a violation that waits for the
     commit. And a rollback could forget the violation that a running statement had counted, which then ended well.

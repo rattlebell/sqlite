@@ -14,6 +14,7 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 ### Features
 
+- prove that the range of a LIKE or GLOB pattern loses no text (#183)
 - put queries behind FROM into the one around them and drop orders nobody sees (#113)
   - A query behind FROM, a view, or a common table is planned as a part of the query around it wherever SQLite does so,
     each query of a UNION ALL too. So a condition on a view searches the indexes of its tables, and MATCH finds the rows
@@ -39,6 +40,12 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 ### Fixes
 
+- find by an index every text that fits a LIKE or GLOB pattern (#183)
+  - A search of an index by the beginning of a pattern could miss rows in four rare cases: behind an ESCAPE that is a
+    single byte past ASCII, by a pattern with bytes that are no UTF-8, by a GLOB in a database of UTF-16BE whose
+    beginning ends in several U+007F behind a character from U+E000 on, and over a column of numbers where the
+    beginning ends at an escape and the range at a whole number. The first two could give a row that does not fit too.
+  - SQLite 3.55.0 has all but the first of these faults, so its rows can differ there.
 - judge damaged records as SQLite does in the checks of a database (#111)
   - `PRAGMA integrity_check` and `foreign_key_check` take a column of the reserved types 10 and 11 for NULL, and a
     record whose header states a length of 0 for one without columns. Both were errors.
