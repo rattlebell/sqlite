@@ -41,11 +41,36 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 - **How a format is read.** Any bytes are read as a directive without a panic. The flags, the width, and the precision
   of a directive are exactly those that stand there, and it ends behind the one letter that follows them and an `l` or
   `ll`. So each directive takes at least one byte. A width or a precision is the number that its digits write, of which
-  SQLite keeps 31 bits, or `*`, for which the value of an argument stands: one below zero is its magnitude, for a width
-  with `-`, and the smallest number of 32 bits counts as none.
+  SQLite keeps 31 bits, or `*`, for which the lowest 32 bits of an argument stand: a number below zero is its
+  magnitude, for a width with `-`, and the smallest number of 32 bits counts as none.
 - **How an integer is written.** `%d`, `%i`, and `%u` put exactly the decimal digits of an integer into their field,
   those of the smallest one too. The sign, the zeros up to the precision or the width, the commas, and the spaces
   around them stand where the flags ask for them. An integer without a width that is refused leaves the text as it was.
+
+### Arguments
+
+- **How an argument is read.** `argument` gives the value at its index. `utf8_text_of` gives the bytes of a text and of
+  a blob, which are in the encoding of the database, as a text in UTF-8, and none for NULL. `c_text_of` and
+  `c_text_argument` give the same up to the first NUL.
+
+### Patterns
+
+`specs/Pattern.antt` says by a plain recursion which texts a pattern takes: what stands for any text takes each start of
+what is left, and every other element takes one character. A set is its ranges and its negation.
+
+- **What matches.** `matches` answers true exactly where the elements of the pattern take the whole text, for every
+  pattern and every text, damaged ones too. It goes back to the last wildcard for any text alone, and the proof says
+  that this is enough. It ends for all of them without a panic. A set that no bracket closes and an escape character at
+  the end match nothing.
+- **What `like` and `glob` give.** Whether the text matches the pattern, both up to their first NUL, and NULL where the
+  pattern, the text, or the character of `ESCAPE` is NULL. They fail exactly where the pattern is longer than its limit,
+  or where an `ESCAPE` that is not NULL is not exactly one character.
+
+### Sums of integers
+
+- **No sum wraps in silence.** `ExactSum::add_integer` gives the exact sum while it is an integer of 64 bits, and marks
+  it as overflowed where it is none, which no further integer takes back. By the law `whole_is_exact` a sum from 0 on
+  that is not marked is that of all its integers. `sum` fails for a marked one.
 
 ### The limit
 
@@ -65,9 +90,14 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 - Which conversion a letter of a format gives, and which argument a directive takes.
 - What `%j`, `%J`, `%c`, `%r`, `%o`, `%x`, `%X`, `%p`, and the conversions of a real write. The limit binds them too.
 - That `unistr` reads back what is written for it.
+- What text a number is, and so how long one is as a pattern.
+- Whether a sum that overflowed is back in the range of an integer once a window takes an integer out of it, which is an
+  estimate in reals as in SQLite. That its 64 bits are the right ones is proven. Nothing is said of a sum with reals,
+  nor that `sum` takes in each row of its group.
 - Which error a refusal is, since `CallError` of `sqlite_vm` states no contract.
-- That nothing panics. Every public function can panic as far as the proofs know, also those of the calendar, so a
-  `#[total]` caller cannot call one.
+- That nothing panics. Every function that the package exports can panic as far as the proofs know, and so can those of
+  the calendar, so a `#[total]` caller cannot call one. Of what is listed above, `matches`, `ExactSum::add_integer`, and
+  `ExactSum::subtract_integer` are total: they end for every input without a panic.
 
 No proof says that `specs/` says what the calendar or SQLite is, which a reader has to compare.
 
