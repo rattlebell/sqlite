@@ -73,6 +73,10 @@ first fault of any other lies, in the order in which `jsonbValidityCheck` of SQL
   one value all the same, whose arrays and objects nest as deep at most, and whose labels are texts with a value each.
 - **Every text comes to an end.** The parser never panics. It tells a fault only where a text is no such JSON, and its
   place is one of the text, or the end of it.
+- **What it makes of JSON passes the check.** By the law `json_has_no_fault` the check finds no fault in the JSONB of a
+  text of JSON. The law needs that JSONB to be shorter than 4 GiB, since a longer payload does not read back, and at
+  most 1000 levels in it. The parser takes one more: where 1000 arrays and objects stand in one another, a number in the
+  innermost is on level 1001, which the check refuses as `jsonbValidityCheck` does.
 - **What the package wrote reads back.** A text that it wrote itself is not checked again: where that is such JSON, its
   JSONB is the bytes of the value it stands for.
 - **The grammar departs from RFC 8259 where SQLite does.** A text in quotes may hold any bytes from 0x80 on, whether
@@ -87,10 +91,10 @@ first fault of any other lies, in the order in which `jsonbValidityCheck` of SQL
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
 - Which texts are JSON5, and which value one stands for. So a text could be refused that is JSON5, or read as another
   value. Of a fault only the bounds of its place are proven, and not that SQLite tells the same place.
+- For which texts of JSON5 the check finds no fault in their JSONB. It finds one in that of the text with U+99999 named
+  above, and that there is no other such text is not proven.
 - Which JSONB `parse_written` of `src/parse.rt` gives for a text that is no such JSON, as the package writes one from a
   damaged blob. Only that it ends on every text and never panics is proven.
-- That the check finds no fault in the JSONB of a text of JSON. Where a payload in it has 4 GiB or more, it does not
-  read back.
 - Anything of the functions outside of these six files, which have no contract.
 
 No proof says that `specs/` says what the format of JSONB, RFC 8259, JSON5, and the functions of SQLite say, which a
