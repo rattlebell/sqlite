@@ -1,0 +1,420 @@
+#![dialect(Rust)]
+
+//! What the rows of a schema table define, as far as they were read. The lists name each other by places, and no row,
+//! however damaged, makes a place that is not there.
+
+use std::lang::rust::native::{BTreeMap, BTreeSet, Eq, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::PageNumber;
+use rattlebell__sqlite_syntax::Text;
+
+use crate::definition::index::Index;
+use crate::definition::keyed_list::KeyedList;
+use crate::definition::named_list::NamedList;
+use crate::definition::names::NameKey;
+use crate::definition::table::{Relation, RelationKind, Table};
+use crate::definition::trigger::Trigger;
+use crate::place::taken_at;
+
+/// The place of a table.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct TablePlace(usize);
+
+/// The place of an index.
+#[derive(Clone, Copy)]
+pub(super) struct IndexPlace(usize);
+
+/// The tables, the views, the indexes, and the triggers so far. Each name is found without a look at the others.
+pub(super) struct StoredObjects {
+    /// The schema table first, then in the order of their rows.
+    relations: KeyedList<NameKey, StoredRelation>,
+    tables: Vec<StoredTable>,
+    /// Those of constraints beside those of CREATE INDEX.
+    indexes: KeyedList<NameKey, StoredIndex>,
+    triggers: Vec<Arc<Trigger>>,
+    /// The names of those whose table is in this database. A temporary trigger that lost its table in another one
+    /// leaves its name to the next, so its name is not here.
+    trigger_names: BTreeSet<NameKey>,
+    /// How many indexes of the table at a place are at a root. In a damaged file that can be more than one, and the
+    /// root of the others stays taken when one of them gets another.
+    roots: BTreeMap<(usize, PageNumber), usize>,
+
+    ghost relations_hold: { specs.stored_objects.RelationsHold (length tables) relations.values },
+    ghost indexes_hold: { specs.stored_objects.IndexesHold (length tables) indexes.values },
+    ghost tables_hold: { specs.stored_objects.TablesHold (length indexes.values) tables },
+    ghost roots_hold: { specs.stored_objects.RootsHold indexes.values roots },
+}
+
+struct StoredRelation {
+    body: RelationBody,
+    /// Whether a module keeps something in it, as far as SQLite knows while it reads. No virtual table is connected by
+    /// then, so one before a table or a view counts by the last underscore of the name alone, and one behind a table by
+    /// any.
+    is_shadow: bool,
+}
+
+enum RelationBody {
+    Table(TablePlace),
+    /// A view or a virtual table.
+    Other(Relation),
+}
+
+struct StoredTable {
+    /// The table with the indexes of its constraints, which do not have the roots of their rows yet.
+    table: Table,
+    /// The places of the indexes of its constraints, in the order of `Table::indexes`.
+    constraint_indexes: Vec<usize>,
+    /// The places of its other indexes, in the order of their rows.
+    statement_indexes: Vec<usize>,
+}
+
+struct StoredIndex {
+    /// The index with the root of its row, as soon as that was read.
+    index: Arc<Index>,
+    table: TablePlace,
+}
+
+/// A table, a view, or a virtual table that has a name.
+pub(super) struct FoundRelation<'o> {
+    pub(super) body: FoundBody<'o>,
+    /// Whether a module keeps something in it.
+    pub(super) is_shadow: bool,
+}
+
+pub(super) enum FoundBody<'o> {
+    Table(TablePlace, &'o Table),
+    /// A view or a virtual table.
+    Other(&'o Relation),
+}
+
+/// An index that has a name.
+pub(super) struct FoundIndex<'o> {
+    pub(super) place: IndexPlace,
+    /// It with the root of its row, as soon as that was read.
+    pub(super) index: &'o Index,
+    pub(super) table_place: TablePlace,
+    pub(super) table: &'o Table,
+}
+
+impl FoundRelation<'_> {
+    pub(super) fn kind(&self) -> RelationKind {
+        match &self.body {
+            FoundBody::Table(..) => RelationKind::Table,
+            FoundBody::Other(relation) => relation.kind(),
+        }
+    }
+}
+
+impl StoredObjects {
+    /// Those of a schema that has nothing but its schema table, which answers to each of `names` too.
+    pub(super) fn new(names: Vec<NameKey>, schema_table: Relation) -> StoredObjects
+        ensures { specs.stored_objects.IsNew names schema_table result }
+    {
+        let mut objects = StoredObjects {
+            relations: KeyedList::new(),
+            tables: Vec::new(),
+            indexes: KeyedList::new(),
+            triggers: Vec::new(),
+            trigger_names: BTreeSet::new(),
+            roots: BTreeMap::new(),
+        };
+        match schema_table {
+            Relation::Table(table) => objects.add_table(Arc::unwrap_or_clone(table), false),
+            other => objects.add_relation(other, false),
+        }
+        for name in names {
+            objects.relations.add_key(name, 0);
+        }
+        objects
+    }
+
+    /// How many objects there are, the schema table among them.
+    pub(super) fn count(&self) -> usize
+        ensures {
+            let objects = self.now in
+            result
+            ≡ min (length objects.relations.values + length objects.indexes.values + length objects.triggers)
+                (2 ^ usize_bits - 1)
+        }
+    {
+        self.relations.len().saturating_add(self.indexes.len()).saturating_add(self.triggers.len())
+    }
+
+    pub(super) fn find_relation(&self, name: &Text) -> Option<FoundRelation<'_>>
+        ensures { specs.stored_objects.FindsRelation name.now.bytes self.now result }
+    {
+        let (_, relation) = self.relations.find(&NameKey::new(name))?;
+        let body = match &relation.body {
+            RelationBody::Table(place) => FoundBody::Table(*place, &at(&self.tables, place.0).table),
+            RelationBody::Other(relation) => FoundBody::Other(relation),
+        };
+        Some(FoundRelation { body, is_shadow: relation.is_shadow })
+    }
+
+    pub(super) fn has_index(&self, name: &Text) -> bool
+        ensures {
+            result
+            ≡ specs.btree.is_some (specs.stored_objects.place_of name.now.bytes self.now.indexes.places)
+        }
+    {
+        self.indexes.place_of(&NameKey::new(name)).is_some()
+    }
+
+    pub(super) fn find_index(&self, name: &Text) -> Option<FoundIndex<'_>>
+        ensures { specs.stored_objects.FindsIndex name.now.bytes self.now result }
+    {
+        let (place, stored) = self.indexes.find(&NameKey::new(name))?;
+        let table = &at(&self.tables, stored.table.0).table;
+        Some(FoundIndex { place: IndexPlace(place), index: &stored.index, table_place: stored.table, table })
+    }
+
+    /// Whether a trigger of a table in this database has a name.
+    pub(super) fn has_trigger(&self, name: &Text) -> bool
+        ensures { result ≡ specs.stored_objects.has_trigger name.now.bytes self.now }
+    {
+        self.trigger_names.contains(&NameKey::new(name))
+    }
+
+    /// Whether an index of a table is at this root. No two of them may share a tree.
+    /// `sqlite3IndexHasDuplicateRootPage` in `prepare.c`.
+    pub(super) fn has_index_at(&self, table: TablePlace, root: PageNumber) -> bool
+        ensures { (result ≡ true) ↔ specs.stored_objects.HasIndexAt table.field-0 root self.now }
+    {
+        self.roots.contains_key(&(table.0, root))
+    }
+
+    /// Takes a table with the indexes of its constraints, in the order they were made.
+    pub(super) fn add_table(&mut self, table: Table, is_shadow: bool)
+        ensures { specs.stored_objects.AddsTable table is_shadow self.old self.new }
+    {
+        let place = TablePlace(self.tables.len());
+        let key = NameKey::new(&table.name);
+        let indexes = constraint_indexes(&table);
+        // It is there before its indexes, which name it.
+        self.tables.push(StoredTable { table, constraint_indexes: Vec::new(), statement_indexes: Vec::new() });
+        let places = self.push_indexes(indexes, place);
+        at_mut(&mut self.tables, place.0).constraint_indexes = places;
+        self.relations.push(key, StoredRelation { body: RelationBody::Table(place), is_shadow });
+    }
+
+    /// Takes a view or a virtual table.
+    pub(super) fn add_relation(&mut self, relation: Relation, is_shadow: bool)
+        ensures { specs.stored_objects.AddsRelation relation is_shadow self.old self.new }
+    {
+        let key = NameKey::new(relation.name());
+        self.relations.push(key, StoredRelation { body: RelationBody::Other(relation), is_shadow });
+    }
+
+    /// Takes a trigger. `is_named` is false for one whose table is in another database, so that the next can have its
+    /// name.
+    pub(super) fn add_trigger(&mut self, trigger: Trigger, is_named: bool)
+        ensures { specs.stored_objects.AddsTrigger trigger is_named self.old self.new }
+    {
+        if is_named {
+            self.trigger_names.insert(NameKey::new(&trigger.name));
+        }
+        self.triggers.push(Arc::new(trigger));
+    }
+
+    /// Takes an index of CREATE INDEX.
+    pub(super) fn add_index(&mut self, index: Index, table: TablePlace)
+        requires { table.field-0 < length self.old.tables }
+        ensures adds { specs.stored_objects.AddsIndex index table self.old self.new }
+        ensures apart { specs.stored_objects.KeepsApart table.field-0 index.root self.old self.new }
+    {
+        let place = self.push_index(Arc::new(index), table);
+        at_mut(&mut self.tables, table.0).statement_indexes.push(place);
+    }
+
+    /// Gives an index another root.
+    pub(super) fn move_index(&mut self, index: IndexPlace, root: Option<PageNumber>)
+        requires { index.field-0 < length self.old.indexes.values }
+        ensures moves { specs.stored_objects.MovesIndex index root self.old self.new }
+        ensures apart {
+            (stored : _) → specs.slice.HasAt self.old.indexes.values index.field-0 stored
+            → specs.stored_objects.KeepsApart stored.table.field-0 root self.old self.new
+        }
+    {
+        let Some(stored) = self.indexes.get_mut(index.0) else {
+            return;
+        };
+        let table = stored.table.0;
+        let old_root = stored.index.root;
+        Arc::make_mut(&mut stored.index).root = root;
+        if let Some(old_root) = old_root {
+            count_down(&mut self.roots, table, old_root);
+        }
+        if let Some(root) = root {
+            count_up(&mut self.roots, table, root);
+        }
+    }
+
+    /// Marks each table whose name begins with `start` and passes the test as one in which a module keeps something.
+    pub(super) fn mark_shadows<F: Fn(&Text) -> bool>(&mut self, start: &NameKey, is_shadow: F)
+        ensures {
+            (test : _ → Bool)
+            → ((name : specs.stored_objects.RefName) (result : Bool) → F-Fn.post is_shadow name result
+              → result ≡ test name.now)
+            → specs.stored_objects.MarksShadows test self.old self.new
+        }
+    {
+        // The names that begin alike stand one behind the other, so no other one is looked at.
+        for place in self.relations.places_from(start, |name| name.begins_with(start)) {
+            if let Some(relation) = self.relations.get_mut(place) {
+                if let RelationBody::Table(table) = &relation.body {
+                    if is_shadow(&at(&self.tables, table.0).table.name) {
+                        relation.is_shadow = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts the indexes with their roots into their tables, and gives all that the rows define under its names.
+    pub(super) fn finish(self) -> (NamedList<Relation>, NamedList<Arc<Index>>, NamedList<Arc<Trigger>>)
+        ensures {
+            specs.stored_objects.Finishes self (specs.named_list.pairs_of result.0)
+              (specs.named_list.pairs_of result.1) (specs.named_list.pairs_of result.2)
+        }
+    {
+        let indexes: Vec<Arc<Index>> = self.indexes.into_values().into_iter().map(|stored| stored.index).collect();
+        let mut tables = Vec::with_capacity(self.tables.len());
+        for stored in self.tables {
+            tables.push(Arc::new(stored.with_indexes(&indexes)));
+        }
+        let mut relations = Vec::new();
+        for relation in self.relations.into_values() {
+            let relation = match relation.body {
+                RelationBody::Table(place) => Relation::Table(at(&tables, place.0).clone()),
+                RelationBody::Other(relation) => relation,
+            };
+            relations.push((NameKey::new(relation.name()), relation));
+        }
+        let indexes = indexes.into_iter().map(|index| (NameKey::new(&index.name), index)).collect();
+        let triggers = self.triggers.into_iter().map(|trigger| (NameKey::new(&trigger.name), trigger)).collect();
+        (NamedList::from_named(relations), NamedList::from_named(indexes), NamedList::from_named(triggers))
+    }
+
+    /// Takes an index of any origin under its name, and gives its place.
+    fn push_index(&mut self, index: Arc<Index>, table: TablePlace) -> usize
+        requires { table.field-0 < length self.old.tables }
+        ensures {
+            (result ≡ length self.old.indexes.values)
+            × specs.stored_objects.AddsIndexes (specs.stored_objects.of_table table [ index ]) self.old.indexes
+              self.new.indexes
+            × (self.new.tables ≡ self.old.tables) × (self.new.relations ≡ self.old.relations)
+            × specs.stored_objects.KeepsTriggers self.old self.new
+        }
+    {
+        let key = NameKey::new(&index.name);
+        let root = index.root;
+        let place = self.indexes.push(key, StoredIndex { index, table });
+        if let Some(root) = root {
+            count_up(&mut self.roots, table.0, root);
+        }
+        place
+    }
+
+    /// Takes indexes of a table, each with its position in the definition, and gives their places in the order of the
+    /// positions.
+    fn push_indexes(&mut self, indexes: Vec<(usize, Arc<Index>)>, table: TablePlace) -> Vec<usize>
+        requires { table.field-0 < length self.old.tables }
+        ensures {
+            specs.stored_objects.AddsIndexes
+              (specs.stored_objects.of_table table (specs.stored_objects.seconds indexes)) self.old.indexes
+              self.new.indexes
+            × specs.stored_objects.IsByPosition (length self.old.indexes.values)
+              (specs.stored_objects.firsts indexes) result
+            × (self.new.tables ≡ self.old.tables) × (self.new.relations ≡ self.old.relations)
+            × specs.stored_objects.KeepsTriggers self.old self.new
+        }
+    {
+        let mut pairs = Vec::with_capacity(indexes.len());
+        for (position, index) in indexes {
+            pairs.push((position, self.push_index(index, table)));
+        }
+        pairs.sort_by(|one, other| Ord::cmp(&one.0, &other.0));
+        pairs.into_iter().map(|(_, place)| place).collect()
+    }
+}
+
+/// The indexes of the constraints of a table in the order they were made, each with its position in the definition.
+fn constraint_indexes(table: &Table) -> Vec<(usize, Arc<Index>)>
+    ensures {
+        specs.sort.Permᴰ (specs.table.constraint_places table.now.indexes) (specs.stored_objects.firsts result)
+        × specs.place.IsAt table.now.indexes (specs.stored_objects.firsts result) (specs.stored_objects.seconds result)
+    }
+{
+    let order = table.constraint_index_order();
+    let indexes = taken_at(&table.indexes, &order);
+    order.into_iter().zip(indexes).collect()
+}
+
+/// Counts one index more of a table at a root.
+fn count_up(roots: &mut BTreeMap<(usize, PageNumber), usize>, table: usize, root: PageNumber)
+    ensures {
+        (numbers : ℕ → ℕ → ℕ) → specs.stored_objects.Counts numbers roots.old
+        → specs.stored_objects.Counts (specs.stored_objects.with_one table root numbers) roots.new
+    }
+{
+    let key = (table, root);
+    let count = roots.get(&key).copied().unwrap_or(0);
+    roots.insert(key, count + 1);
+}
+
+/// Counts one index less of a table at a root. With the last one the root goes.
+fn count_down(roots: &mut BTreeMap<(usize, PageNumber), usize>, table: usize, root: PageNumber)
+    ensures {
+        (numbers : ℕ → ℕ → ℕ)
+        → specs.stored_objects.Counts (specs.stored_objects.with_one table root numbers) roots.old
+        → specs.stored_objects.Counts numbers roots.new
+    }
+{
+    let key = (table, root);
+    match roots.get(&key).copied() {
+        Some(count) if count > 1 => {
+            roots.insert(key, count - 1);
+        }
+        _ => {
+            roots.remove(&key);
+        }
+    }
+}
+
+/// The value at a place. Whoever asks knows that the place is there.
+#[total]
+fn at<T>(values: &[T], place: usize) -> &T
+    requires { place < length values.now }
+    ensures { specs.slice.HasAt values.now place result.now }
+{
+    &values[place]
+}
+
+/// The same, to change it.
+#[total]
+fn at_mut<T>(values: &mut [T], place: usize) -> &mut T
+    requires { place < length values.old }
+    ensures { specs.keyed_list.Lends values.old values.new place (Some result) }
+{
+    &mut values[place]
+}
+
+impl StoredTable {
+    /// The table with its indexes, of which `indexes` holds those of all tables.
+    fn with_indexes(self, indexes: &[Arc<Index>]) -> Table
+        requires {
+            specs.place.AreWithin (length indexes.now) self.constraint_indexes
+            × specs.place.AreWithin (length indexes.now) self.statement_indexes
+        }
+        ensures { result ≡ specs.stored_objects.filled indexes.now self }
+    {
+        // The newest first. None of CREATE INDEX replaces rows, so all of them go before those of the constraints.
+        let mut places = self.statement_indexes;
+        places.reverse();
+        places.extend_from_slice(&self.constraint_indexes);
+        let mut table = self.table;
+        table.indexes = taken_at(indexes, &places);
+        table
+    }
+}
