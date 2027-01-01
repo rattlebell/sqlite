@@ -1,0 +1,464 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::PageNumber;
+
+use crate::core::checksum::Checksum;
+use crate::core::fault::WalFault;
+use crate::core::log::format::{
+    FrameFormat, FrameHeader, LogHeader, LogPlace, FRAME_HEADER_LENGTH, LOG_HEADER_LENGTH,
+};
+use crate::core::log::page_frames::PageFrames;
+use crate::core::log::recovery::RecoveredLog;
+use crate::core::sync::WalSync;
+
+/// Where a page of a transaction goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePlace {
+    /// Over the page of `frame`, which the transaction wrote before. The header of that frame stays as it is, and does
+    /// not fit until the end of the commit.
+    Overwrite { frame: u32 },
+    /// Into the new frame `frame`, behind `header`. That is all zeros where the header of a frame before does not fit:
+    /// then this one gets its own at the end of the commit too, and until then no reader takes it for a frame.
+    Append { frame: u32, header: [u8; FRAME_HEADER_LENGTH] },
+}
+
+/// What is done to the file around the frames of a transaction: before the first of them, and where they are undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStep {
+    /// The file gets these bytes at its start, the header of a log that starts anew.
+    Start([u8; LOG_HEADER_LENGTH]),
+    /// The file is cut to this length, that of the log up to its last commit.
+    Cut(u64),
+    /// The step before becomes durable. Else a power loss could leave a new frame under the header of the log before, or
+    /// before frames that it makes valid, or bring back a commit that was undone.
+    Sync,
+}
+
+/// What the file needs before the first frame of a transaction.
+#[derive(Debug, Clone, Copy)]
+enum FileNeed {
+    /// This header, since the log starts anew. No frame in the file has its salts.
+    Header(LogHeader),
+    /// A cut behind the last commit, where a frame of this log stands there. A writer that crashed, one that was undone,
+    /// or a commit that failed may have left some: a transaction that writes the first of them again would make those
+    /// behind it valid, up to a commit that nobody made.
+    CutBehind {
+        /// Whether the file is cut whatever stands there, since a power loss may have taken the first of the frames and
+        /// left later ones.
+        is_unread: bool,
+        /// Whether the cut was named already. It may have gone through without being durable, and then nothing stands
+        /// there that would show it.
+        is_begun: bool,
+    },
+}
+
+/// What a commit has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitWork {
+    /// Nothing, since the transaction wrote no page.
+    Nothing,
+    /// To write its last pages.
+    Pages,
+}
+
+/// What a commit does next, once each of its pages is in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitStep {
+    /// It writes the header of `frame` again, by `LogWriter::seal_frame`.
+    Seal { frame: u32 },
+    /// It makes the log durable.
+    Sync,
+    /// It tells the index of its frames, since the log has all of them.
+    Publish,
+}
+
+/// How far a transaction that writes pages has come.
+#[derive(Debug, Clone, Copy)]
+enum WriterStage {
+    /// Its commit has not begun.
+    Open,
+    /// Its commit has begun. One that failed may have left the frame that commits in the file, so only the rollback
+    /// goes on then, and it cuts the file.
+    Committing {
+        /// The last page of the database once it is committed.
+        last_page: PageNumber,
+        /// How many pages it still gets.
+        page_count: usize,
+    },
+    /// Every header of its commit fits, and the log is durable once no step is on its way, where its level asks for that.
+    Finished {
+        /// The last page of the database once it is committed.
+        last_page: PageNumber,
+    },
+}
+
+/// What a transaction that writes pages has put into the log. It decides, and the caller reads and writes the files. A
+/// step of it is on its way until `note_done`; where the step fails, only a rollback goes on.
+pub struct LogWriter {
+    /// The format of its frames.
+    format: FrameFormat,
+    /// The last commit, behind which its own frames stand.
+    begin: u32,
+    /// Every frame of the log up to its last one. It changes none up to `begin`, which others may read.
+    frames: PageFrames,
+    /// The checksum behind `begin`, and behind each frame after that up to the first whose header does not fit: the page
+    /// behind that one was overwritten, or its header lacks the mark that commits. Those from there on are written again
+    /// before the commit counts.
+    sums: Vec<Checksum>,
+    /// What the file still needs before its first frame, or `None` once it has that.
+    need: Option<FileNeed>,
+    stage: WriterStage,
+    /// Whether a page, a header, or the sync of the commit is on its way. A frame whose write failed may hold a part of
+    /// the page, and a checksum over what the file has would make that valid.
+    is_busy: bool,
+    /// The level it writes at.
+    sync: WalSync,
+
+    ghost is_writer: { specs.writer.IsWriter «begin» «frames» «sums» «need» «stage» },
+}
+
+impl LogWriter {
+    /// One that writes behind the last commit of `log`. The file is cut whatever stands behind that where it
+    /// `is_unread`.
+    #[total]
+    pub fn behind_commit(format: FrameFormat, log: RecoveredLog, is_unread: bool, sync: WalSync) -> LogWriter
+        ensures { result ≡ specs.writer.behind_commit format log is_unread sync }
+    {
+        LogWriter::begin(format, log, FileNeed::CutBehind { is_unread, is_begun: false }, sync)
+    }
+
+    /// One that writes into a log that starts anew with `header`, under salts that no frame in the file has.
+    #[total]
+    pub fn in_new_log(header: LogHeader, sync: WalSync) -> LogWriter
+        ensures { result ≡ specs.writer.in_new_log header sync }
+    {
+        let (_, checksum) = header.encode();
+        LogWriter::begin(header.format, RecoveredLog::behind_header(checksum), FileNeed::Header(header), sync)
+    }
+
+    #[total]
+    fn begin(format: FrameFormat, log: RecoveredLog, need: FileNeed, sync: WalSync) -> LogWriter
+        ensures { result ≡ specs.writer.begun format log need sync }
+    {
+        let RecoveredLog { frames, committed, .. } = log;
+        LogWriter {
+            format,
+            begin: committed.frame,
+            frames,
+            sums: vec![committed.checksum],
+            need: Some(need),
+            stage: WriterStage::Open,
+            is_busy: false,
+            sync,
+        }
+    }
+
+    /// The format of its frames.
+    #[total]
+    pub fn format(&self) -> FrameFormat
+        ensures { result ≡ self.now.format }
+    {
+        self.format
+    }
+
+    /// Every frame of the log up to its last one.
+    #[total]
+    pub fn frames(&self) -> &PageFrames
+        ensures { result.now ≡ self.now.frames }
+    {
+        &self.frames
+    }
+
+    /// The frame that holds `page`, among the committed ones and its own.
+    #[total]
+    pub fn find_frame(&self, page: PageNumber) -> Option<u32>
+        ensures { specs.page_frames.IsNewest self.now.frames page (length self.now.frames) result }
+    {
+        self.frames.newest_frame(page, self.frames.frame_count())
+    }
+
+    /// Where the file is not ready for the next frame yet, which is right behind the last commit, or `None` once it is.
+    /// What it has there, up to the length of the header of a frame, says by `file_steps` what makes it ready.
+    #[total]
+    pub fn unready_offset(&self) -> Option<u64>
+        ensures { result ≡ specs.writer.unready_offset self.now }
+    {
+        self.need.map(|_| self.format.log_length(self.begin))
+    }
+
+    /// What makes the file ready, one after the other, where it has `found` at `unready_offset`. Once that holds a cut,
+    /// the cut comes again with its sync until `note_file_ready`.
+    #[total]
+    pub fn file_steps(&mut self, found: &[u8]) -> Vec<FileStep>
+        ensures { (result, self.new) ≡ specs.writer.file_steps found.now self.old }
+    {
+        match self.need {
+            None => Vec::new(),
+            Some(FileNeed::Header(header)) => self.in_order(FileStep::Start(header.encode().0)),
+            Some(FileNeed::CutBehind { is_unread, is_begun }) => {
+                let has_rest = if is_unread { !found.is_empty() } else { self.format.is_own_frame(found) };
+                if !is_begun && !has_rest {
+                    return Vec::new();
+                }
+                self.need = Some(FileNeed::CutBehind { is_unread, is_begun: true });
+                self.cut()
+            }
+        }
+    }
+
+    /// Notes that each of `file_steps` is done.
+    #[total]
+    pub fn note_file_ready(&mut self)
+        ensures { self.new ≡ record self.old { need = None } }
+    {
+        self.need = None;
+    }
+
+    /// Whether the file may have been cut without the sync behind it. Nothing tells whether a cut that failed went
+    /// through, and a power loss may take one back that is not durable.
+    #[total]
+    pub fn owes_sync(&self) -> bool
+        ensures { result ≡ specs.writer.owes_sync self.now }
+    {
+        matches!(self.need, Some(FileNeed::CutBehind { is_begun: true, .. }))
+    }
+
+    /// Whether it may write pages before its commit: not once that began, and not behind a write that failed.
+    #[total]
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ specs.writer.is_open self.now }
+    {
+        matches!(self.stage, WriterStage::Open) && !self.is_busy
+    }
+
+    /// Where `page` with this image goes, or `None` where the transaction writes no page: before the file is ready,
+    /// behind the last page of its commit, or behind a write that failed. A page the transaction wrote before is
+    /// overwritten, so that one that writes the same pages again and again does not grow the log (`walFrames` of
+    /// `wal.c`). A page that is refused changes nothing.
+    ///
+    /// The new frame of the last page of a commit carries the mark that commits, unless the header of a frame before it
+    /// does not fit: until that is written again, a crash could find the older image there under a valid checksum.
+    #[total]
+    pub fn place_page(&mut self, page: PageNumber, image: &[u8]) -> Result<Option<PagePlace>, WalFault>
+        ensures { specs.writer.Places self.old page image.now result self.new }
+    {
+        let Some((stage, last_page)) = self.next_page() else { return Ok(None) };
+        if image.len() != self.format.geometry.page_size() {
+            return Err(WalFault::PageSize);
+        }
+        let place = match self.find_frame(page) {
+            Some(frame) if frame > self.begin => {
+                self.sums.truncate((frame - self.begin) as usize);
+                PagePlace::Overwrite { frame }
+            }
+            _ => {
+                let is_sealed = self.is_sealed();
+                let Some(frame) = self.frames.push(page) else { return Err(WalFault::TooManyFrames) };
+                let header = if is_sealed {
+                    self.seal(FrameHeader { page, last_page }, image)
+                } else {
+                    [0; FRAME_HEADER_LENGTH]
+                };
+                PagePlace::Append { frame, header }
+            }
+        };
+        self.stage = stage;
+        self.is_busy = true;
+        Ok(Some(place))
+    }
+
+    /// Notes that the step on its way is done: the page or the header is whole in the file, or the log is durable.
+    #[total]
+    pub fn note_done(&mut self)
+        ensures { self.new ≡ record self.old { is_busy = false } }
+    {
+        self.is_busy = false;
+    }
+
+    /// Begins the commit with `page_count` pages more, of a database that ends with `last_page`, or gives `None` for one
+    /// that cannot commit: one whose commit has begun already, or whose last write failed.
+    #[total]
+    pub fn begin_commit(&mut self, page_count: usize, last_page: PageNumber) -> Option<CommitWork>
+        ensures { (result, self.new) ≡ specs.writer.committing page_count last_page self.old }
+    {
+        if !self.is_open() {
+            return None;
+        }
+        if page_count == 0 {
+            let own_count = self.frames.frame_count() - self.begin;
+            if own_count == 0 {
+                return Some(CommitWork::Nothing);
+            }
+            // The header of the last frame lacks the mark that commits.
+            self.sums.truncate(own_count as usize);
+        }
+        self.stage = WriterStage::Committing { last_page, page_count };
+        Some(CommitWork::Pages)
+    }
+
+    /// What the commit does next, or `None` where it has not all its pages or a step failed. First the headers that do
+    /// not fit are written again, from that of the first frame whose page was overwritten on, and at least the last one
+    /// where that has no mark that commits (`walRewriteChecksums` of `wal.c`). Then the log is made durable, where the
+    /// level asks for that, and only then the index tells of the commit.
+    #[total]
+    pub fn next_step(&mut self) -> Option<CommitStep>
+        ensures { (result, self.new) ≡ specs.writer.next_step self.old }
+    {
+        if self.is_busy {
+            return None;
+        }
+        match self.stage {
+            WriterStage::Committing { last_page, page_count: 0 } => {
+                if let Some(frame) = self.unsealed_frame() {
+                    return Some(CommitStep::Seal { frame });
+                }
+                self.stage = WriterStage::Finished { last_page };
+                if self.sync.covers_commits() {
+                    self.is_busy = true;
+                    return Some(CommitStep::Sync);
+                }
+                Some(CommitStep::Publish)
+            }
+            WriterStage::Finished { .. } => Some(CommitStep::Publish),
+            WriterStage::Open | WriterStage::Committing { .. } => None,
+        }
+    }
+
+    /// The bytes of the header of the frame that `CommitStep::Seal` names, whose page the file has as `image`, or `None`
+    /// where the commit has another step next. The header of the last frame carries the mark that commits.
+    #[total]
+    pub fn seal_frame(&mut self, image: &[u8]) -> Option<[u8; FRAME_HEADER_LENGTH]>
+        ensures { specs.writer.SealsNext self.old image.now result self.new }
+    {
+        let WriterStage::Committing { last_page, page_count: 0 } = self.stage else { return None };
+        if self.is_busy {
+            return None;
+        }
+        let frame = self.unsealed_frame()?;
+        let page = *self.frames.pages_behind(frame - 1).first()?;
+        let last_page = if frame == self.frames.frame_count() { Some(last_page) } else { None };
+        let header = self.seal(FrameHeader { page, last_page }, image);
+        self.is_busy = true;
+        Some(header)
+    }
+
+    /// The place behind the last frame of the commit, and the last page of its database, or `None` before
+    /// `CommitStep::Publish`.
+    #[total]
+    pub fn finished_commit(&self) -> Option<(LogPlace, PageNumber)>
+        ensures { result ≡ specs.writer.finished self.now }
+    {
+        let WriterStage::Finished { last_page } = self.stage else { return None };
+        if self.is_busy {
+            return None;
+        }
+        Some((LogPlace { frame: self.frames.frame_count(), checksum: self.last_sum() }, last_page))
+    }
+
+    /// What undoes the transaction in the file, one after the other: a cut behind the last commit once its own has
+    /// begun, since a crash could else bring that back. Before that none of its frames commits, so they can stay.
+    #[total]
+    pub fn undo_steps(&self) -> Vec<FileStep>
+        ensures { result ≡ specs.writer.undo_steps self.now }
+    {
+        match self.stage {
+            WriterStage::Open => Vec::new(),
+            WriterStage::Committing { .. } | WriterStage::Finished { .. } => self.cut(),
+        }
+    }
+
+    /// The frames of the log once its own are committed.
+    #[total]
+    pub fn commit(self) -> PageFrames
+        ensures { result ≡ self.frames }
+    {
+        self.frames
+    }
+
+    /// The frames of the log without its own.
+    #[total]
+    pub fn undo(self) -> PageFrames
+        ensures { result ≡ take self.begin self.frames }
+    {
+        let LogWriter { mut frames, begin, .. } = self;
+        frames.truncate(begin);
+        frames
+    }
+
+    /// The cut behind the last commit, and behind it the sync its level asks for.
+    #[total]
+    fn cut(&self) -> Vec<FileStep>
+        ensures { result ≡ specs.writer.cut self.now }
+    {
+        self.in_order(FileStep::Cut(self.format.log_length(self.begin)))
+    }
+
+    /// The step, and behind it the sync its level asks for.
+    #[total]
+    fn in_order(&self, step: FileStep) -> Vec<FileStep>
+        ensures { result ≡ specs.writer.in_order self.now.sync step }
+    {
+        if self.sync.keeps_order() {
+            vec![step, FileStep::Sync]
+        } else {
+            vec![step]
+        }
+    }
+
+    /// The stage behind the next page, and the mark of that one, or `None` where the transaction writes no page.
+    #[total]
+    fn next_page(&self) -> Option<(WriterStage, Option<PageNumber>)>
+        ensures { result ≡ specs.writer.next_page self.now }
+    {
+        if self.need.is_some() || self.is_busy {
+            return None;
+        }
+        match self.stage {
+            WriterStage::Open => Some((WriterStage::Open, None)),
+            WriterStage::Committing { last_page, page_count } => {
+                let page_count = page_count.checked_sub(1)?;
+                let mark = if page_count == 0 { Some(last_page) } else { None };
+                Some((WriterStage::Committing { last_page, page_count }, mark))
+            }
+            WriterStage::Finished { .. } => None,
+        }
+    }
+
+    /// Whether the header of each of its frames fits.
+    #[total]
+    fn is_sealed(&self) -> bool
+        ensures { result ≡ specs.writer.is_sealed self.now }
+    {
+        self.sums.len() > (self.frames.frame_count() - self.begin) as usize
+    }
+
+    /// The first frame whose header does not fit, or `None` where each does.
+    #[total]
+    fn unsealed_frame(&self) -> Option<u32>
+        ensures { result ≡ specs.writer.unsealed self.now }
+    {
+        if self.is_sealed() {
+            return None;
+        }
+        Some(self.begin + self.sums.len() as u32)
+    }
+
+    /// The bytes of the header that says `frame`, for the first frame whose header does not fit, with the page `image`.
+    #[total]
+    fn seal(&mut self, frame: FrameHeader, image: &[u8]) -> [u8; FRAME_HEADER_LENGTH]
+        requires { specs.writer.is_sealed self.old ≡ false }
+        ensures { specs.writer.Seals self.old frame image.now result self.new }
+    {
+        let (header, sum) = self.format.encode_frame_header(frame, image, self.last_sum());
+        self.sums.push(sum);
+        header
+    }
+
+    /// The checksum behind the last frame whose header fits.
+    #[total]
+    fn last_sum(&self) -> Checksum
+        ensures { result ≡ specs.writer.last_sums self.now }
+    {
+        self.sums[self.sums.len() - 1]
+    }
+}
