@@ -36,10 +36,11 @@ key, and on what a damaged record holds, they follow the function of SQLite that
   they are fewer than the usable bytes of the page, `PageFlags` for a kind that no page has, `CellCount`,
   `ContentStart`, or `FragmentedBytes` for a number that the page has no room for, and `MissingPage` for a right child
   of 0. A `PageHeader` states only what its page has room for: the type has no other value. `with_fields` gives exactly
-  the header of the same page with other fields, or the first of these faults, and `FreeBlock` for a first free block
-  that two bytes cannot name. `write_to` writes exactly its bytes, and panics only where the page ends before its cell
-  pointers begin. `cell_offset` finds a cell only inside of the cell content. `free_blocks` gives exactly the free
-  blocks up to the first fault, and ends for every damaged page.
+  the header of the same page with other fields, or the first of the faults `CellCount`, `ContentStart`,
+  `FragmentedBytes`, and `FreeBlock`, the last one for a first free block that two bytes cannot name. `write_to` writes
+  exactly its bytes, and panics only where the page ends before its cell pointers begin. `cell_offset` finds a cell only
+  inside of the cell content. `free_blocks` gives exactly the free blocks up to the first fault, and ends for every
+  damaged page.
 - **Cells.** `Cell::parse` gives exactly the parts of the cell in any bytes, or `CellLength` where one runs past the
   usable bytes of the page, or `MissingPage` where a page that the cell names is 0. `NewCell` gives exactly the bytes of
   a new cell and the part of the payload that its overflow chain has to hold.
