@@ -35,7 +35,7 @@ Of names, in `src/definition/names.rt` and `src/definition/named_list.rt`:
   are where these hold no NUL, and can panic only where they hold one. An owner, a dot, and a name are joined without a
   panic, whatever the two are, and the collation that counts where nothing names another one is `BINARY`.
 
-Of the databases of a connection, in `src/catalog.rt` and `src/definition/schema.rt`:
+Of the databases of a connection, in `src/catalog.rt`, `src/definition/schema.rt`, and `src/definition/table.rt`:
 
 - **The name of a table or a view** with no database before it means the one of the first schema that has the name: that
   of the temporary database, then the main one, then the attached ones in their order. Behind a database it is looked for
@@ -53,6 +53,7 @@ Of the databases of a connection, in `src/catalog.rt` and `src/definition/schema
 - **A schema** gives its database, its name, and its schema table. All three are total. Its search for a table or a
   view, and that for an index, gives the first one of the name. A new catalog has the two schemas that it was given and
   nothing attached, and `schema` gives that of a database, or none where it is not there.
+- **`Relation::name`** gives the name of the table, the view, or the virtual table that the relation is. It is total.
 
 Of common tables, in `src/binder/reach.rt`:
 
@@ -107,7 +108,6 @@ Of what the rows of a schema table define, in `src/stored/objects.rt`:
   constraints with it once.
 - **The schema at the end** holds everything that came in, once, in its order, and under its name. A table has its
   indexes of CREATE INDEX first, the newest in front, and behind them those of its constraints.
-- **`Relation::name`** is the name of the table, the view, or the virtual table that the relation is. It is total.
 
 Of types and places:
 
