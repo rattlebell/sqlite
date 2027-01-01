@@ -85,8 +85,8 @@ key, and on what a damaged record holds, they follow the function of SQLite that
   holds exactly the columns and the encoding that it is given, `columns` gives these columns, and `column_count` how
   many they are.
 - **Records that can be damaged.** `read_damaged_value` gives exactly the value of a column in any bytes, or `None`
-  where a fault stands before its end. Under the same three collations `compare_damaged_record` gives exactly the order
-  that SQLite makes of any bytes.
+  where the record ends or a fault stands before the end of that value. Under the same three collations
+  `compare_damaged_record` gives exactly the order that SQLite makes of any bytes.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
