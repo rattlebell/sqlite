@@ -59,7 +59,17 @@ key, and on what a damaged record holds, they follow the function of SQLite that
 - **The pointer map.** `map_page_for` gives exactly the map page of a page, also around the lock bytes.
   `PointerMapEntry::read` gives exactly the entry of a page in any bytes, or `PointerMapPage` for a page that has none,
   `PageLength` where the bytes are fewer than the usable ones of the map page, and `PointerMapKind` or
-  `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one.
+  `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one. By
+  `lemmas/Laws.antt`, a map page is neither the first page nor the one of the lock bytes, is its own map page, and has
+  no entry, nor has the first page. No two pages share a byte of their entries, and a write leaves the entry of every
+  other page of that map page. The page of the lock bytes has no entry where its map page would stand there and so moves
+  behind it. Elsewhere `read` and `write_to` take it as any other page, and it is for the caller not to ask for it.
+- **Sets of pages.** A `PageSet` is the set that its calls make: `new` holds no page, `insert` adds exactly the one page
+  and answers whether it is new, `contains` holds for exactly the pages that were added, and `len` is how many they are.
+  Each of them is total for every page, also one out of a damaged file. By `lemmas/Laws.antt`, the pages stand in
+  ascending order, each is a number from 1 to 2^32 - 1, and `len` grows by one exactly where the page is new. A set
+  never has more than 131072 blocks, a list of about 3 MiB, and each has no words or the 4 KiB of its 32768 pages. What
+  a `Vec` keeps in reserve comes on top, and no contract counts it.
 - **The start of a text and its quotes.** For any bytes, `until_nul` gives exactly what stands before the first NUL of a
   text, or all of it without one, `without_leading_spaces` what stands behind the white space at its start, and
   `without_start` what stands behind a given start, or `None` for a text that does not begin with it, which `begins_with`
@@ -140,10 +150,11 @@ total only under the three collations above. Each error is the one that the cont
   key has a value for each column or for each wanted value. So does the record that is written of a key, where its types
   and the length of its header are numbers of 64 bits.
 
-Not proven yet, so partial, and a `#[total]` caller cannot call them: `PageSet`, the loose `==` of `Value`, and what
-`Debug` and `Display` write. The `Default` of `NewDatabase` is total, but no contract says what it holds, and no law
-says that `compare_damaged_record` and `compare_record` agree on a whole record. Tests alone hold these. No proof says
-that `specs/` says what the document of the format or the functions of SQLite say, which a reader has to compare.
+Not proven yet, so partial, and a `#[total]` caller cannot call them: the loose `==` of `Value`, and what `Debug` and
+`Display` write. The `Default` of `NewDatabase` is total, but no contract says what it holds, and no law says that
+`compare_damaged_record` and `compare_record` agree on a whole record. Tests alone hold these. No proof says that two
+sets of pages are equal by `==` exactly where they have the same pages, nor that `specs/` says what the document of the
+format or the functions of SQLite say, which a reader has to compare.
 
 ## Example
 
