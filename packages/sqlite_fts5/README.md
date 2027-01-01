@@ -101,6 +101,22 @@ Of a page of tombstones (`core/index/tombstones.rt`), for any bytes that a file 
 - Whether it holds a row is answered by the slots from the one of its rowid on, up to the first free one. Each slot is
   looked at once at most, also where none is free.
 
+Of a page of a doclist index (`core/index/doclist/index.rt`), for any bytes that a file holds:
+
+- It is read as exactly the entries that its bytes name, with zeros behind the end, and always as at least one. Behind
+  the first one, a zero is a leaf without a rowid, and no entry names a page past the lowest number that no leaf can
+  have.
+- A reader stands on an entry at any time. A step goes to the next one in its direction, or stays and is at the end.
+
+Of the merge of the doclists of many terms (`core/index/doclist/merge.rt`), for any rows and any bytes as their lists:
+
+- It ends without a panic, and damage is its only error.
+- A row stands with exactly its bytes at the end of the doclist that grows, or begins another one where its rowid is not
+  behind the last one. Only there can it fail.
+- The lists of one row merge exactly where at least two of them begin with a place. Any others are refused as damage.
+- With `detail=none`, two doclists become the one with the rowids of both. Where those of both ascend, each comes once,
+  and the doclist reads back.
+
 Of a text with its locale (`locale.rt`):
 
 - Any bytes behind the mark are read as the locale up to the first NUL and the text behind it, or refused without one. A
@@ -117,8 +133,10 @@ Not proven, only tested:
 - Which rowid a block has, and that no two blocks have the same one.
 - Which prefix indexes a token goes into, and with which start of it.
 - That the mark of a locale belongs to its connection.
-- Which pages of the index a reader loads, how a write spreads terms and rows over leaves, and which slot of the
-  tombstones a deleted row gets.
+- Which pages of the index a reader loads, and that its walk over the levels of a doclist index ends. How a write
+  spreads terms and rows over leaves, and which slot of the tombstones a deleted row gets.
+- Which rows and places the merge of doclists with position lists gives, and that equal ones come in the order of
+  SQLite.
 - The queries, the tokenizers, the auxiliary functions, and everything that reads or writes a table.
 
 That the files of `specs/` say what SQLite does is for a reader to compare.
