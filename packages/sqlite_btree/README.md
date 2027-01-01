@@ -70,9 +70,8 @@ Of the pages that a change stands on (`pages_in_use.rt`), and of the free page t
 
 Of a walk from page to page (`loop_guard.rt`):
 
-- A walk that asks its guard before each page passes at most three times as many pages as the file has, where the pages
-  do not change during the walk, whatever page each of them names next. The guard takes no memory for the pages behind
-  the walk.
+- As long as no page changes, a walk that asks its guard before each page passes at most three times as many pages as
+  the file has, whatever page each of them names next. The guard takes no memory for the pages behind the walk.
 
 Of a part of a payload that stands in a cell and the overflow pages of its chain (`payload_part.rt`):
 
