@@ -53,6 +53,41 @@ Of the list of the pages that the frames of a log hold (`log/page_frames.rt`):
 - An appended frame gets the next number, up to the 2^32 - 1 frames a log can count, and a cut leaves the frames before
   it as they are.
 
+Of the transaction of a connection (`state.rt`):
+
+- It finds a page in the last frame with it up to the last commit that the connection knows, and behind that among its
+  own frames once it writes. One that began while the database file had the whole log finds no page in the log until it
+  writes some itself.
+- The right to write, another mark, its own commit, and the end of its writing where it wrote nothing change nothing of
+  what it sees.
+- It writes behind the last commit only where the connection knows the page of each frame up to that, and starts a log
+  anew only where that has no commit. The pages of a log with one keep their size.
+- A rollback leaves the header and the frames of the last commit, whatever the transaction wrote, and ends what it may
+  write. Where the index may tell of the commit that is undone, it gets the header of the last one back before the
+  log loses a frame.
+
+Of what such a transaction writes into the log (`writer.rt`):
+
+- Before its first frame the log gets its header, or is cut behind the last commit where a frame of this log stands, and
+  where anything does as long as the connection has made no file ready. A cut comes again with its sync until both are
+  done. Where the transaction ends before that, the next step above `WalSync::Never` makes the log durable first.
+- A page goes over the last own frame that has it, or into the frame behind the last one. So nothing it writes touches a
+  byte up to the last commit, and nobody who reads that loses a page.
+- The header of a new frame is valid, and that of the last page of a commit carries the mark that commits, unless the
+  page of a frame before it was overwritten. Then it is all zeros, which no reader takes for a frame.
+- A commit first writes the header of each frame again from the first one that does not fit to the last, each once and
+  with the mark in the last alone. Then it makes the log durable with `WalSync::Commits`, and then it tells the index.
+- Behind a page, a header that is written again, or a sync of the commit that failed there is no next step: only a
+  rollback goes on. That cuts the log to just the frames of the last commit wherever the commit had begun, and leaves
+  the file as it is where none had.
+
+Of the levels and the pauses (`sync.rt`, `retry.rt`):
+
+- A file is made durable between two steps that rest on each other at every level but `WalSync::Never`, and at each
+  commit with `WalSync::Commits` alone.
+- A begin waits before at most 100 tries. No pause is shorter than the one before or longer than 323 ms, and all of them
+  take 10,002 ms.
+
 Of the plan of a checkpoint (`checkpoint_plan.rt`):
 
 - It copies the last frame of each page behind the frames that the database file has already, up to the frame it is
@@ -114,7 +149,8 @@ Of the index beside the log, for any bytes that it holds:
   (`index/segment.rt`). A recovery writes the same for all frames of a region, from the table that the index has to the
   new one at once.
 
-None of these functions panics, and each ends.
+None of these functions panics, and each ends. The one exception is the place of a frame in the file, since frames are
+counted from 1 and there is none for 0.
 
 The contracts and the lemmas behind these claims speak of the hidden module `core`, so both may change with any
 version.
@@ -124,13 +160,16 @@ Not proven, only tested:
 - That the loop in `src/recovery.rt` gives a recovery the bytes that the claims on it assume: those at the offset it
   asks for, as many as a frame has or as are left, until the log ends. And that the commits which `core/state` hands to
   a recovery as known are still those of the file.
-- Where a frame, its page, and its checksum stand in the file for a writer, a reader, and a checkpoint, and the salts of
-  a log that starts anew (`core/log/format`).
-- That a transaction looks up to the last frame of the commit it began with and to its own frames behind that one
-  (`core/state`).
-- The header that a recovery, a commit, and a new start of the log give the index, and whether two headers tell of the
-  same commit (`core/index/header`). The marks that a recovery and a new start leave (`core/index/marks`), and the lock
-  that keeps what a transaction reads in its place (`core/index/lock`).
+- That a crash between any two steps of a commit leaves the last commit or the new one. The claims on a recovery, on a
+  power loss, and on these steps are not joined into that one yet.
+- That a writer does each step in the order that it gets them, and tells of it once it is done (`src/commit.rt`). That a
+  reader and a checkpoint read a page where its frame has it, and the salts of a log that starts anew
+  (`core/log/format`).
+- That a connection takes the header of another commit only at a begin or while it has no transaction, and one of a log
+  that starts anew only where its transaction finds no page in the log (`src/begin.rt`, `src/commit.rt`).
+- The header that a recovery and a new start of the log give the index, and whether two headers tell of the same commit
+  (`core/index/header`). The marks that a recovery and a new start leave (`core/index/marks`), and the lock that keeps
+  what a transaction reads in its place (`core/index/lock`).
 - That another program sees the writes of the index in the order that these functions give, and which frames of which
   regions a commit and a recovery hand to them (`src/shared_index.rt`). That a commit takes out what a writer left
   wherever there is something: it looks at one page number behind the committed frames for that. That what a crash left
@@ -142,11 +181,10 @@ Not proven, only tested:
   the place of its page, and that it raises the count of the copied frames only once the copies are written
   (`src/checkpoint.rt`). A commit that makes the database larger has to hold each page it adds, which is up to the
   caller: else the file keeps what it has of a page that an earlier commit cut off.
-- That above `WalSync::Never` a writer changes the log only behind the last commit that the index tells of, until the
-  database file durably has the whole log (`src/commit.rt`), and that a checkpoint syncs the log before it copies from
-  it. A commit that failed, or whose program was killed before the answer, can stand in the log and not in the index:
-  the next writer replaces it, also where it was durable.
-- The pauses and the levels (`core/retry`, `core/sync`), and everything that reads or writes a file.
+- That above `WalSync::Never` a log starts anew only once the database file durably has all of it (`src/commit.rt`), and
+  that a checkpoint syncs the log before it copies from it. A commit that failed, or whose program was killed before the
+  answer, can stand in the log and not in the index: the next writer replaces it, also where it was durable.
+- Everything that reads or writes a file.
 
 That the files of `specs/` say what the format says is for a reader to compare.
 
@@ -271,7 +309,7 @@ Every public type but `Wal` has the lawful `Eq`, `Ord`, and `Hash`.
 - **What a crash took back stays gone.** Before the first frame of a transaction the file is cut behind the last commit
   where a frame of this log stands there, and where anything does the first time a connection writes. SQLite leaves what
   is there, and a transaction that writes the same bytes as the first lost frame then makes the lost ones behind it valid
-  again.
+  again. Where the sync of that cut failed, both are done again, since a power loss may still take the cut back.
 - **`close` makes the deletion of the log durable**, unless `sync` is `Never`. SQLite does not. An old log that comes
   back after a power loss would be played over newer pages.
 - No savepoints: the caller keeps the older images and appends them again. A page a transaction wrote twice is in the
