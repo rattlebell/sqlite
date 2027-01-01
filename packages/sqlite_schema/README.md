@@ -48,8 +48,11 @@ Of the databases of a connection, in `src/catalog.rt` and `src/definition/schema
 - **`attach`** puts a schema behind the attached ones, and an earlier one of its database goes. **`detach`** takes out the
   attached schema of the database that it names, and nothing changes where there is none. Both leave the others, the main
   one, and the temporary one as they were.
-- **`replace`** and `replace_after_own_change` put a schema where the one of its database stood and leave each other one
-  as it was, and all of them where that database is not there.
+- **`replace`** and `replace_after_own_change` put a schema in each place of its database and leave each other one as
+  it was, and all of them where that database is not there.
+- **A schema** gives its database, its name, and its schema table. All three are total. Its search for a table or a
+  view, and that for an index, gives the first one of the name. A new catalog has the two schemas that it was given and
+  nothing attached, and `schema` gives that of a database, or none where it is not there.
 
 Of common tables, in `src/binder/reach.rt`:
 
@@ -72,8 +75,9 @@ Of types and places:
 
 ### Not proven yet
 
-- Every other function that the package exports is partial, so a `#[total]` caller cannot call it, and no contract says
-  what it returns. That holds for all that reads a schema, binds a statement, or plans a change.
+- What any other function that the package exports returns. That holds for all that reads a schema, binds a statement,
+  or plans a change. A `#[total]` caller can call none of them, and of those above only the ones that are said to be
+  total or to end without a panic.
 - That a search in a catalog and a change of it end, and do so without a panic. Both compare the ids of databases, and
   `sqlite_vm` proves to no other package that this ends. A schema also holds syntax trees, of which no proof knows that
   letting go of one ends. Only the search for a database by its name is proven to end without a panic.
