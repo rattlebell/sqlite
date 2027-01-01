@@ -131,9 +131,10 @@ goes by, one of `RoutineBuilder::key_order`, has a column for each of its values
 key has no more values than the order has columns.
 
 Where a text has a point, an exponent, or an integer of 2^53 or more, it is not proven how close the real comes to the
-number that stands there. Of a real it is not proven which digits it has, nor that it reads back from its text. SQLite
-does not always take the nearest real, nor the closest digits, and no document says how far off it may be. Tests alone
-hold that a real reads back, and that both are what SQLite gives.
+number that stands there, nor that two calls of `parse_real` on that text give the same one. Of a real it is not proven
+which digits it has, nor that it reads back from its text. SQLite does not always take the nearest real, nor the closest
+digits, and no document says how far off it may be. Tests alone hold that a real reads back, and that both are what
+SQLite gives.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
