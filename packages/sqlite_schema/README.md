@@ -9,7 +9,60 @@ message of SQLite, never a panic.
 **An error can hold names and text of the statement and of the schema**, exactly where the message of SQLite does, such
 as in `no such column: x`. Treat it as you treat the statement and the schema, which can hold personal data.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. But for the types of
+places, they are about functions within the package and no part of its API. `lemmas/Laws.antt` holds the law for the
+proofs of a caller, who imports it from `Rattle.rattlebell__sqlite_schema.specs.Lemmas.Laws`.
+
+Of names, in `src/definition/names.rt` and `src/definition/named_list.rt`:
+
+- **Two names are the same** exactly where they have the same bytes but for the case of A to Z. The law `same_key` says
+  so of the keys that names are found by.
+- **A list of values** keeps them in the order they came in. A search by name gives the first one that came in under
+  that name, and none exactly where no value has it. The search for all of them gives each, in the order they came in.
+- **The search for the first value before that of another name** gives it exactly where both names have a value and the
+  first one came in earlier.
+- **The values whose name and an underscore begin a name**, as a virtual table stands to its shadow tables, are found
+  without one missing and without another one, the shortest name first. So are those whose name begins with a name and
+  an underscore, in the order of their names. That SQLite goes by the last underscore alone where it looks for the owner
+  of a shadow table is a rule of `src/protection.rt`, which is not proven.
+- None of these searches panics, whatever the name and however many values there are, and each ends.
+
+Of common tables, in `src/binder/reach.rt`:
+
+- **The search for a common table** goes through the WITHs from the inside outwards and gives the first table of the
+  name in the first WITH that has one, together with that WITH and those around it. It gives none exactly where no WITH
+  has the name. It ends and never panics.
+- **A WITH that is entered** stands in front of those that were in reach, with its number and its tables. The query of a
+  common table has in reach the WITH that the table stands in and those around it.
+
+Of types and places:
+
+- **The affinity of a declared type** is the one that the five rules of section 3.1 of
+  [Datatypes In SQLite](https://sqlite.org/datatype3.html) give, in their order and whatever the case of the letters. A
+  column without a type, or with an empty one, has BLOB, and every other column has the affinity of the text of its
+  type.
+- **The order in which ANALYZE and REINDEX go through the relations** of a schema has the place of each exactly once,
+  also where two names are the same.
+- **`new` of a type for a place**, such as `ColumnIndex`, keeps its position up to 2^32 - 1 and takes that one for every
+  greater position, and `position` gives it back. Both are total, so a `#[total]` caller can call them.
+
+### Not proven yet
+
+- Every other function that the package exports is partial, so a `#[total]` caller cannot call it, and no contract says
+  what it returns. That holds for all that reads a schema, binds a statement, or plans a change.
+- In which order the databases of a connection are searched for a name.
+- That the key a WITH keeps for each table is the one of the name of that table, since `Name::text` of `sqlite_syntax`
+  states no contract. Proven is that there is one key for each table. For the same reason no proof says that a WITH can
+  be entered without a panic.
+- Which fault a common table gets that is read inside its own query.
+- Which text a declared type has once its quotes are gone, and that reading it never panics.
+- That the order of ANALYZE and REINDEX is the one of the hash table of SQLite. No document promises it, and the tests
+  hold it against SQLite 3.55.0.
+- That ANALYZE and REINDEX visit what these places name, since they take an `impl Iterator`, which can state nothing.
+
+No proof says that `specs/` says what a name or a type means in SQLite, which a reader has to compare.
 
 ## Example
 
