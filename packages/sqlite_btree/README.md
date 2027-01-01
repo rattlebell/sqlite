@@ -5,7 +5,49 @@ database file with cursors, insert, delete, and balancing, the freelist, and aut
 maps rowids to payloads, an index is a set of records in the order of its keys, and each is named by its root page. The
 trees know no schema and no SQL. A damaged file is an `Err`, never a panic, and no error holds content of a database.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+The functions of its API are partial so far, so a `#[total]` caller cannot call them yet.
+
+## What is proven
+
+`bell check` proves these claims in the words of `specs/`. They are of what `src/core/` decides about neighbouring pages
+below one parent, whose cells are spread over new pages after a change. Of which cells go to which page
+(`distribution.rt`), for cells of any sizes:
+
+- Each cell goes to one page or into the parent, and all stay in their order. Between two pages one cell goes up, and
+  between the leaves of a table none does.
+- The cells of each page fit on it with their pointers. Only a page that stands alone can be empty, where there are no
+  cells.
+- No other way to spread the cells needs fewer pages.
+- With ascending inserts each page but the last has no room for the cell behind its own, or the page behind it holds one
+  cell alone.
+- `TreeFault::FreeBytes` comes back only where a cell is larger than the room of a page, or where there is no way to
+  spread the cells.
+
+Of the cells of a page in memory (`page_cells.rt`):
+
+- A cell that is read has the bytes of the page that it states, and lies inside that page for any bytes. Else the answer
+  is an error.
+- The cells fit on a page exactly where they take no more with their pointers than it has behind its header.
+- Where new cells divide the pages below a parent, they stand in the place of the old ones, and the cell behind them, or
+  the right child, names the last new page. Everything else in the parent stays as it was.
+
+Of the pages that are spread anew (`sibling_cells.rt`):
+
+- They stand beside at most two cells of the parent, or one with ascending inserts, and the child that changed is one of
+  them.
+- The new pages and the cells between them hold the entries that the old ones held, in the same order, and above the
+  leaves with the same pages below them. Only the bytes that fill a key of an index up to 4 bytes can differ once it
+  was in the parent.
+- Above the leaves of a table the cell behind a page names that page with the rowid of its last row. Elsewhere it is the
+  entry behind the page, and the page below that entry is the last one below the page.
+- A page of another kind than its neighbours is `TreeFault::WrongKind`. A cell between two pages that is no cell of an
+  interior page is `TreeFault::Format`, except between the leaves of a table, where nothing reads it.
+
+Each of these functions ends, and none panics but `replace_dividers`, and that one only where its caller names cells that
+the parent does not have.
+
+Not proven, only tested: that the pages are as evenly full as in SQLite, and everything that reads or writes a page,
+such as its edits, the cursors, the freelist, a vacuum, and the integrity check.
 
 ## Example
 
