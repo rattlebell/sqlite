@@ -47,6 +47,25 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
   those of the smallest one too. The sign, the zeros up to the precision or the width, the commas, and the spaces
   around them stand where the flags ask for them. An integer without a width that is refused leaves the text as it was.
 
+### Patterns
+
+`specs/Pattern.antt` says by a plain recursion which texts a pattern takes: what stands for any text takes each start of
+what is left, and every other element takes one character. A set is its ranges and its negation.
+
+- **What matches.** `matches` answers true exactly where the elements of the pattern take the whole text, for every
+  pattern and every text, damaged ones too. It goes back to the last wildcard for any text alone, and the proof says that
+  this is enough. It ends for all of them without a panic. A set that no bracket closes and an escape character at the
+  end match nothing.
+- **What `like` and `glob` give.** Whether the text matches the pattern, both up to their first NUL, and NULL where one
+  of them is NULL. They fail exactly where the pattern is longer than its limit, or where `ESCAPE` names something else
+  than one character.
+
+### Sums of integers
+
+- **No sum wraps in silence.** `ExactSum::add_integer` gives the exact sum while it is an integer of 64 bits, and marks
+  it as overflowed where it is none, which no further integer takes back. By the law `whole_is_exact` a sum from 0 on
+  that is not marked is that of all its integers. `sum` fails for a marked one.
+
 ### The limit
 
 - **A text that is written.** What `format`, `quote`, and `strftime` write stays below the size of the allocation that
@@ -65,6 +84,10 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 - Which conversion a letter of a format gives, and which argument a directive takes.
 - What `%j`, `%J`, `%c`, `%r`, `%o`, `%x`, `%X`, `%p`, and the conversions of a real write. The limit binds them too.
 - That `unistr` reads back what is written for it.
+- What text a number is, and so how long one is as a pattern.
+- Whether a sum that overflowed is back in the range of an integer once a window takes an integer out of it, which is an
+  estimate in reals as in SQLite. That its 64 bits are the right ones is proven. Nothing is said of a sum with reals, nor
+  that `sum` takes in each row of its group.
 - Which error a refusal is, since `CallError` of `sqlite_vm` states no contract.
 - That nothing panics. Every public function can panic as far as the proofs know, also those of the calendar, so a
   `#[total]` caller cannot call one.
