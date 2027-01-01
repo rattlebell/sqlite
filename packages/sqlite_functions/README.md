@@ -41,8 +41,8 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 - **How a format is read.** Any bytes are read as a directive without a panic. The flags, the width, and the precision
   of a directive are exactly those that stand there, and it ends behind the one letter that follows them and an `l` or
   `ll`. So each directive takes at least one byte. A width or a precision is the number that its digits write, of which
-  SQLite keeps 31 bits, or `*`, for which the value of an argument stands: one below zero is its magnitude, for a width
-  with `-`, and the smallest number of 32 bits counts as none.
+  SQLite keeps 31 bits, or `*`, for which the lowest 32 bits of an argument stand: a number below zero is its
+  magnitude, for a width with `-`, and the smallest number of 32 bits counts as none.
 - **How an integer is written.** `%d`, `%i`, and `%u` put exactly the decimal digits of an integer into their field,
   those of the smallest one too. The sign, the zeros up to the precision or the width, the commas, and the spaces
   around them stand where the flags ask for them. An integer without a width that is refused leaves the text as it was.
