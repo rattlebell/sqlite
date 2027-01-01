@@ -117,21 +117,23 @@ power loss can leave the same, which is `kill_is_ordered` in the laws of `sqlite
 Of a crash while a transaction writes into a log whose file is ready for it, where each step is done before the writer
 gets the next one (`lemmas/CommitCrash.antt`):
 
-- A power loss at any moment leaves the last commit before the transaction or its own, and nothing between them. That
-  holds in the middle of a write and behind a kill there too, at every level, where the commits before were durable when
-  the transaction began.
-- A kill between two steps leaves the last commit before until the frame that commits is whole in the file, and the new
-  one from then on, at every level.
+- A power loss at any moment leaves the last commit before the transaction or its own, and nothing between them, where
+  all that was written to the log before was durable when the transaction began. That holds at every level, and also in
+  the middle of a write, behind a kill there, and while a rollback cuts the log.
+- Behind a kill between two steps, a recovery finds the last commit before until the frame that commits is whole in the
+  file, and the new one from then on, at every level. A connection that still has the index goes by that in place of
+  the file, so it goes on from the commit before where the writer had not told the index of the new one.
 - With `WalSync::Commits` no power loss takes back a commit once the writer tells the index of it.
-- While a rollback cuts the log, a power loss leaves one of the two as well. Once the sync of that cut is done, no power
-  loss brings the undone one back.
-- The file is ready for the next transaction behind such a cut, as a new log, and behind a commit. So these claims hold
-  for any number of transactions, one after the other.
+- Once a rollback has cut the log and the sync of that cut is done, no power loss brings back what it undid, also where
+  a write of the transaction had failed partway.
+- The file is ready for the next transaction behind such a cut, as a new log, and behind a commit. Where the level syncs
+  that step, nothing in the log waits for a sync any more. So with `WalSync::Commits` these claims hold for any number
+  of transactions, one after the other.
 
-The first of these claims, and that on a cut without its sync, rest on an assumption about the checksums that no proof
-can give, since different bytes can have the same one: where frames behind the last commit pass theirs, up to one that
-commits, they stood there just so at one moment of the transaction. So nothing passes by chance that is torn, that is an
-image behind the header of another one, or that is an old block of the disk.
+The first of these claims rests on an assumption about the checksums that no proof can give, since different bytes can
+have the same one: where frames behind the last commit pass theirs, up to one that commits, they stood there just so at
+one moment of the transaction. So nothing passes by chance that is torn, that is an image behind the header of another
+one, or that is an old block of the disk.
 
 Of the index beside the log, for any bytes that it holds:
 
@@ -180,8 +182,10 @@ Not proven, only tested:
   asks for, as many as a frame has or as are left, until the log ends. And that the commits which `core/state` hands to
   a recovery as known are still those of the file.
 - What a crash leaves before the file is ready for a transaction: while a new log gets its header, and while the cut
-  behind the last commit has no sync. What a power loss leaves of commits that no sync made durable, as there are below
-  `WalSync::Commits`.
+  behind the last commit has no sync.
+- What a power loss leaves where something in the log still waits for a sync as a transaction begins. Below
+  `WalSync::Commits` that is each commit since the last sync. At `WalSync::Never` it is also the header of a new log and
+  the cut of a rollback, so there a commit older than the last one can come back, and one that was undone.
 - That the file is ready where the writer finds nothing to cut, since it looks at the first frame behind the last commit
   alone. That no frame of an older log has the salts of a new one.
 - That a writer does each step in the order that it gets them, and tells of it once it is done (`src/commit.rt`). That a
