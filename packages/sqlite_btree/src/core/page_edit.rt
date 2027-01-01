@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{
-    Cell, FormatError, FreeBlock, PageGeometry, PageHeader, CELL_POINTER_LENGTH, MIN_BLOCK_LENGTH,
+    Cell, FormatError, FreeBlock, PageGeometry, PageHeader, PageHeaderFields, CELL_POINTER_LENGTH, MIN_BLOCK_LENGTH,
 };
 
 use crate::core::secure_delete::SecureDelete;
@@ -28,7 +28,9 @@ pub fn free_bytes<Page>(
 }
 
 /// Puts `cell` before the cell `index` of `page` and writes the header. The caller has compared `free_bytes` with the
-/// length of the cell and of its pointer; a page without the room is an `Err`.
+/// length of the cell and of its pointer; a page without the room is an `Err`, and so is a damaged one whose header
+/// would state more cells or fragments than the page can hold. After an `Err` a part of `page` may be changed already,
+/// so the whole change has to be rolled back.
 pub fn insert_cell(
     page: &mut [u8],
     header: &mut PageHeader,
@@ -39,17 +41,19 @@ pub fn insert_cell(
     if index > header.cell_count {
         return Err(FormatError::CellIndex { index }.into());
     }
-    let offset = take_space(page, header, cell.len(), geometry)?;
+    let (offset, mut fields) = take_space(page, header, cell.len(), geometry)?;
     page[offset..offset + cell.len()].copy_from_slice(cell);
     let pointer = header.pointers_start() + index * CELL_POINTER_LENGTH;
     page.copy_within(pointer..header.pointers_end(), pointer + CELL_POINTER_LENGTH);
     header.put_cell_offset(page, index, offset);
-    header.cell_count += 1;
+    fields.cell_count += 1;
+    *header = header.with_fields(fields)?;
     header.write_to(page);
     Ok(())
 }
 
-/// Takes the cell `index` out of `page` and writes the header.
+/// Takes the cell `index` out of `page` and writes the header. A damaged page is an `Err`, such as one whose header
+/// states more fragments than the cells that stay have bytes, and has to be rolled back as after `insert_cell`.
 pub fn remove_cell(
     page: &mut [u8],
     header: &mut PageHeader,
@@ -59,15 +63,14 @@ pub fn remove_cell(
 ) -> Result<(), TreeFault> {
     let offset = header.cell_offset(page, index)?;
     let cell = Cell::parse(page, offset, header.kind(), geometry)?;
-    give_space(page, header, FreeBlock { offset, size: cell.length }, secure_delete)?;
+    let mut fields = give_space(page, header, FreeBlock { offset, size: cell.length }, secure_delete)?;
     let pointer = header.pointers_start() + index * CELL_POINTER_LENGTH;
     page.copy_within(pointer + CELL_POINTER_LENGTH..header.pointers_end(), pointer);
-    header.cell_count -= 1;
-    if header.cell_count == 0 {
-        header.first_free_block = None;
-        header.fragmented_bytes = 0;
-        header.content_start = geometry.usable_size();
+    fields.cell_count -= 1;
+    if fields.cell_count == 0 {
+        fields = PageHeaderFields::empty(fields.role, geometry);
     }
+    *header = header.with_fields(fields)?;
     header.write_to(page);
     Ok(())
 }
@@ -91,49 +94,57 @@ pub fn defragment(page: &mut [u8], header: &mut PageHeader, geometry: &PageGeome
     if content_start - header.pointers_end() != free {
         return Err(TreeFault::FreeBytes);
     }
-    header.first_free_block = None;
-    header.fragmented_bytes = 0;
-    header.content_start = content_start;
+    let mut fields = PageHeaderFields::empty(header.role, geometry);
+    fields.cell_count = header.cell_count;
+    fields.content_start = content_start;
+    *header = header.with_fields(fields)?;
     page[header.pointers_end()..content_start].fill(0);
     header.write_to(page);
     Ok(())
 }
 
 /// Writes a page anew: `header`, which has no cells yet, with `cells` behind it in their order. Cells that do not fit
-/// are an `Err`. Zeros fill the usable bytes between, so whatever `SecureDelete` says, nothing the page held is left
-/// there.
+/// are an `Err`, and the page has to be rolled back as after `insert_cell`. The header has room for all that fit, since
+/// no cell is shorter than `MIN_BLOCK_LENGTH`. Zeros fill the usable bytes between, so whatever `SecureDelete` says,
+/// nothing the page held is left there.
 pub fn write_cells<'a>(
     page: &mut [u8],
     header: &mut PageHeader,
     cells: impl Iterator<Item = &'a [u8]>,
 ) -> Result<(), TreeFault> {
+    let mut fields = **header;
+    let mut pointers_end = header.pointers_end();
     for cell in cells {
-        if header.content_start < header.pointers_end() + CELL_POINTER_LENGTH + cell.len() {
+        pointers_end += CELL_POINTER_LENGTH;
+        if fields.content_start < pointers_end + cell.len() {
             return Err(TreeFault::FreeBytes);
         }
-        header.content_start -= cell.len();
-        page[header.content_start..header.content_start + cell.len()].copy_from_slice(cell);
-        header.put_cell_offset(page, header.cell_count, header.content_start);
-        header.cell_count += 1;
+        fields.content_start -= cell.len();
+        page[fields.content_start..fields.content_start + cell.len()].copy_from_slice(cell);
+        header.put_cell_offset(page, fields.cell_count, fields.content_start);
+        fields.cell_count += 1;
     }
+    *header = header.with_fields(fields)?;
     page[header.pointers_end()..header.content_start].fill(0);
     header.write_to(page);
     Ok(())
 }
 
-/// Finds room for a cell of `length` bytes and its pointer and answers where the cell goes, as `allocateSpace` of
-/// `btree.c`: in the first free block that is large enough, else in the gap.
+/// Takes room for a cell of `length` bytes, beside that for its pointer, as `allocateSpace` of `btree.c`: in the first
+/// free block that is large enough, else in the gap. It answers where the cell goes and what the header states of the
+/// page then, still without the cell in its count. `header` itself changes only where the page is defragmented for it.
 fn take_space(
     page: &mut [u8],
     header: &mut PageHeader,
     length: usize,
     geometry: &PageGeometry,
-) -> Result<usize, TreeFault> {
+) -> Result<(usize, PageHeaderFields), TreeFault> {
     if header.pointers_end() + CELL_POINTER_LENGTH <= header.content_start {
         let mut blocks = read_blocks(page, header)?;
-        if let Some(offset) = cut_from_blocks(&mut blocks, &mut header.fragmented_bytes, length) {
-            write_blocks(page, header, &blocks);
-            return Ok(offset);
+        let mut fields = **header;
+        if let Some(offset) = cut_from_blocks(&mut blocks, &mut fields.fragmented_bytes, length) {
+            fields.first_free_block = write_blocks(page, &blocks);
+            return Ok((offset, fields));
         }
     }
     let needed = header.pointers_end() + CELL_POINTER_LENGTH + length;
@@ -143,8 +154,9 @@ fn take_space(
     if needed > header.content_start {
         return Err(TreeFault::FreeBytes);
     }
-    header.content_start -= length;
-    Ok(header.content_start)
+    let mut fields = **header;
+    fields.content_start -= length;
+    Ok((fields.content_start, fields))
 }
 
 fn cut_from_blocks(blocks: &mut Vec<FreeBlock>, fragmented_bytes: &mut u8, length: usize) -> Option<usize> {
@@ -161,13 +173,14 @@ fn cut_from_blocks(blocks: &mut Vec<FreeBlock>, fragmented_bytes: &mut u8, lengt
     Some(blocks.remove(index).offset)
 }
 
-/// Makes the bytes of `freed` free, joined with the free blocks beside them, as `freeSpace` of `btree.c`.
+/// Makes the bytes of `freed` free, joined with the free blocks beside them, as `freeSpace` of `btree.c`, and answers
+/// what the header states of the page then.
 fn give_space(
     page: &mut [u8],
-    header: &mut PageHeader,
+    header: &PageHeader,
     freed: FreeBlock,
     secure_delete: SecureDelete,
-) -> Result<(), TreeFault> {
+) -> Result<PageHeaderFields, TreeFault> {
     let mut blocks = read_blocks(page, header)?;
     let mut index = blocks.iter().filter(|block| block.offset < freed.offset).count();
     let mut start = freed.offset;
@@ -199,17 +212,18 @@ fn give_space(
     if joined_fragments > usize::from(header.fragmented_bytes) {
         return Err(TreeFault::FreeBytes);
     }
-    header.fragmented_bytes -= joined_fragments as u8;
+    let mut fields = **header;
+    fields.fragmented_bytes -= joined_fragments as u8;
     if secure_delete.wipes_cells() {
         page[start..end].fill(0);
     }
-    if start == header.content_start {
-        header.content_start = end;
+    if start == fields.content_start {
+        fields.content_start = end;
     } else {
         blocks.insert(index, FreeBlock { offset: start, size: end - start });
     }
-    write_blocks(page, header, &blocks);
-    Ok(())
+    fields.first_free_block = write_blocks(page, &blocks);
+    Ok(fields)
 }
 
 fn read_blocks(page: &[u8], header: &PageHeader) -> Result<Vec<FreeBlock>, TreeFault> {
@@ -220,10 +234,10 @@ fn read_blocks(page: &[u8], header: &PageHeader) -> Result<Vec<FreeBlock>, TreeF
     Ok(blocks)
 }
 
-/// Links `blocks`, which stand in ascending order, and puts the first into `header`.
-fn write_blocks(page: &mut [u8], header: &mut PageHeader, blocks: &[FreeBlock]) {
-    header.first_free_block = blocks.first().map(|block| block.offset);
+/// Links `blocks`, which stand in ascending order, and answers where the first begins.
+fn write_blocks(page: &mut [u8], blocks: &[FreeBlock]) -> Option<usize> {
     for (index, block) in blocks.iter().enumerate() {
         block.write_to(page, blocks.get(index + 1).map(|next| next.offset));
     }
+    blocks.first().map(|block| block.offset)
 }
