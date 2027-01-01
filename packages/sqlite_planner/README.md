@@ -403,7 +403,8 @@ they stand in the words of `sqlite_format`. For a database of UTF-8:
 - **No other text is taken.** Where the plan leaves out the LIKE itself, every such text in the range fits the pattern.
 - **When there is a range.** There is one exactly where the pattern begins with a character that stands for itself and
   has a next one in every encoding. A wildcard or an escape past ASCII gives none, nor does an escape that is a
-  wildcard too.
+  wildcard too. Over a value that is no column of TEXT, the plan does not search a range that can hold a number, such
+  as that of `LIKE '1%'`.
 
 ### Not proven yet
 
