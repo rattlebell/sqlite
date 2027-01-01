@@ -61,14 +61,37 @@ first fault of any other lies, in the order in which `jsonbValidityCheck` of SQL
   fault, although the parser takes it, since SQLite uses that number for an escape without a meaning. Whether the bytes
   from 0x80 on are UTF-8 is not checked.
 
+### The parser of a text
+
+`specs/Json.antt` has the grammar of RFC 8259, token by token, with the value that a text of it stands for.
+`specs/Value.antt` has such a value as a tree, with the bytes that JSONB has for it. A text ends at its first NUL.
+
+- **JSON is read exactly.** A text is read as JSON, and not as JSON5, exactly where it is JSON of RFC 8259 with at most
+  1000 arrays and objects in one another. Its JSONB is the bytes of the value it stands for: everything in its order, a
+  double label as often as it stands there, and each number and text with the characters it is written with.
+- **JSON5 gives one whole value too.** Where a text is read as JSON5 it is no such JSON, and its JSONB is the bytes of
+  one value all the same, whose arrays and objects nest as deep at most, and whose labels are texts with a value each.
+- **Every text comes to an end.** The parser never panics. It tells a fault only where a text is no such JSON, and its
+  place is one of the text, or the end of it.
+- **What the package wrote reads back.** A text that it wrote itself is not checked again: where that is such JSON, its
+  JSONB is the bytes of the value it stands for.
+- **The grammar departs from RFC 8259 where SQLite does.** A text in quotes may hold any bytes from 0x80 on, whether
+  they are UTF-8 or not.
+
 ### Not proven yet
 
 - That a public function is total. None is yet, neither `register` nor `modules`, so a `#[total]` caller cannot call
-  one. The claims above are those of `src/bytes.rt`, `src/element.rt`, `src/escape.rt`, and `src/validity.rt`, inside
-  the package.
+  one. The claims above are those of `src/bytes.rt`, `src/element.rt`, `src/escape.rt`, `src/parse.rt`, `src/token.rt`,
+  and `src/validity.rt`, inside the package.
 - In `src/element.rt` the number that the payload of an integer writes, which `parse_integer_payload` reads, and the
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
-- Anything of the functions outside of these four files, which have no contract.
+- Which texts are JSON5, and which value one stands for. So a text could be refused that is JSON5, or read as another
+  value. Of a fault only the bounds of its place are proven, and not that SQLite tells the same place.
+- Which JSONB `parse_written` of `src/parse.rt` gives for a text that is no such JSON, as the package writes one from a
+  damaged blob. Only that it ends on every text and never panics is proven.
+- That the check finds no fault in the JSONB of a text of JSON. Where a payload in it has 4 GiB or more, it does not
+  read back.
+- Anything of the functions outside of these six files, which have no contract.
 
 No proof says that `specs/` says what the format of JSONB, RFC 8259, JSON5, and the functions of SQLite say, which a
 reader has to compare.
