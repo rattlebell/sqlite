@@ -36,6 +36,16 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
   as the letter and `#` ask for it: with each quote twice, and for `unistr` with each control character as `\u` and four
   digits and each backslash twice. The word for NULL stands there without quotes.
 
+### Formats and integers
+
+- **How a format is read.** Any bytes are read as a directive without a panic. Each directive takes at least one byte,
+  and what it leaves is the end of the format. A width or a precision is the number that its digits write, of which
+  SQLite keeps 31 bits, or `*`, for which the value of an argument stands: one below zero is its size, for a width with
+  `-`, and the smallest number of 32 bits counts as none.
+- **How an integer is written.** `%d`, `%i`, and `%u` put exactly the decimal digits of an integer into their field,
+  those of the smallest one too. The sign, the zeros up to the precision or the width, the commas, and the spaces
+  around them stand where the flags ask for them.
+
 ### The limit
 
 - **A text that is written.** What `format`, `quote`, and `strftime` write stays below the size of the allocation that
@@ -51,7 +61,8 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 
 - The seconds and their fractions, which are floating-point numbers, and every function that stands in none of these
   lists.
-- What `%j`, `%J`, `%c`, and the conversions of a number write. The limit holds for them too.
+- Which flag and which conversion a character of a format stands for, and which argument a directive takes.
+- What `%j`, `%J`, `%c`, `%r`, `%o`, `%x`, `%X`, `%p`, and the conversions of a real write. The limit binds them too.
 - That `unistr` reads back what is written for it.
 - Which error a refusal is, since `CallError` of `sqlite_vm` states no contract.
 - That nothing panics. Every public function can panic as far as the proofs know, also those of the calendar, so a
