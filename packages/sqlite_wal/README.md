@@ -77,8 +77,9 @@ Of what such a transaction writes into the log (`writer.rt`):
   page of a frame before it was overwritten. Then it is all zeros, which no reader takes for a frame.
 - A commit first writes the header of each frame again from the first one that does not fit to the last, each once and
   with the mark in the last alone. Then it makes the log durable with `WalSync::Commits`, and then it tells the index.
-- Behind a write or a sync that failed there is no next step: only a rollback goes on. That cuts the log to just the
-  frames of the last commit wherever the commit had begun, and leaves the file as it is where none had.
+- Behind a page, a header that is written again, or a sync of the commit that failed there is no next step: only a
+  rollback goes on. That cuts the log to just the frames of the last commit wherever the commit had begun, and leaves
+  the file as it is where none had.
 
 Of the levels and the pauses (`sync.rt`, `retry.rt`):
 
