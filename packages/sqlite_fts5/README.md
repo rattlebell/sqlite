@@ -98,8 +98,8 @@ Of the filter of columns (`core/index/column_filter.rt`), for any bytes that a f
 Of a page of tombstones (`core/index/tombstones.rt`), for any bytes that a file holds:
 
 - Its header and the rowid in any slot are read as if zeros stood behind the end.
-- Whether it holds a row is answered by the slots from the one of its rowid on, up to the first free one. Each slot is
-  looked at once at most, also where none is free.
+- Whether it holds row 0 is answered by its header, and any other row by the slots from the one of its rowid on, up to
+  the first free one. Each slot is looked at once at most, also where none is free.
 
 Of a page of a doclist index (`core/index/doclist/index.rt`), for any bytes that a file holds:
 
