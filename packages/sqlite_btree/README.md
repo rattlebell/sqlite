@@ -62,8 +62,10 @@ Of the pages that are spread anew (`sibling_cells.rt`):
 A damaged page makes none of these functions panic. What they read of it and cannot use is an `Err`. An edit that reads
 nothing of the damage succeeds, and the page is as damaged as before. Only the arguments of a caller can make two of the
 functions panic: `replace_dividers` where the parent does not have the cells it names, and `FreeSpace::write_to` where
-the page is too short. Each of the functions also ends, which is not stated of `FreeSpace::write_to` and of the edits of
-a page: they rest on functions of `sqlite_format` that state when they panic, but not that they end.
+the page is too short.
+
+All of these functions but `FreeSpace::write_to` and the edits of a page are also proven to end. Of those it is not
+stated, because they rest on functions of `sqlite_format` that state when they panic, but not that they end.
 
 Not proven, only tested: that the pages are as evenly full as in SQLite, that a page which these edits alone filled has
 at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, and everything above one page and
