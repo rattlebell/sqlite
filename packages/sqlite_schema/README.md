@@ -28,6 +28,11 @@ Of names, in `src/definition/names.rt` and `src/definition/named_list.rt`:
   an underscore, in the order of their names. That SQLite goes by the last underscore alone where it looks for the owner
   of a shadow table is a rule of `src/protection.rt`, which is not proven.
 - None of these searches panics, whatever the name and however many values there are, and each ends.
+- **The comparison of a name with a known word**, such as `true`, says yes exactly where the two have the same bytes but
+  for the case of A to Z. It never panics.
+- **A text that the package writes**, be it a word or parts one behind the other, has the bytes it was made of as they
+  are where these hold no NUL, and can panic only where they hold one. An owner, a dot, and a name are joined without a
+  panic, whatever the two are, and the collation that counts where nothing names another one is `BINARY`.
 
 Of common tables, in `src/binder/reach.rt`:
 
