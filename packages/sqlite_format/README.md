@@ -10,11 +10,12 @@ content of a database.
 ## What is proven
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The words are written
-after the document of the file format. Where it says nothing, on how to read the reserved types of a record, its header
-alone, and the rowid of an index entry, on how many cells a page can have and how few bytes one takes, on a version of 0
-and what the header of a new database states, on the start of a text and its quotes, on a text that is damaged or goes
-from one encoding to another, and on how a record compares with a key, they follow the function of SQLite that each one
-names.
+after the document of the file format, and those on the order of values and the three collations after
+[Datatypes In SQLite](https://sqlite.org/datatype3.html). Where these say nothing, on how to read the reserved types of
+a record, its header alone, and the rowid of an index entry, on how many cells a page can have and how few bytes one
+takes, on a version of 0 and what the header of a new database states, on the start of a text and its quotes, on a text
+that is damaged or goes from one encoding to another, on a NUL in a text under `NoCase`, and on how a record compares
+with a key, they follow the function of SQLite that each one names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
@@ -80,7 +81,9 @@ names.
 - **The order of values and of keys.** Under the collations `Binary`, `NoCase`, and `RTrim`, `compare_values` gives
   exactly the order of any two values, an integer and a real by their exact numbers, and `compare_record` exactly how
   any bytes order against the values of a search, or the first fault before the column that decides. Under a
-  `Collation::Custom` the contracts say nothing, since a function of the caller may panic or never end.
+  `Collation::Custom` the contracts say nothing, since a function of the caller may panic or never end. `KeyOrder::new`
+  holds exactly the columns and the encoding that it is given, `columns` gives these columns, and `column_count` how
+  many they are.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
@@ -119,10 +122,13 @@ bits. All the others are total, a comparison under the three collations above: t
   `decode_character` reads takes at most 4. A text has no more bytes of tails than bytes.
 - A character reads back as it was written where no byte of a tail stands behind it. The characters of whole UTF-8 are
   those of the standard, and such a text comes back out of each encoding.
-- The order of texts under each of the three collations, that of values, and that of keys are total orders. In each of
-  them two that differ may be equal, such as the integer 1 and the real 1.0.
+- The order of texts under each of the three collations, that of values, and that of keys are total orders. Two texts
+  that differ may be equal under `NoCase` and `RTrim`, such as `a` and `A` or `a` with and without a blank behind it, and
+  two values or keys under each collation, such as the integer 1 and the real 1.0.
 - In a sorted list of keys those that are less than the wanted values come first, and those that are greater last, for
-  each `on_prefix`, so a binary search finds its place. The record that is written of a key compares as the key does.
+  each `on_prefix`, so a binary search finds its place. A record that reads as a key compares as the key does, where the
+  key has a value for each column or for each wanted value. So does the record that is written of a key, where its types
+  and the length of its header are numbers of 64 bits.
 
 Not proven yet, so partial, and a `#[total]` caller cannot call them: `read_damaged_value`, `compare_damaged_record`,
 `PageSet`, the loose `==` of `Value`, and what `Debug` and `Display` write. The `Default` of `NewDatabase` is total, but
