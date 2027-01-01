@@ -9,8 +9,9 @@ The functions of its API are partial so far, so a `#[total]` caller cannot call 
 
 ## What is proven
 
-`bell check` proves these claims in the words of `specs/`. They are of what `src/core/` decides about the cells of one
-page, and about neighbouring pages below one parent, whose cells are spread over new pages after a change.
+`bell check` proves these claims in the words of `specs/`. They are of what `src/core/` decides: about the cells of one
+page, about neighbouring pages below one parent, whose cells are spread over new pages after a change, about which page
+something may use, and about a payload that is cut over the pages of a chain.
 
 Of the edits of a page (`page_edit.rt`, over the free bytes that `free_space.rt` keeps). A page is sound where its
 cells, its free blocks, and its fragments make up its whole cell content, and no byte belongs to two of them:
@@ -60,6 +61,38 @@ Of the pages that are spread anew (`sibling_cells.rt`):
 - A page of another kind than its neighbours is `TreeFault::WrongKind`. A cell between two pages that is no cell of an
   interior page is `TreeFault::Format`, except between the leaves of a table, where nothing reads it.
 
+Of the pages that a change stands on (`pages_in_use.rt`), and of the free page that it takes next (`page_choice.rt`):
+
+- A page is claimed once until it is released, and a second claim is `TreeFault::UsedTwice`. The first page is in use
+  from the beginning and stays so. A claim or a release changes nothing for any other page.
+- Of a trunk of the freelist, `Any` takes the first leaf, `Near` the first of those nearest to its page, and `Exactly`
+  only the leaf that is its page. A leaf that is no page number is an error exactly where the search comes to it.
+
+Of a walk from page to page (`loop_guard.rt`):
+
+- A walk that asks its guard before each page passes at most three times as many pages as the file has, whatever page
+  each of them names next. The guard takes no memory for the pages behind the walk.
+
+Of a part of a payload that stands in a cell and the overflow pages of its chain (`payload_part.rt`):
+
+- A walk over the pieces reads exactly the bytes of the part, without a gap and none twice, wherever the payload is cut.
+  Read as one part, a payload that was cut over a cell and its pages comes back whole.
+- A walk that writes changes the bytes of the part alone.
+- Whole pages in front of the part can be passed over, and change nothing of this.
+- A part that ends behind the payload has no place in it, which is known before any page is read.
+- The overflow pages that a cell and a length ask for are the fewest that hold the payload.
+
+Of the free pages of a database with auto-vacuum (`free_pages.rt`, `content_pages.rt`), and of the plan that gives them
+back (`vacuum_plan.rt`):
+
+- A page joins the free ones once, and only where it is a page of the database that is not the first, and holds neither
+  a part of the pointer map nor the lock bytes.
+- The plan gives back as many free pages as are asked for, or all where these are fewer, and ends the database at a page
+  that takes content.
+- Each page in use behind the new end moves to a free page before it, and no page moves that stands before the new end.
+  No two pages move to the same one, and all keep their order.
+- The free pages that no page moved to stay free, and no other page is called free.
+
 A damaged page makes none of these functions panic. What they read of it and cannot use is an `Err`. An edit that reads
 nothing of the damage succeeds, and the page is as damaged as before. Only the arguments of a caller can make two of the
 functions panic: `replace_dividers` where the parent does not have the cells it names, and `FreeSpace::write_to` where
@@ -69,8 +102,15 @@ All of these functions but `FreeSpace::write_to` and the edits of a page are als
 stated, because they rest on functions of `sqlite_format` that state when they panic, but not that they end.
 
 Not proven, only tested: that the pages are as evenly full as in SQLite, that a page which these edits alone filled has
-at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, and everything above one page and
-its neighbours, such as the cursors, the freelist, a vacuum, and the integrity check.
+at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, and everything that reads or writes
+the file around these decisions, such as the cursors and the integrity check. The pager states no contract on what it
+reads and writes, so these claims about a file have no proof:
+
+- that the set of free pages loses exactly the page that an allocation takes, gains exactly the one that is freed, and
+  is as long as the header says,
+- that the pieces of a payload are the pages that its chain names, so that what was written to a file is read from it,
+- that a vacuum carries the content of each page to where its plan says, and mends what names the page,
+- that a tree is empty once it is cleared, and that exactly its pages are free then.
 
 ## Example
 
