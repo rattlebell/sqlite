@@ -7,9 +7,13 @@ a call means and builds the program that calls it.
 
 ## What is proven
 
-`bell check` proves what the contracts of `src/core/calendar.rt` state in the words of `specs/Calendar.antt`, which has
-the Gregorian calendar by its rules alone: which years are leap years and how long each month is. For every date from
--4713-11-24 to 9999-12-31, the range of SQLite:
+`bell check` proves what the contracts in `src/` state in the words of `specs/`. `lemmas/Laws.antt` holds the laws for
+the proofs of a caller, who imports them from `Rattle.rattlebell__sqlite_functions.specs.Lemmas.Laws`.
+
+### The calendar
+
+`specs/Calendar.antt` has the Gregorian calendar by its rules alone: which years are leap years and how long each month
+is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24 to 9999-12-31, the range of SQLite:
 
 - **From a day to its date.** `date_of` gives a date that the calendar has, and the moment lies on it.
 - **From a date to its day.** `midnight` gives the first millisecond of a date, also for a day past the end of its
@@ -21,13 +25,39 @@ the Gregorian calendar by its rules alone: which years are leap years and how lo
 `date_of` computes with integers where the C code has fractions such as 30.6001. A test compares the two on each of the
 5,373,485 valid days.
 
-`lemmas/Laws.antt` holds the laws for the proofs of a caller, who imports them from
-`Rattle.rattlebell__sqlite_functions.specs.Lemmas.Laws`.
+### Quoted texts
 
-Not proven yet: the seconds and their fractions, which are floating-point numbers, and every other function of the
-package. They can panic as far as the proofs know, so all functions are partial, also those of the calendar, and a
-`#[total]` caller cannot call them. No proof says that `specs/` says what the calendar is, which a reader has to
-compare.
+- **No content leaves its quotes.** `quoted_name` and `quoted_text` give exactly the text up to its first NUL between
+  two quotes, with each quote in it written twice. Where the bytes are no UTF-8, the replacement character stands for
+  the damage, and no quote is lost to it. By the law `quoted_text_reads_back` a statement reads UTF-8 back as it was,
+  and the quotes end where the result ends, whatever stands behind it but one more quote. `shown_reads_back` says so of
+  a damaged text with what is shown of it.
+- **In a format.** `%s`, `%q`, `%Q`, and `%w` put exactly what the precision leaves of a text into their field, quoted
+  as the letter and `#` ask for it: with each quote twice, and for `unistr` with each control character as `\u` and four
+  digits and each backslash twice. The word for NULL stands there without quotes.
+
+### The limit
+
+- **A text that is written.** What `format`, `quote`, and `strftime` write stays below the size of the allocation that
+  SQLite gets for the limit, whatever width or precision a format asks for: at most 127 bytes for a limit of 100, and
+  at most 6 bytes above a limit of more than 1200. Space is refused exactly where the limit or the greatest `usize`
+  leaves it no place. An append that is refused leaves the text as it was, and one that writes a field in parts leaves
+  the parts before.
+- **A value that is given back.** `text_value` and `blob_value` give exactly their bytes as a value, a text in the
+  encoding of the database, and fail for exactly those that are longer than the limit, which binds a text in UTF-8 too.
+  `require_length` fails for exactly the lengths above the limit.
+
+### Not proven yet
+
+- The seconds and their fractions, which are floating-point numbers, and every function that stands in none of these
+  lists.
+- What `%j`, `%J`, `%c`, and the conversions of a number write. The limit holds for them too.
+- That `unistr` reads back what is written for it.
+- Which error a refusal is, since `CallError` of `sqlite_vm` states no contract.
+- That nothing panics. Every public function can panic as far as the proofs know, also those of the calendar, so a
+  `#[total]` caller cannot call one.
+
+No proof says that `specs/` says what the calendar or SQLite is, which a reader has to compare.
 
 ## Example
 
