@@ -88,8 +88,8 @@ with a key, they follow the function of SQLite that each one names.
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
 that no `usize` holds, and `encode_record` for a text or a blob from 2^63 - 6 bytes on, whose type is no number of 64
-bits. All the others are total, a comparison under the three collations above: they never panic and always end, so a
-`#[total]` caller can call them. Each error is the one that the contract names, with what it holds.
+bits. All the others are total: they never panic and always end, so a `#[total]` caller can call them. A comparison is
+total only under the three collations above. Each error is the one that the contract names, with what it holds.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_format.specs.Lemmas.Laws`:
