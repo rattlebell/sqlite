@@ -145,7 +145,8 @@ Of types and places:
 - What the key of the index of a constraint and the columns behind it hold, since a closure of the caller decides that.
   Nor which index gets the tree of a table WITHOUT ROWID, and that the key of such a table names each column once.
 - What a COLLATE, a NOT NULL, and a value of its own behind a constraint change in its index. Proven is that the index is
-  still found by its own columns and keeps its place in the order.
+  still found by its own columns and keeps its place in the order. Nor that the place they are given has an index: where
+  it has none they panic.
 - That joining two ON CONFLICT clauses and the search for the columns that an index lacks end, since they compare by an
   order that the compiler derives and that does not say so. Nor which fault a refused constraint gives.
 - What the reader makes of a row, since it calls the parser and the binder, and that it ends and never panics. Proven is
