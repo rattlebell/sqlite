@@ -12,8 +12,8 @@ content of a database.
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The words are written
 after the document of the file format. Where it says nothing, on how to read the reserved types of a record, its header
 alone, and the rowid of an index entry, on how many cells a page can have and how few bytes one takes, on a version of 0
-and what the header of a new database states, and on the start of a text and its quotes, they follow the function of
-SQLite that each one names.
+and what the header of a new database states, on the start of a text and its quotes, and on a text that is damaged or
+goes from one encoding to another, they follow the function of SQLite that each one names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
@@ -63,6 +63,16 @@ SQLite that each one names.
   exactly what the quotes at the start of a text hold and how many bytes they take, or `None` where no quote opens.
   `in_quotes` gives exactly the quoted text, and `closing_quote` exactly the quote that closes what a quote opens.
   `is_space`, `is_name_byte`, and `is_quote` hold for exactly the bytes that SQLite takes for one.
+- **The characters of a text and its encodings.** For any bytes, whole UTF-8 or damaged, `read_character` and
+  `decode_character` give exactly the first character, as the function of SQLite that each one names reads it, and how
+  many bytes it takes, or `None` for an empty text. `characters` gives exactly each character that `read_character`
+  reads, with its bytes. `count_characters` gives exactly how many characters `length` counts, `split_at_character` the
+  first of these and what stands behind them, and `first_characters_and_tails` the first of those that `%j` counts. To
+  these three a NUL is a character like any other, while SQLite ends the text there, so they give its answer for a text
+  that `until_nul` cut first. `is_tail_byte` holds for exactly the bytes that go on with a character, which
+  `tail_length` counts at the start of a text and `count_tail_bytes` in all of it. `append_character` writes exactly the
+  bytes of a code, also of one that is no character. `to_utf8` and `from_utf8` give exactly the text in the other
+  encoding, and `encoded_length` exactly the length of what `from_utf8` gives.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
@@ -96,11 +106,16 @@ one that the contract names, with what it holds.
   is at least one byte, and none behind the end of the text.
 - The bytes that pass a test at the start of a text are the beginning of that text of just that length.
 - What stands before the first NUL of a text holds none, and is the whole text or has a NUL directly behind it.
+- The characters of a text, one behind the other, are the text, whatever it holds, and so are the two parts of
+  `split_at_character`. Each character takes at least one byte, and none behind the end of the text, and one that
+  `decode_character` reads takes at most 4. A text has no more bytes of tails than bytes.
+- A character reads back as it was written where no byte of a tail stands behind it. The characters of whole UTF-8 are
+  those of the standard, and such a text comes back out of each encoding.
 
 Not proven yet, so partial, and a `#[total]` caller cannot call them: the order of records, `read_damaged_value`,
-`Value` but for `nan_as_null`, `PageSet`, and the characters and the encodings of texts. The `Default` of `NewDatabase`
-is total, but no contract says what it holds. Tests alone hold these. No proof says that `specs/` says what the document
-of the format or the functions of SQLite say, which a reader has to compare.
+`Value` but for `nan_as_null`, and `PageSet`. The `Default` of `NewDatabase` is total, but no contract says what it
+holds. Tests alone hold these. No proof says that `specs/` says what the document of the format or the functions of
+SQLite say, which a reader has to compare.
 
 ## Example
 
@@ -231,7 +246,7 @@ Texts, which may be damaged, so that no function refuses one:
   `encoded_length(utf8, encoding)` tells beforehand how many bytes that takes.
 - `read_character(utf8)`: the first character and the number of its bytes, `None` for an empty text. A lead byte takes
   every byte of a tail behind it, and a byte of a tail alone is a character. A lead byte alone is U+FFFD, and so is
-  ASCII or a surrogate in several bytes. `characters(utf8)` is the iterator over each, with its bytes.
+  ASCII or a surrogate in several bytes. `characters(utf8)` is the iterator `Characters` over each, with its bytes.
 - `decode_character(utf8)`: the same of at most 4 bytes, and what they say also where `read_character` gives U+FFFD.
 - `append_character(code, utf8)`: writes a character in UTF-8, also a surrogate.
 - `is_tail_byte(byte)`: whether a byte goes on with a character. `tail_length(utf8)` counts those at the start, and
@@ -240,7 +255,9 @@ Texts, which may be damaged, so that no function refuses one:
   before it, also at the start.
 - `split_at_character(text, count: u64) -> (&[u8], &[u8])`: the first characters and what stands behind them, as `substr`
   cuts a text, and `count_characters(text)` is how many `length` counts. Of a damaged text that can be another number
-  than of `characters`, since a byte of a tail that no lead byte stands before takes every such byte behind it.
+  than of `characters`, since a byte of a tail that no lead byte stands before takes every such byte behind it. To these
+  two and to `first_characters_and_tails` a NUL is a character like any other, while SQLite ends the text there, so cut
+  a text by `until_nul` first for the answer of SQLite.
 - `until_nul(text)`: the text up to its first NUL, where a C string ends.
 - `is_space(byte)`: whether a byte is white space to SQLite, with the vertical tab. `without_leading_spaces(text)` is the
   text behind it.
@@ -293,8 +310,8 @@ Errors: `FormatError` for a page or a header, `RecordError` for a record, both w
 
 The types have the lawful `Eq`, `Ord`, and `Hash`, but for these: `Value` and `ValueRef` hold an `f64`, so they have the
 loose `PartialEq` alone, and `KeyProbe`, which borrows them, has no comparison. `Collation` may hold a function of the
-caller, so it, `KeyColumn`, and `KeyOrder` have none. The iterators `RecordReader`, `RecordLayout`, and `FreeBlocks`
-have none either.
+caller, so it, `KeyColumn`, and `KeyOrder` have none. The iterators `RecordReader`, `RecordLayout`, `FreeBlocks`, and
+`Characters` have none either.
 
 ## Assumptions and limits
 
