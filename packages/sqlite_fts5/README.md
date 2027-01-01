@@ -52,9 +52,11 @@ Of the totals and the sizes of a row (`core/sizes.rt`):
 
 - Any bytes read as totals for any number of columns, and what a short record lacks is 0. Totals read back for the same
   number of columns.
-- A count that would grow past 64 bits is an error and stays as it was, and so does the count of the rows where it would
-  fall below 0. That of a column which falls below 0 is an error too, but stays there, as in SQLite. A column that the
-  totals lack is an error that changes nothing.
+- A count that would grow past 64 bits is an error and stays as it was, and so does the count of the rows where a row is
+  taken out and it would fall below 0. That of a column which falls below 0 is an error too, but stays there, as in
+  SQLite. A column that the totals lack is an error that changes nothing.
+- A row that broke off, and one of a table with `contentless_delete=1`, is taken out without a look at any count, as in
+  SQLite. A count can then fall below 0, or begin again at the other end of 64 bits.
 - The sizes of a row are read where the record has one for each column and nothing behind them, and any other record is
   refused as damage. Sizes below 2^31 read back.
 
@@ -74,9 +76,11 @@ Not proven, only tested:
   iterator of the caller.
 - That the numbers of the record fit into memory: a segment is kept only once it was read, and never more than the
   record said, which is at most 2,000.
-- Which id is free, which levels a merge reads, and how a segment moves up to another level.
+- That no two segments have the same id, which a structure that is read does not promise: a change of the index looks for
+  it first. Which id is free, which levels a merge reads, and how a segment moves up to another level.
 - Which rowid a block has, and that no two blocks have the same one.
-- Which columns an index of prefixes covers, and that the mark of a locale belongs to its connection.
+- Which prefix indexes a token goes into, and with which start of it.
+- That the mark of a locale belongs to its connection.
 - The pages of the index: the leaves with their entries, the doclist indexes, and the tombstones.
 - The queries, the tokenizers, the auxiliary functions, and everything that reads or writes a table.
 
