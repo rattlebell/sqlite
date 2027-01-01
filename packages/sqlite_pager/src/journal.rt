@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{PageNumber, PageSet};
-use rattlebell__sqlite_vfs::{MemoryVfs, OpenFile, SharedVfs, SyncMode, VfsError};
+use rattlebell__sqlite_vfs::{MemoryVfs, OpenFile, SharedVfs, SyncMode, TracedFile, VfsError};
 
 use crate::core::hot_journal::will_next_begin_undo;
 use crate::core::journal_format::{
@@ -94,9 +94,7 @@ impl Journal {
         if self.is_sealed {
             self.start_section()?;
         }
-        let record = self.header.encode_record(page, image);
-        self.file.write_at(&record, self.end)?;
-        self.end += record.len() as u64;
+        self.end += write_record(&mut self.file, &self.header, page, image, self.end)?;
         self.record_count += 1;
         self.pages.insert(page);
         Ok(())
@@ -107,23 +105,17 @@ impl Journal {
         if self.is_sealed {
             return Ok(());
         }
-        for step in self.plan.seal_steps(self.is_folder_synced) {
-            match step {
-                SealStep::EraseStaleHeader => self.erase_stale_header()?,
-                SealStep::SyncJournal => self.file.sync(SyncMode::Full)?,
-                SealStep::SyncFolder => {
-                    if let Some(path) = &self.path {
-                        self.vfs.sync_directory(path)?;
-                    }
-                    self.is_folder_synced = true;
-                }
-                SealStep::WriteRecordCount => {
-                    self.file.write_at(&encode_record_count(self.record_count), self.header_offset)?;
-                }
-            }
-        }
-        // The records of a journal without a count are valid as they are written, in one section.
+        let section = SectionPlace {
+            layout: self.header.layout,
+            header_offset: self.header_offset,
+            end: self.end,
+            record_count: self.record_count,
+        };
+        let steps = self.plan.seal_steps(self.is_folder_synced);
+        seal_section(&mut self.file, &section, steps, &self.vfs, self.path.as_deref())?;
+        // The records of a journal without a count are valid as they are written, in one section, and it has no steps.
         self.is_sealed = self.plan.has_record_count();
+        self.is_folder_synced = self.is_sealed;
         Ok(())
     }
 
@@ -161,23 +153,96 @@ impl Journal {
         self.vfs.fill_random(&mut seed)?;
         self.header.checksum_seed = u32::from_be_bytes(seed);
         self.header_offset = self.header.layout.next_header_offset(self.end);
-        self.file.write_at(&self.header.encode(), self.header_offset)?;
+        write_header(&mut self.file, &self.header, self.header_offset)?;
         self.end = self.header_offset + self.header.layout.sector_size();
         self.record_count = 0;
         self.is_sealed = false;
         Ok(())
     }
+}
 
-    /// Damages a header of an older transaction that a playback would take for the next section of this one.
-    fn erase_stale_header(&mut self) -> Result<(), VfsError> {
-        let offset = self.header.layout.next_header_offset(self.end);
-        let mut magic = [0; 8];
-        self.file.read_at(&mut magic, offset)?;
-        if magic == JOURNAL_MAGIC {
-            self.file.write_at(&[0], offset)?;
-        }
-        Ok(())
+/// Where the last section of a journal lies, for its seal.
+struct SectionPlace {
+    layout: JournalLayout,
+    header_offset: u64,
+    /// Behind its last record.
+    end: u64,
+    record_count: u32,
+}
+
+/// Writes `header` at `offset`.
+fn write_header<F: TracedFile>(file: &mut F, header: &JournalHeader, offset: u64) -> Result<(), VfsError>
+    ensures {
+        specs.journal.Writes (F-TracedFile.trace file.old) (F-TracedFile.trace file.new)
+          [ specs.journal.header_written header.now offset ] result
     }
+{
+    file.write_at(&header.encode(), offset)
+}
+
+/// Writes the record of `page` at `offset`, and gives its length.
+fn write_record<F: TracedFile>(
+    file: &mut F,
+    header: &JournalHeader,
+    page: PageNumber,
+    image: &[u8],
+    offset: u64,
+) -> Result<u64, VfsError>
+    ensures {
+        specs.journal.Writes (F-TracedFile.trace file.old) (F-TracedFile.trace file.new)
+          [ specs.journal.record_written header.now.checksum_seed page image.now offset ] result
+    }
+{
+    let record = header.encode_record(page, image);
+    file.write_at(&record, offset)?;
+    Ok(record.len() as u64)
+}
+
+/// Takes the steps that make the records of `section` valid. `path` is that of the journal, if it has one.
+fn seal_section<F: TracedFile>(
+    file: &mut F,
+    section: &SectionPlace,
+    steps: Vec<SealStep>,
+    vfs: &SharedVfs,
+    path: Option<&str>,
+) -> Result<(), VfsError>
+    ensures {
+        specs.journal.Does
+          (specs.journal.TakesAll section.now.layout.sector_size section.now.header_offset section.now.end
+            section.now.record_count steps)
+          (F-TracedFile.trace file.old) (F-TracedFile.trace file.new) result
+    }
+{
+    for step in steps {
+        match step {
+            SealStep::EraseStaleHeader => erase_stale_header(file, section.layout.next_header_offset(section.end))?,
+            SealStep::SyncJournal => file.sync(SyncMode::Full)?,
+            SealStep::SyncFolder => {
+                if let Some(path) = path {
+                    vfs.sync_directory(path)?;
+                }
+            }
+            SealStep::WriteRecordCount => {
+                file.write_at(&encode_record_count(section.record_count), section.header_offset)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Damages a header of an older transaction at `offset`, which a playback would take for the next section of this one.
+fn erase_stale_header<F: TracedFile>(file: &mut F, offset: u64) -> Result<(), VfsError>
+    ensures {
+        specs.journal.Does (specs.journal.ErasesStale offset) (F-TracedFile.trace file.old)
+          (F-TracedFile.trace file.new) result
+    }
+{
+    let mut magic = [0; 8];
+    file.read_at(&mut magic, offset)?;
+    if magic == JOURNAL_MAGIC {
+        file.write_at(&[0], offset)?;
+    }
+    Ok(())
 }
 
 /// Opens the journal beside a database, and creates it where none is, or is `PagerError::JournalNeedsWrite` where the
@@ -206,13 +271,18 @@ pub(crate) fn read_super_journal_name(journal: &mut OpenFile) -> Result<Option<V
 
 /// Ends the journal at `path`, which `file` is open on, in the way of `plan`. One that somebody deleted has ended
 /// already.
-pub(crate) fn erase_journal(
+pub(crate) fn erase_journal<F: TracedFile>(
     vfs: &SharedVfs,
     path: &str,
-    file: &mut OpenFile,
+    file: &mut F,
     plan: SyncPlan,
     has_super_journal: bool,
-) -> Result<(), VfsError> {
+) -> Result<(), VfsError>
+    ensures {
+        specs.journal.Writes (F-TracedFile.trace file.old) (F-TracedFile.trace file.new)
+          (specs.journal.ended_by (specs.sync_plan.ending plan.journal_mode has_super_journal)) result
+    }
+{
     match plan.ending(has_super_journal) {
         JournalEnding::Delete => vfs.delete_if_there(path),
         JournalEnding::Truncate => file.truncate(0),
@@ -221,13 +291,19 @@ pub(crate) fn erase_journal(
 }
 
 /// Makes durable what `erase_journal` did, where `plan` asks for it, and then cuts a journal that is left to its limit.
-pub(crate) fn sync_erased_journal(
+pub(crate) fn sync_erased_journal<F: TracedFile>(
     vfs: &SharedVfs,
     path: &str,
-    file: &mut OpenFile,
+    file: &mut F,
     plan: SyncPlan,
     has_super_journal: bool,
-) -> Result<(), VfsError> {
+) -> Result<(), VfsError>
+    ensures {
+        specs.journal.Does
+          (specs.journal.SyncsEnd plan.journal_mode plan.synchronous plan.journal_limit has_super_journal)
+          (F-TracedFile.trace file.old) (F-TracedFile.trace file.new) result
+    }
+{
     let ending = plan.ending(has_super_journal);
     if plan.should_sync_ending() {
         match ending {
@@ -237,7 +313,7 @@ pub(crate) fn sync_erased_journal(
         }
     }
     match plan.journal_limit() {
-        Some(limit) if ending == JournalEnding::ZeroHeader && file.size()? > limit => file.truncate(limit),
+        Some(limit) if matches!(ending, JournalEnding::ZeroHeader) && file.size()? > limit => file.truncate(limit),
         _ => Ok(()),
     }
 }

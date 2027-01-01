@@ -25,6 +25,9 @@ others:
 - The journal is read as it was written. A header, a record, and the count of the records have the bytes that
   `specs/JournalFormat.antt` states, and the walk through a journal finds the records in it, up to the first header or
   record that is cut off or not valid. The page count of the header is lowered only where no power loss explains it.
+- The functions of `src/journal.rt` that write the journal make the writes and syncs of that commit, with their bytes
+  and places and in the order of the plan: the header, a record, the seal, and the end, each over any `TracedFile` of
+  `sqlite_vfs`. What they do one after the other is what the steps above do to the file of the journal.
 - With `Synchronous::Normal` the first claim is false. `lemmas/Normal.antt` has a commit of one page and a power loss
   after which the playback writes a byte into the database that was never there, since the checksum of a record sees
   every 200th byte alone. The same commit at `Full` is safe.
@@ -43,10 +46,13 @@ The first claims rest on these assumptions:
 
 Not proven, only tested:
 
-- That `src/journal.rt`, `src/journal_commit.rt`, and `src/recovery.rt` take the steps in that order. The tests compare
-  the writes and syncs of a commit with it in every mode and at every level.
-- `JournalMode::Persist` with a `journal_size_limit`. Once the header is overwritten, and synced where the level asks for
-  it, `sync_erased_journal` cuts a longer journal to the limit, and the steps of the proof do not have that cut.
+- That a transaction calls these functions in that order, with the pages and places that the first claims speak of, and
+  that the seal finds the header of an older journal where there is one, since a read has no contract on its bytes.
+- The order between the journal, the database, and the folder, since each file has a trace of its own, and the writes of
+  `src/journal_commit.rt` and `src/recovery.rt` into the database. The tests compare the writes and syncs of a commit
+  with the plan in every mode and at every level.
+- `JournalMode::Persist` with a `journal_size_limit`. Once the header is overwritten, and synced where the level asks
+  for it, `sync_erased_journal` cuts a longer journal to the limit, and the steps of the proof do not have that cut.
 - `JournalMode::Truncate`. In the words for a crash, a cut can take the end of a journal and leave its header, and then
   only the checksums tell.
 - A journal that names a super-journal, savepoints, the cache, the locks, and WAL mode, of which
