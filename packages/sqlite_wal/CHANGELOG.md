@@ -2,6 +2,32 @@
 
 What changed for a user of `rattlebell__sqlite_wal` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0 (#137, #143, #162)
+  - The `PageNumber` of a page is that of this version. A program that names `rattlebell__sqlite_format` itself raises it
+    along, and changes nothing else for this package.
+
+### Features
+
+- prove that a power loss keeps each commit that a sync covers (#147)
+- prove that the writes of the hash slots mislead no reader (#146)
+- prove where the index holds a frame, and that a lookup finds it (#145)
+- prove what the header, the marks, and the counts of the index say (#144)
+- prove that a checkpoint copies the last frame of each page (#140)
+- prove that a recovery keeps the committed prefix (#134)
+- prove that a reader gets the last frame of a page (#133)
+- prove that the checksum of a log is that of the format (#122)
+
+### Fixes
+
+- tell a damaged index from one that others keep busy (#144)
+  - A header of the index with a right checksum, but with a wrong value where the format has a fixed one, is
+    `WalFault::DamagedIndex`. Each transaction beside another connection gave up on it with `WalError::Protocol`, as if
+    it only had to try again.
+
 ## 0.2.0
 
 ### Breaking changes

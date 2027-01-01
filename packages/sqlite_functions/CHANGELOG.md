@@ -2,6 +2,23 @@
 
 What changed for a user of `rattlebell__sqlite_functions` in each release, the newest first.
 
+## 0.4.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0 and `rattlebell__sqlite_vm` 0.4.0 (#137, #143, #162)
+  - A function takes and gives a `Value` of this `rattlebell__sqlite_format`, and fails with a `CallError` of this
+    `rattlebell__sqlite_vm`. A program that names one of the two packages itself raises it along, and changes nothing
+    else for this package.
+
+### Features
+
+- prove LIKE, GLOB, and the sum of integers (#167)
+- prove how a format is read and an integer is written (#165)
+- prove that a quoted text stays in its quotes and a written one in its limit (#161)
+- prove that days and dates undo each other (#148)
+  - The work of SuarezPM.
+
 ## 0.3.0
 
 ### Breaking changes
