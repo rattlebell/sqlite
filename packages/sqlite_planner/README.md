@@ -413,7 +413,7 @@ can it end the process:
 
 - **Estimates.** Their arithmetic never panics, whatever the numbers. The estimate of a number is ten times its
   logarithm to the base 2, as its four highest bits give it to the nearest tenth, and never falls as the number grows.
-  That of a sum does not depend on the order of the two.
+  That of a sum does not depend on the order of the two and adds 0 to 10 to the larger one, modulo 2^16 as in SQLite.
 - **A row of `sqlite_stat1`.** Reading it never panics, whatever its text holds, and gives at most as many numbers as
   asked, each from the digits at its place, modulo 2^64.
 - **The samples of an index.** At most 1,000 with 4 MiB together are kept, and their bytes are counted exactly. A search
