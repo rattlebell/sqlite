@@ -12,6 +12,12 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     `sqlite_pager`, `sqlite_schema`, `sqlite_syntax`, and `sqlite_wal`, to 0.4.0 `sqlite_functions` and `sqlite_vm`, and
     to 0.2.0 `sqlite_fts5`, `sqlite_planner`, and `sqlite_rtree`.
 
+### Features
+
+- let a virtual table say which shadow tables it keeps (#119)
+  - `Table::keeps_shadow` tells for a module of a program which shadow tables `ALTER TABLE … RENAME TO` takes along. It
+    is true by default, so a module that is there already needs no change.
+
 ### Performance
 
 - plan a view and a query behind FROM as a part of the query around it (#113, #116)
@@ -42,6 +48,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - A table of the user keeps its name where the virtual table beside it does not keep it, and a virtual table in the
     place of a shadow table goes with its owner.
 - end a change that an authorizer ignores in part as SQLite does (#117)
+- count a column, a literal, or a call without arguments alone against `Limits::expression_depth` as SQLite does (#112)
+  - It is one level now wherever SQLite counts one, such as in a view or a trigger, so a text at the very edge of the
+    limit can be refused.
 - take the subtype of a value away by a CAST as SQLite does (#138)
   - `json_array(CAST(CAST(json('[1]') AS BLOB) AS TEXT))` gives `["[1]"]`, where it gave `[[1]]`.
 - keep the bytes of a damaged character behind a line break in JSON5 as SQLite does (#169)
