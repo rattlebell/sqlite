@@ -59,17 +59,13 @@ key, and on what a damaged record holds, they follow the function of SQLite that
 - **The pointer map.** `map_page_for` gives exactly the map page of a page, also around the lock bytes.
   `PointerMapEntry::read` gives exactly the entry of a page in any bytes, or `PointerMapPage` for a page that has none,
   `PageLength` where the bytes are fewer than the usable ones of the map page, and `PointerMapKind` or
-  `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one. By
-  `lemmas/Laws.antt`, a map page is neither the first page nor the one of the lock bytes, is its own map page, and has
-  no entry, nor has the first page. No two pages share a byte of their entries, and a write leaves the entry of every
-  other page of that map page. The page of the lock bytes has no entry where its map page would stand there and so moves
-  behind it. Elsewhere `read` and `write_to` take it as any other page, and it is for the caller not to ask for it.
+  `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one.
 - **Sets of pages.** A `PageSet` is the set that its calls make: `new` holds no page, `insert` adds exactly the one page
   and answers whether it is new, `contains` holds for exactly the pages that were added, and `len` is how many they are.
-  Each of them is total for every page, also one out of a damaged file. By `lemmas/Laws.antt`, the pages stand in
-  ascending order, each is a number from 1 to 2^32 - 1, and `len` grows by one exactly where the page is new. A set
-  never has more than 131072 blocks, a list of about 3 MiB, and each has no words or the 4 KiB of its 32768 pages. What
-  a `Vec` keeps in reserve comes on top, and no contract counts it.
+  Each of them is total for every page, also one out of a damaged file. The pages stand in ascending order, and each is
+  a number from 1 to 2^32 - 1: the type has no other value. A set never has more than 131072 blocks, a list of about 3
+  MiB, and each has no words or the 4 KiB of its 32768 pages. What a `Vec` keeps in reserve comes on top, and no
+  contract counts it.
 - **The start of a text and its quotes.** For any bytes, `until_nul` gives exactly what stands before the first NUL of a
   text, or all of it without one, `without_leading_spaces` what stands behind the white space at its start, and
   `without_start` what stands behind a given start, or `None` for a text that does not begin with it, which `begins_with`
@@ -130,6 +126,12 @@ total only under the three collations above. Each error is the one that the cont
 - A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
 - A leaf that is written to a trunk, as `add_leaf` does at its end and `take_leaf` in the place of the one that leaves,
   reads back from there, and every other leaf stays.
+- A page of the pointer map is neither the first page nor the one of the lock bytes, is its own map page, and has no
+  entry, nor has the first page. No two pages share a byte of their entries, and a write leaves the entry of every other
+  page of that map page. The page of the lock bytes has no entry where its map page would stand there and so moves
+  behind it. Elsewhere `PointerMapEntry::read` and `write_to` take it as any other page, and it is for the caller not to
+  ask for it.
+- An insertion into a `PageSet` adds one to `len` exactly where the page is new.
 - After a commit the header states the pages that the commit leaves.
 - A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
   the length of its header are numbers of 64 bits. That length counts itself.
