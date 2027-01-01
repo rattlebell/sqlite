@@ -16,6 +16,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - The work of SuarezPM. It holds for a journal that is deleted or overwritten, at `Synchronous::Full` and
     `Synchronous::Extra`, and not at `Synchronous::Normal`, where a power loss can damage a database in SQLite too. "What
     is proven" of the README names what it rests on.
+  - Its proof rests on what `rattlebell__sqlite_vfs` 0.2.1 states of a file, so the package takes no older one.
 
 ### Fixes
 

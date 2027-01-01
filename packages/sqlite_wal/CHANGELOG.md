@@ -13,6 +13,7 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
 ### Features
 
 - prove that a power loss keeps each commit that a sync covers (#147)
+  - Its proof rests on what `rattlebell__sqlite_vfs` 0.2.1 states of a file, so the package takes no older one.
 - prove that the writes of the hash slots mislead no reader (#146)
 - prove where the index holds a frame, and that a lookup finds it (#145)
 - prove what the header, the marks, and the counts of the index say (#144)

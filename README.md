@@ -130,7 +130,7 @@ answers.
    `packages/<name>/rattlebell.json` and run `node scripts/write-changelog.mjs <name>`. It writes the section of that
    version into `packages/<name>/CHANGELOG.md`, which it creates when missing (see "The title of a pull request" in
    CONTRIBUTING.md). A new package already holds the version `0.1.0` with its section, so its first release starts at
-   step 3.
+   step 3. Packages released together name each other at their new versions, also where an older one would do.
 2. Merge the branch to `main` through a pull request titled `release(<name>): <version>`.
 3. Wait for the run of CI on `main` for that merge to pass. Then tag the merge with `<name>-v<version>`, such as
    `sqlite_vfs-v0.1.0`, and push the tag.
