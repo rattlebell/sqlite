@@ -25,13 +25,31 @@ the payload behind that.
   the new header is longer or shorter. This write panics only where the place it is given for the header ends before it
   begins, or past the end of the bytes.
 
+### The escapes of a text
+
+`specs/Escape.antt` has the escapes of [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259), section 7, and those that
+[JSON5](https://spec.json5.org) adds. What a damaged escape stands for, and when two labels are the same, follows the
+function of SQLite that each word names.
+
+- **An escape gives exactly the character it names**, and the two halves of a surrogate pair give one. The character
+  behind a line break counts for an escape that is such a break, since that stands for nothing. Any bytes can be read:
+  an escape without a meaning gives `INVALID_CHARACTER`.
+- **Every read moves on.** By the law `escape_is_inside` an escape takes at least one byte, and none behind the end of
+  its text.
+- **Every character has an escape that reads back.** By the law `escape_reads_back` the `\uXXXX` of a character, or the
+  two of its surrogates, give that character, whatever stands behind them.
+- **A text of SQL** gets exactly the bytes of the characters that its escapes name. An escape without a meaning, which
+  only a damaged blob holds, adds nothing.
+- **Two labels are the same** exactly where their bytes are, or, where one of them has escapes, where the two stand for
+  the same characters up to the first NUL.
+
 ### Not proven yet
 
 - That a public function is total. None is yet, neither `register` nor `modules`, so a `#[total]` caller cannot call
-  one. The claims above are those of `src/element.rt`, inside the package.
-- In that file the number that the payload of an integer writes, which `parse_integer_payload` reads, and the longer
-  header that `stretched_to` gives an element to fill a place. The two have no contract yet.
-- Anything of the functions outside of that file, which have no contract.
+  one. The claims above are those of `src/element.rt` and `src/escape.rt`, inside the package.
+- In `src/element.rt` the number that the payload of an integer writes, which `parse_integer_payload` reads, and the
+  longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
+- Anything of the functions outside of these two files, which have no contract.
 
 No proof says that `specs/` says what JSONB is, which a reader has to compare.
 
