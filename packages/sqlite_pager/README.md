@@ -33,7 +33,8 @@ The first claims rest on these assumptions:
 
 - A file system leaves of a file what `LeftByPowerLoss` says, with one exception: no journal starts with the magic of a
   header unless its first sector took the write of it. Else the bytes that a file system shows behind the end of what
-  arrived could be a whole journal.
+  arrived could be a whole journal. That need not be chance: a file system that gives a new file its blocks before the
+  data has arrived may show what they held, such as the journal of an older transaction that was deleted.
 - Each page of the old database is in the journal before the commit writes it or cuts it off. So a commit that cuts off
   the page of the lock bytes, which has no record, is not covered.
 - The journal began with no magic, as the end of each transaction leaves it, and has one section. A transaction that
@@ -44,6 +45,8 @@ Not proven, only tested:
 
 - That `src/journal.rt`, `src/journal_commit.rt`, and `src/recovery.rt` take the steps in that order. The tests compare
   the writes and syncs of a commit with it in every mode and at every level.
+- `JournalMode::Persist` with a `journal_size_limit`. Once the header is overwritten, and synced where the level asks for
+  it, `sync_erased_journal` cuts a longer journal to the limit, and the steps of the proof do not have that cut.
 - `JournalMode::Truncate`. In the words for a crash, a cut can take the end of a journal and leave its header, and then
   only the checksums tell.
 - A journal that names a super-journal, savepoints, the cache, the locks, and WAL mode, of which
