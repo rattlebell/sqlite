@@ -56,11 +56,13 @@ SQLite that each one names.
   `PageLength` where the bytes are fewer than the usable ones of the map page, and `PointerMapKind` or
   `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one.
 - **The start of a text and its quotes.** For any bytes, `until_nul` gives exactly what stands before the first NUL of a
-  text, `without_leading_spaces` what stands behind the white space at its start, and `without_start` what stands behind
-  a given start, or `None` for a text that does not begin with it, which `begins_with` tells. `leading_integer` gives
-  exactly the number that a text begins with. `unquote` gives exactly what its quotes hold and how many bytes they take,
-  `in_quotes` exactly the quoted text, and `closing_quote` exactly the quote that closes what a quote opens. `is_space`,
-  `is_name_byte`, and `is_quote` hold for exactly the bytes that SQLite takes for one.
+  text, or all of it without one, `without_leading_spaces` what stands behind the white space at its start, and
+  `without_start` what stands behind a given start, or `None` for a text that does not begin with it, which `begins_with`
+  tells. `leading_integer` gives exactly the integer that a text begins with, to the base 10 or, behind a `0x` with no
+  sign before it, to the base 16, or `None` where there is none or 32 bits with a sign do not hold it. `unquote` gives
+  exactly what the quotes at the start of a text hold and how many bytes they take, or `None` where no quote opens.
+  `in_quotes` gives exactly the quoted text, and `closing_quote` exactly the quote that closes what a quote opens.
+  `is_space`, `is_name_byte`, and `is_quote` hold for exactly the bytes that SQLite takes for one.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
