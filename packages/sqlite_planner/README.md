@@ -406,6 +406,23 @@ they stand in the words of `sqlite_format`. For a database of UTF-8:
   wildcard too. Over a value that is no column of TEXT, the plan does not search a range that can hold a number, such
   as that of `LIKE '1%'`.
 
+### Figures that never stop a plan
+
+What `sqlite_stat1` and `sqlite_stat4` hold can come from anywhere. It can make a plan slow, but in none of these parts
+can it end the process:
+
+- **Estimates.** Their arithmetic never panics, whatever the numbers. The estimate of a number is ten times its
+  logarithm to the base 2, as its four highest bits give it to the nearest tenth, and never falls as the number grows.
+  That of a sum does not depend on the order of the two and adds 0 to 10 to the larger one, modulo 2^16 as in SQLite.
+- **A row of `sqlite_stat1`.** Reading it never panics, whatever its text holds, and gives at most as many numbers as
+  asked, each from the digits at its place, modulo 2^64.
+- **The samples of an index.** At most 1,000 with 4 MiB together are kept, and their bytes are counted exactly. A search
+  among them gives one of them or the place behind the last, and never panics where the collations are built in.
+- **The bounds of a statement.** What is taken from the expressions or the repeated bytes it may have is exactly what is
+  then missing, and never more than was left. Where too little is left, nothing is taken, and the error names the bound.
+- **A compound that merges.** Both halves of it have at least one query and are smaller than the whole.
+- **The lines of a plan.** Each has the number of its place, from 1 on, and belongs to one before it or to none.
+
 ### Not proven yet
 
 - The range of a pattern in a database of UTF-16. Cases over such databases hold it to the plans and rows of SQLite.
@@ -413,6 +430,16 @@ they stand in the words of `sqlite_format`. For a database of UTF-8:
   then stands at another place of the index, where the search misses it, as in SQLite.
 - The two comparisons that the planner makes of a range, and in which ranges the text of a number can stand, where an
   index has the number at another place.
+- That a partial index with IS NOT NULL is used only where it holds every row that counts, and that a LEFT JOIN which
+  becomes an inner one loses no row. Both rest on a walk over a `BoundExpression`, whose operands stand behind an `Arc`,
+  and of such a type the checker shows a contract nothing.
+- The walk over the rows of `sqlite_stat1` and `sqlite_stat4`, which finds the index that each one speaks of, and the
+  reading of one column of the samples. That neither ends the process is not proven either.
+- What the estimates of a real number, of the steps of a search, and of the width of an entry are, and which number an
+  estimate stands for.
+- What the average of a sampled column means, and how many entries a search among the samples finds before and alike.
+- The words behind the numbers in a row of `sqlite_stat1`, such as `unordered`.
+- That the halves of a compound are as even as in SQLite, and that a group of lines ends where SQLite ends it.
 - Every other part of a plan and of a program.
 
 ## What differs from SQLite
