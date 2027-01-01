@@ -425,13 +425,16 @@ they stand in the words of `sqlite_format`. For a database of UTF-8:
   counts as a value that is not known, so another way to the rows can be chosen. An index whose samples stand under two
   names, its own and that of its table WITHOUT ROWID, has all of them here, and in SQLite as many as the first name has.
   No ANALYZE writes such rows.
-- **The beginning of a pattern.** By the fixed beginning of a LIKE or GLOB SQLite searches an index, and for two kinds
-  of beginnings SQLite 3.55.0 finds other rows than a scan does. In a database of UTF-16BE it misses texts that fit
-  `x GLOB ?` with the value of `char(57344, 127, 127) || '*'`, and so where any other character from U+E000 on stands
-  in front of the two U+007F that end a beginning. And where a pattern holds bytes that are no UTF-8, LIKE reads them as
-  characters that stand at another place of the index, so the search misses a text that fits or gives one that does not.
-  Here no beginning ends with a U+007F in such a database, and none goes on past such bytes in any, so the search finds
-  the rows of a scan.
+- **The beginning of a pattern.** By the fixed beginning of a LIKE or GLOB SQLite searches an index, and for three
+  kinds of beginnings SQLite 3.55.0 finds other rows than a scan does. In a database of UTF-16BE it misses texts that
+  fit `x GLOB ?` with the value of `char(57344, 127, 127) || '*'`, and so where any other character from U+E000 on
+  stands in front of the two U+007F that end a beginning. Where a pattern holds bytes that are no UTF-8, LIKE reads them
+  as characters that stand at another place of the index, so the search misses a text that fits or gives one that does
+  not. And over a column of numbers, such as an INT one, it misses texts that fit `x LIKE ? ESCAPE '!'` with the value
+  of `'/!' || char(2047) || '%'`: the beginning ends at the escape, and the text behind all that begin with `/` is `0`,
+  which such a column compares as a number. Here no beginning ends with a U+007F in such a database, none goes on past
+  such bytes in any, and a range that has a number for one of its ends is not searched there, so the rows are those of a
+  scan.
 - **A virtual column that an index holds.** SQLite computes the expression of such a column and looks for it in the
   index. It does not find it where the column makes another value of it, as a REAL column over a CAST to INT does, or
   hides its type behind a COLLATE, or has the type ANY in a STRICT table. It has planned the index as covering all the
