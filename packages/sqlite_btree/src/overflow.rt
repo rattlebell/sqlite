@@ -2,20 +2,20 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__sqlite_format::{CellPayload, OverflowPage, PageNumber, PageSet, PointerMapEntry};
+use rattlebell__sqlite_format::{CellPayload, OverflowPage, PageGeometry, PageNumber, PageSet, PointerMapEntry};
 use rattlebell__sqlite_pager::Pager;
 
 use crate::allocation::{allocate_page, free_page};
 use crate::core::content_pages::next_content_page;
 use crate::core::page_choice::PageChoice;
 use crate::core::pages_in_use::PagesInUse;
-use crate::core::payload_part::{PartPlace, PayloadPart, SharedRanges};
+use crate::core::payload_part::{check_page_count, overflow_pages_up_to, PartPlace, PayloadPart, SharedRanges};
 use crate::core::tree_fault::TreeFault;
 use crate::error::{on_page, BtreeError};
 use crate::links::{Link, LinkWalk};
 use crate::pointer_map::{has_pointer_map, write_entry_if_mapped};
 use crate::seek::PathPagesInUse;
-use crate::tree_page::{geometry_of, TreePage};
+use crate::tree_page::TreePage;
 use crate::tree_pager::TreePager;
 
 /// The whole of `payload`, which a cell of `page` states.
@@ -23,8 +23,10 @@ pub(crate) fn read_whole(
     pager: &mut Pager,
     page: &TreePage,
     payload: &CellPayload,
-) -> Result<Vec<u8>, BtreeError> {
-    check_length(pager, page, payload)?;
+) -> Result<Vec<u8>, BtreeError>
+    ensures { specs.payload_part.IsWhole payload.now.length result }
+{
+    page_count_of(pager, page, payload)?;
     let mut whole = vec![0; payload.length as usize];
     read_part(pager, page, payload, &mut KnownChain::new(), 0, &mut whole)?;
     Ok(whole)
@@ -53,15 +55,19 @@ pub(crate) fn extend_start(
     known: &mut KnownChain,
     start: &mut PayloadStart,
     end: u64,
-) -> Result<(), BtreeError> {
+) -> Result<(), BtreeError>
+    ensures { specs.payload_part.Extends payload.now.length end start.old.bytes start.new.bytes result }
+    ensures length { start.new.length ≡ start.old.length }
+{
     let length_before = start.bytes.len();
     if end <= length_before as u64 {
         return Ok(());
     }
-    let part = PartPlace::new(payload.length, length_before as u64, (end - length_before as u64) as usize)
-        .ok_or(BtreeError::PastPayload)?;
-    check_length(pager, page, payload)?;
-    let page_count = part.pages_up_to_end(payload.local_length, &page.geometry);
+    if end > payload.length {
+        return Err(BtreeError::PastPayload);
+    }
+    page_count_of(pager, page, payload)?;
+    let page_count = overflow_pages_up_to(end, payload.local_length, &page.geometry);
     let page_end = payload.local_length as u64 + page_count * page.geometry.overflow_capacity() as u64;
     start.bytes.resize(page_end.min(payload.length) as usize, 0);
     let read = read_part(pager, page, payload, known, length_before as u64, &mut start.bytes[length_before..]);
@@ -80,7 +86,12 @@ pub(crate) fn read_part(
     known: &mut KnownChain,
     offset: u64,
     buffer: &mut [u8],
-) -> Result<(), BtreeError> {
+) -> Result<(), BtreeError>
+    ensures past {
+        payload.now.length < offset + length buffer.old
+          → specs.payload_part.RefusesPart pager.old pager.new buffer.old buffer.new result
+    }
+{
     let mut place = PartPlace::new(payload.length, offset, buffer.len()).ok_or(BtreeError::PastPayload)?;
     let SharedRanges { in_piece, in_part } = place.next_in(payload.local_length);
     buffer[in_part].copy_from_slice(&page.image[payload.local_range()][in_piece]);
@@ -100,18 +111,20 @@ pub(crate) fn read_part(
 /// pages before that. `BtCursor::aOverflow` of `btreeInt.h`.
 ///
 /// It holds as long as the entry keeps its chain and the cursor its path to it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct KnownChain {
     /// The first pages, in their order.
     pages: Vec<PageNumber>,
     /// How many of these a change may write, from the first one on.
     claimed_count: usize,
-    claimed: PageSet,
+    /// The first pages again, as far as a change asked for them. They differ from each other.
+    distinct: PageSet,
+    ghost are_distinct: { specs.walks.AreFirst pages (specs.page_set.pages_of distinct) },
 }
 
 impl KnownChain {
     pub(crate) fn new() -> KnownChain {
-        KnownChain { pages: Vec::new(), claimed_count: 0, claimed: PageSet::new() }
+        KnownChain { pages: Vec::new(), claimed_count: 0, distinct: PageSet::new() }
     }
 
     /// Has a walk that did not begin yet pass over up to `count` pages, as far as the one behind them is known, and
@@ -126,7 +139,9 @@ impl KnownChain {
     }
 
     /// The next page of a walk, which is known from then on with the one that it names.
-    fn step(&mut self, chain: &mut Chain, pager: &mut Pager) -> Result<Link, BtreeError> {
+    fn step(&mut self, chain: &mut Chain, pager: &mut Pager) -> Result<Link, BtreeError>
+        ensures { specs.walks.Learns self.old self.new }
+    {
         let link = chain.step(pager)?;
         self.note(chain.passed - 1, link.number);
         if let Some(next) = link.next.filter(|_| chain.pages_left > 0) {
@@ -135,7 +150,9 @@ impl KnownChain {
         Ok(link)
     }
 
-    fn note(&mut self, place: usize, number: PageNumber) {
+    fn note(&mut self, place: usize, number: PageNumber)
+        ensures { specs.walks.Learns self.old self.new }
+    {
         if place == self.pages.len() {
             self.pages.push(number);
         }
@@ -154,27 +171,45 @@ impl KnownChain {
         payload: &CellPayload,
         count: usize,
         used: &mut PathPagesInUse<'_>,
-    ) -> Result<&[PageNumber], BtreeError> {
+    ) -> Result<&[PageNumber], BtreeError>
+        ensures {
+            elim result [
+              | Ok pages ↦
+                  specs.walks.Claims count self.old.claimed_count (specs.pages_in_use.in_use used.new) pages.now
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures same_used { specs.pages_in_use.in_use used.new ≡ specs.pages_in_use.in_use used.old }
+    {
         let mut chain = Chain::new(pager, page, payload)?;
         self.go_ahead(&mut chain, count as u64);
-        for place in self.claimed_count..count {
+        for place in self.distinct.len()..count {
             // The last known page may be one that nobody read yet, so the walk comes by it too.
             while chain.passed <= place {
                 self.step(&mut chain, pager)?;
             }
             let number = self.pages[place];
-            if !self.claimed.insert(number) {
+            if !self.distinct.insert(number) {
                 return Err(BtreeError::corrupt(number, TreeFault::ChainLoops));
             }
         }
         // Behind the whole walk, so that a chain that loops or breaks off is named as that.
-        while self.claimed_count < count {
-            let number = self.pages[self.claimed_count];
-            on_page(number, used.pages().check_unused(number))?;
-            self.claimed_count += 1;
+        if self.claimed_count < count {
+            check_unused(&self.pages[self.claimed_count..count], used.pages())?;
+            self.claimed_count = count;
         }
         Ok(&self.pages[..count])
     }
+}
+
+/// Checks that a change uses none of `pages` besides.
+fn check_unused(pages: &[PageNumber], used: &PagesInUse) -> Result<(), BtreeError>
+    ensures { elim result [ | Ok _ ↦ specs.pages_in_use.AreUnused pages.now used.now.pages | Err _ ↦ ⊤ ] }
+{
+    for page in pages {
+        on_page(*page, used.check_unused(*page))?;
+    }
+    Ok(())
 }
 
 /// Frees the overflow chain of `payload`, if it has one, as `clearCellOverflow` of `btree.c`. A chain that
@@ -189,7 +224,8 @@ pub(crate) fn free_overflow(
         return Ok(());
     };
     let mut chain = KnownChain::new();
-    let pages = chain.claim(pager, page, payload, page_count_of(page, payload) as usize, used)?;
+    let page_count = page_count_of(pager, page, payload)?;
+    let pages = chain.claim(pager, page, payload, page_count as usize, used)?;
     // All of them count as used until each is free, so that none is taken for the trunk that names the others.
     for overflow_page in pages {
         on_page(*overflow_page, used.pages().claim(*overflow_page))?;
@@ -247,27 +283,28 @@ pub(crate) fn write_chain(
     pager: &mut Pager,
     used: &mut PagesInUse,
     spilled: &[u8],
-) -> Result<PageNumber, BtreeError> {
-    let geometry = geometry_of(pager)?;
+    geometry: &PageGeometry,
+) -> Result<PageNumber, BtreeError>
+    ensures {
+        specs.pages_in_use.TakesChain (specs.payload_part.capacity geometry.now) (length spilled.now) used.old.pages
+          used.new.pages result
+    }
+{
     let has_map = has_pointer_map(pager)?;
     let first_choice = if has_map { PageChoice::Near(PageNumber::FIRST) } else { PageChoice::Any };
     let first = allocate_page(pager, used, first_choice)?;
     let mut page = first;
-    let mut parts = spilled.chunks(geometry.overflow_capacity()).peekable();
-    while let Some(content) = parts.next() {
-        let next = match parts.peek() {
-            Some(_) => {
-                let place_behind = if has_map { next_content_page(page, &geometry) } else { None };
-                Some(allocate_page(pager, used, PageChoice::Near(place_behind.unwrap_or(page)))?)
-            }
-            None => None,
-        };
-        OverflowPage { next, content }.write_to(pager.write(page)?);
-        if let Some(next) = next {
-            write_entry_if_mapped(pager, next, PointerMapEntry::LaterOverflow { previous: page })?;
-            page = next;
-        }
+    let mut left = spilled;
+    while left.len() > geometry.overflow_capacity() {
+        let place_behind = if has_map { next_content_page(page, geometry) } else { None };
+        let next = allocate_page(pager, used, PageChoice::Near(place_behind.unwrap_or(page)))?;
+        let (content, behind) = left.split_at(geometry.overflow_capacity());
+        OverflowPage { next: Some(next), content }.write_to(pager.write(page)?);
+        write_entry_if_mapped(pager, next, PointerMapEntry::LaterOverflow { previous: page })?;
+        page = next;
+        left = behind;
     }
+    OverflowPage { next: None, content: left }.write_to(pager.write(page)?);
     Ok(first)
 }
 
@@ -283,12 +320,11 @@ pub(crate) struct Chain {
 impl Chain {
     /// The chain of `payload`, which a cell of `page` states, before its first page.
     pub(crate) fn new(pager: &Pager, page: &TreePage, payload: &CellPayload) -> Result<Chain, BtreeError> {
-        check_length(pager, page, payload)?;
         Ok(Chain {
             walk: LinkWalk::new(payload.first_overflow),
             last: page.number,
             passed: 0,
-            pages_left: page_count_of(page, payload),
+            pages_left: page_count_of(pager, page, payload)?,
         })
     }
 
@@ -319,15 +355,16 @@ impl Chain {
     }
 }
 
-/// How many overflow pages the length of `payload` needs, which a cell of `page` states.
-fn page_count_of(page: &TreePage, payload: &CellPayload) -> u64 {
-    page.geometry.overflow_page_count(page.header.kind(), payload.length)
-}
-
-/// Checks that the database has the pages `payload` needs, before anyone allocates its length.
-fn check_length(pager: &Pager, page: &TreePage, payload: &CellPayload) -> Result<(), BtreeError> {
-    if page_count_of(page, payload) > u64::from(pager.page_count()) {
-        return Err(BtreeError::corrupt(page.number, TreeFault::PayloadLength));
+/// How many overflow pages `payload` needs, which a cell of `page` states. The database has as many, which is known
+/// before anyone allocates its length.
+fn page_count_of(pager: &Pager, page: &TreePage, payload: &CellPayload) -> Result<u64, BtreeError>
+    ensures {
+        elim result [
+          | Ok count ↦ specs.payload_part.NeedsPages payload.now.length payload.now.local_length
+              (specs.payload_part.capacity page.now.geometry) count
+          | Err _ ↦ ⊤
+        ]
     }
-    Ok(())
+{
+    on_page(page.number, check_page_count(payload.length, payload.local_length, pager.page_count(), &page.geometry))
 }

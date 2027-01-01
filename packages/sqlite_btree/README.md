@@ -9,9 +9,11 @@ The functions of its API are partial so far, so a `#[total]` caller cannot call 
 
 ## What is proven
 
-`bell check` proves these claims in the words of `specs/`. They are of what `src/core/` decides: about the cells of one
-page, about neighbouring pages below one parent, whose cells are spread over new pages after a change, about which page
-something may use, and about a payload that is cut over the pages of a chain.
+`bell check` proves these claims in the words of `specs/`. The contracts in `src/` state those on one function, and
+`lemmas/Laws.antt` lists the others. Most are of what `src/core/` decides: about the cells of one page, about
+neighbouring pages below one parent, whose cells are spread over new pages after a change, about which page something
+may use, and about a payload that is cut over the pages of a chain. The last ones are of the functions that read and
+write the file by these decisions.
 
 Of the edits of a page (`page_edit.rt`, over the free bytes that `free_space.rt` keeps). A page is sound where its
 cells, its free blocks, and its fragments make up its whole cell content, and no byte belongs to two of them:
@@ -80,7 +82,8 @@ Of a part of a payload that stands in a cell and the overflow pages of its chain
 - A walk that writes changes the bytes of the part alone.
 - Whole pages in front of the part can be passed over, and change nothing of this.
 - A part that ends behind the payload has no place in it, which is known before any page is read.
-- The overflow pages that a cell and a length ask for are the fewest that hold the payload.
+- The overflow pages that a cell and a length ask for are the fewest that hold the payload. Where the database has fewer
+  pages than these, or the memory no address for each byte, the answer is `TreeFault::PayloadLength`.
 
 Of the free pages of a database with auto-vacuum (`free_pages.rt`, `content_pages.rt`), and of the plan that gives them
 back (`vacuum_plan.rt`):
@@ -101,16 +104,44 @@ the page is too short.
 All of these functions but `FreeSpace::write_to` and the edits of a page are also proven to end. Of those it is not
 stated, because they rest on functions of `sqlite_format` that state when they panic, but not that they end.
 
+Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `links.rt`, `long_walk.rt`,
+`pointer_map.rt`, `tree_page.rt`, `trees.rt`), whatever bytes the file holds:
+
+- A page that is allocated is none of those that the change stands on, and joins them. `Exactly` gives no other page
+  than its own. A page that is freed is not the first one, and leaves them. Where either fails, they are the same as
+  before.
+- The pages of a new overflow chain differ from each other, none of them was one that the change stands on, and fewer
+  would not hold the payload.
+- The pages of a chain that a change gets to write or to free differ from each other. Those that it did not get before
+  are none that it stands on.
+- `payload` answers as many bytes as the entry states. `extend_payload` leaves the bytes that were known, reaches the
+  end it was asked for, and does not pass the end of the payload. Where it fails, the start is the same as before.
+- A read of a part that ends behind the payload is `BtreeError::PastPayload`, before a page is read or a byte of the
+  buffer is written.
+- A walk along an overflow chain or the trunk list of the freelist goes from each page to the one that it names, and
+  asks its guard at each. So as long as no page changes, it passes at most three times as many pages as the file has.
+- Each page that a walk over a whole tree reads is none that it read before, stands at most 19 pages below the root, and
+  is of one kind with the root. The first page is only ever the root. Only with each hundredth page can the caller end
+  the walk.
+- A page of a tree has the header that its bytes state. The entry of a page in the pointer map stands on the map page
+  that the format has for it. A file that names the first page or a map page where an entry has to be is damaged there.
+- `create_tree` never answers the first page, and `drop_tree` never drops it. Where another root moves for that, it
+  moves to the page of the dropped one.
+- A fault in the bytes of a page is `BtreeError::Corrupt` and names that page.
+
 Not proven, only tested: that the pages are as evenly full as in SQLite, that a page which these edits alone filled has
-at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, and everything that reads or writes
-the file around these decisions, such as the cursors and the integrity check. The pager states no contract on what it
-reads and writes, so these claims about a file have no proof:
+at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, that the functions on a file never
+panic, and everything else about them, as about the cursors, the vacuum, and the integrity check. The pager states no
+contract on what it reads and writes, so these claims about a file have no proof:
 
 - that the set of free pages loses exactly the page that an allocation takes, gains exactly the one that is freed, and
   is as long as the header says,
+- that a page which is allocated is in no use that the change knows nothing of, such as in another tree, which only
+  holds as far as the file is sound,
 - that the pieces of a payload are the pages that its chain names, so that what was written to a file is read from it,
 - that a vacuum carries the content of each page to where its plan says, and mends what names the page,
-- that a tree is empty once it is cleared, and that exactly its pages are free then.
+- that a walk over a tree comes to each of its pages, that a tree is empty once it is cleared, and that exactly its
+  pages are free then.
 
 ## Example
 
