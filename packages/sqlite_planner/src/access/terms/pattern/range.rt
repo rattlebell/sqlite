@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+//! The range of the texts that fit a pattern, read from its bytes alone.
+
+use rattlebell__sqlite_format::{read_character, until_nul, TextEncoding};
+use rattlebell__sqlite_functions::LikeShape;
+use rattlebell__sqlite_vm::{parse_real, NumberExtent};
+
+ghost { from Rattle.rattlebell__sqlite_format.types use header-TextEncoding as Encoding };
+
+/// The texts that every text which fits a pattern stands between.
+pub(crate) struct PatternRange {
+    /// The first one, which is within: the fixed beginning of the pattern. Where the case of A to Z does not count it
+    /// is in upper case, which the collation reads in lower case.
+    pub(crate) lower: Vec<u8>,
+    /// One behind them all: the same beginning, in lower case where the case does not count, with its last character
+    /// raised to the next one.
+    pub(crate) upper: Vec<u8>,
+    /// Whether every text between them fits the pattern.
+    pub(crate) is_complete: bool,
+    /// Whether a and A differ.
+    pub(crate) is_case_sensitive: bool,
+    /// Whether the text of a number that fits the pattern can stand between them, or one of them is a number itself.
+    /// The index of a column of numbers has either at another place than a text.
+    pub(crate) can_hold_number: bool,
+}
+
+/// The characters of a pattern that do not stand for themselves, each of them ASCII and the escape none of the others.
+pub(crate) struct Specials {
+    shape: LikeShape,
+    /// The one behind ESCAPE.
+    escape: Option<u8>,
+
+    ghost are_apart: { specs.pattern_range.AreApart shape escape },
+}
+
+impl Specials {
+    /// `None` where a byte past ASCII would be one of them, which is no whole character and can stand within one of the
+    /// pattern, and where the escape is a wildcard too.
+    #[total]
+    pub(crate) fn new(shape: LikeShape, escape: Option<u8>) -> Option<Specials>
+        ensures { specs.pattern_range.Makes shape escape result }
+    {
+        let are_ascii = shape.any_text.is_ascii()
+            && shape.any_character.is_ascii()
+            && shape.set.is_none_or(|set| set.is_ascii())
+            && escape.is_none_or(|escape| escape.is_ascii());
+        if !are_ascii || escape.is_some_and(|escape| is_wildcard(&shape, escape)) {
+            return None;
+        }
+        Some(Specials { shape, escape })
+    }
+
+    /// The range of the texts that fit `pattern` in a database of `encoding`, or `None` where the pattern has no fixed
+    /// beginning.
+    #[total]
+    pub(crate) fn range_of(&self, pattern: &[u8], encoding: TextEncoding) -> Option<PatternRange>
+        ensures loses_none {
+            encoding ≡ Encoding.Utf8 → specs.pattern_range.LosesNone self.now pattern.now result
+        }
+        ensures takes_no_other {
+            encoding ≡ Encoding.Utf8 → specs.pattern_range.TakesNoOther self.now pattern.now result
+        }
+        ensures is_there { encoding ≡ Encoding.Utf8 → specs.pattern_range.IsThere self.now pattern.now result }
+    {
+        let pattern = until_nul(pattern);
+        let (mut fixed, rest) = self.split_beginning(pattern, encoding);
+        // The byte behind U+007F alone is no character, and joins the one before it on the way to UTF-16.
+        let ends_in_delete = matches!((encoding, fixed.last()), (TextEncoding::Utf16Be, Some(0x7f)));
+        if ends_in_delete {
+            remove_last_deletes(&mut fixed);
+        }
+        let last = *fixed.last()?;
+
+        let LikeShape { any_text, is_case_sensitive, .. } = self.shape;
+        let is_complete = matches!(rest, [only] if *only == any_text)
+            // The pattern asks for the U+007F that the bounds lack.
+            && !ends_in_delete
+            // Another character with the same first byte stands between them too.
+            && !matches!(encoding, TextEncoding::Utf16Le)
+            // The case of an A, which comes behind @, would count in the upper bound.
+            && (is_case_sensitive || last != b'@');
+        let goes_on = fixed.len() < pattern.len();
+        let (mut lower, mut upper) = (fixed.clone(), fixed);
+        if !is_case_sensitive {
+            lower.make_ascii_uppercase();
+            upper.make_ascii_lowercase();
+        }
+        raise_last_character(&mut upper);
+        let can_hold_number = self.can_hold_number(&lower, &upper, goes_on, rest);
+        Some(PatternRange { lower, upper, is_complete, is_case_sensitive, can_hold_number })
+    }
+
+    /// Whether the text of a number that fits the pattern can stand between two bounds, or one of them is a number
+    /// itself. The pattern `goes_on` behind what both begin with and has `rest` behind its fixed beginning.
+    #[total]
+    fn can_hold_number(&self, lower: &[u8], upper: &[u8], goes_on: bool, rest: &[u8]) -> bool {
+        if matches!((rest, self.escape), ([first, ..], Some(escape)) if *first == escape) {
+            // The beginning leaves an escape only at the end of the pattern, which no text fits then, or in front of a
+            // character past ASCII, which no number has. But a column of numbers compares a bound that is one as such.
+            return is_number(lower) || is_number(upper);
+        }
+        is_numeric_prefix(lower, goes_on) || is_numeric_prefix(upper, goes_on)
+    }
+
+    /// The characters at the start of `pattern` that stand for themselves, without the escapes in front of them, and
+    /// what stands behind them.
+    #[total]
+    fn split_beginning<'p>(&self, pattern: &'p [u8], encoding: TextEncoding) -> (Vec<u8>, &'p [u8])
+        requires { specs.text.until_nul pattern.now ≡ pattern.now }
+        ensures begins { specs.pattern_range.IsBeginning self.now pattern.now result.0 result.1.now }
+        ensures is_there {
+            encoding ≡ Encoding.Utf8 → result.0 ≡ []
+              → (character : ℕ) → ¬ (specs.pattern_range.Begins self.now pattern.now character)
+        }
+        ensures has_one {
+            (result.0 ≡ []) ⊎ ((character : ℕ) × specs.pattern_range.Begins self.now pattern.now character)
+        }
+    {
+        let mut fixed = Vec::with_capacity(pattern.len());
+        let mut rest = pattern;
+        while let Some((character, behind)) = self.split_fixed(rest, encoding) {
+            fixed.extend_from_slice(character);
+            rest = behind;
+        }
+        (fixed, rest)
+    }
+
+    /// The bytes of the character that `pattern` begins with for itself alone, and what stands behind it, or `None`
+    /// where it begins with another one, with one that has no next character in every encoding, or with bytes that are
+    /// no UTF-8. An escape at its end stands for nothing.
+    #[total]
+    fn split_fixed<'p>(&self, pattern: &'p [u8], encoding: TextEncoding) -> Option<(&'p [u8], &'p [u8])>
+        requires { specs.text.until_nul pattern.now ≡ pattern.now }
+        ensures { specs.pattern_range.SplitsFixed self.now encoding pattern.now result }
+    {
+        let (first, behind) = pattern.split_first()?;
+        if is_wildcard(&self.shape, *first) {
+            return None;
+        }
+        let written = if self.escape.is_some_and(|escape| escape == *first) { behind } else { pattern };
+        let (code, size) = read_character(written)?;
+        let (character, behind) = written.split_at_checked(size)?;
+        // Bytes that are no UTF-8 stand for a character too, but not at its place.
+        let is_whole = std::str::from_utf8(character).is_ok();
+        let has_next = code < 0xfffd && code != 0x7ff && code != 0xd7ff;
+        // Texts of UTF-16LE do not stand in the order of their characters.
+        let is_in_order = code < 0x80 || !matches!(encoding, TextEncoding::Utf16Le);
+        if is_whole && has_next && is_in_order { Some((character, behind)) } else { None }
+    }
+}
+
+/// Whether `character` is one that the language of a pattern always has.
+#[total]
+fn is_wildcard(shape: &LikeShape, character: u8) -> bool
+    ensures { result ≡ specs.pattern_range.is_wildcard shape.now character }
+{
+    character == shape.any_text || character == shape.any_character || shape.set.is_some_and(|set| set == character)
+}
+
+/// Whether a text is a number or can go on to be one, as it can where the pattern `goes_on` behind it.
+/// `isNumericPrefix`.
+#[total]
+fn is_numeric_prefix(text: &[u8], goes_on: bool) -> bool {
+    if is_number(text) || goes_on && is_number(&[text, b"0"].concat()) {
+        return true;
+    }
+    let unsigned = text.strip_prefix(b"-").unwrap_or(text);
+    !unsigned.is_empty() && b"inf".get(..unsigned.len()).is_some_and(|start| start.eq_ignore_ascii_case(unsigned))
+}
+
+#[total]
+fn is_number(text: &[u8]) -> bool {
+    matches!(parse_real(text, TextEncoding::Utf8).extent, NumberExtent::Whole)
+}
+
+/// Takes each U+007F from the end of a text of UTF-8.
+#[total]
+fn remove_last_deletes(text: &mut Vec<u8>) {
+    while matches!(text.last(), Some(0x7f)) {
+        text.pop();
+    }
+}
+
+/// Makes a text of UTF-8 the first one behind all that begin with it, where its last character has a next one.
+#[total]
+fn raise_last_character(text: &mut Vec<u8>)
+    ensures { specs.pattern_range.IsRaised text.old text.new }
+{
+    let length = text.len();
+    while matches!(text.last(), Some(0xbf)) {
+        text.pop();
+    }
+    if let Some(byte) = text.last_mut() {
+        *byte = byte.wrapping_add(1);
+    }
+    text.resize(length, 0x80);
+}

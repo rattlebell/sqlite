@@ -9,7 +9,8 @@ with the message of SQLite, never a panic.
 so can the lines of a plan. Treat them as you treat the statement and the schema, which can hold personal data. The text
 of a module that fails can hold what its arguments do. `PlanError::message` alone gives that, so do not log it.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Its functions are partial, so a `#[total]` caller cannot call them yet. What is proven of a part inside of it stands
+under "What is proven".
 
 This version plans a query over up to 64 tables, with every kind of join, as SQLite chooses, and what needs no table. A
 stored table is read by rowids, by indexes, and by the key of a table WITHOUT ROWID, and a
@@ -387,6 +388,33 @@ A check reads a file that can be damaged anywhere. It ends for any, since a walk
 most as many messages as it may. What cannot be read is a message or an error of the program. In a tree that names one
 page many times, which is damage, a walk can take very long, as in SQLite.
 
+## What is proven
+
+`bell check` proves what the contracts in `src/` state in the words of `specs/`.
+
+### The range of a pattern
+
+Where a pattern of LIKE or GLOB begins with fixed characters, an index is searched between two texts in place of all
+its entries. `specs/PatternRange.antt` says which texts fit the pattern in the words of `sqlite_functions`, and where
+they stand in the words of `sqlite_format`. For a database of UTF-8:
+
+- **No text that fits is lost.** Every one stands in the range, by its bytes where the case counts and by NOCASE where
+  it does not. This holds for a text of valid UTF-8, and for any bytes where the beginning of the pattern is ASCII.
+- **No other text is taken.** Where the plan leaves out the LIKE itself, every such text in the range fits the pattern.
+- **When there is a range.** There is one exactly where the pattern begins with a character that stands for itself and
+  has a next one in every encoding. A wildcard or an escape past ASCII gives none, nor does an escape that is a
+  wildcard too. Over a value that is no column of TEXT, the plan does not search a range that can hold a number, such
+  as that of `LIKE '1%'`.
+
+### Not proven yet
+
+- The range of a pattern in a database of UTF-16. Cases over such databases hold it to the plans and rows of SQLite.
+- A damaged text or a BLOB beside a beginning past ASCII. It can write a character in other bytes than UTF-8 does and
+  then stands at another place of the index, where the search misses it, as in SQLite.
+- The two comparisons that the planner makes of a range, and in which ranges the text of a number can stand, where an
+  index has the number at another place.
+- Every other part of a plan and of a program.
+
 ## What differs from SQLite
 
 - **The samples of `sqlite_stat4`** decide here wherever they are there. The `sqlite3` of sqlite.org does not read them,
@@ -398,6 +426,16 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   counts as a value that is not known, so another way to the rows can be chosen. An index whose samples stand under two
   names, its own and that of its table WITHOUT ROWID, has all of them here, and in SQLite as many as the first name has.
   No ANALYZE writes such rows.
+- **The beginning of a pattern.** By the fixed beginning of a LIKE or GLOB SQLite searches an index, and for three
+  kinds of beginnings SQLite 3.55.0 finds other rows than a scan does. In a database of UTF-16BE it misses texts that
+  fit `x GLOB ?` with the value of `char(57344, 127, 127) || '*'`, and so where any other character from U+E000 on
+  stands in front of the two U+007F that end a beginning. Where a pattern holds bytes that are no UTF-8, LIKE reads them
+  as characters that stand at another place of the index, so the search misses a text that fits or gives one that does
+  not. And over a column of numbers, such as an INT one, it misses texts that fit `x LIKE ? ESCAPE '!'` with the value
+  of `'/!' || char(2047) || '%'`: the beginning ends at the escape, and the text behind all that begin with `/` is `0`,
+  which such a column compares as a number. Here no beginning ends with a U+007F in such a database, none goes on past
+  such bytes in any, and a range that has a number for one of its ends is not searched there, so the rows are those of a
+  scan.
 - **A virtual column that an index holds.** SQLite computes the expression of such a column and looks for it in the
   index. It does not find it where the column makes another value of it, as a REAL column over a CAST to INT does, or
   hides its type behind a COLLATE, or has the type ANY in a STRICT table. It has planned the index as covering all the
