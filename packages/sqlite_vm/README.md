@@ -31,7 +31,7 @@ Of the numbers in texts. These functions are total, for any bytes and any real:
 
 `lemmas/Laws.antt` holds two laws on them for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_vm.specs.Lemmas.Laws`: an integer that an `i64` holds reads back from its text in each
-encoding, with nothing left behind it, and the text of a real that is a number is ASCII and has a point in it.
+encoding, with nothing left behind it, and the text of a finite real is ASCII and has a point in it.
 
 Of the program that a builder makes:
 
@@ -133,8 +133,8 @@ key has no more values than the order has columns.
 Where a text has a point, an exponent, or an integer of 2^53 or more, it is not proven how close the real comes to the
 number that stands there, nor that two calls of `parse_real` on that text give the same one. Of a real it is not proven
 which digits it has, nor that it reads back from its text. SQLite does not always take the nearest real, nor the closest
-digits, and no document says how far off it may be. Tests alone hold that a real reads back, and that both are what
-SQLite gives.
+digits, and no document says how far off it may be. Tests alone try samples of both: that a real other than -0.0 and a
+NaN reads back from its text bit for bit, and that the real of a text and the digits of a real are those of SQLite.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
