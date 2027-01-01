@@ -36,10 +36,11 @@ key, and on what a damaged record holds, they follow the function of SQLite that
   they are fewer than the usable bytes of the page, `PageFlags` for a kind that no page has, `CellCount`,
   `ContentStart`, or `FragmentedBytes` for a number that the page has no room for, and `MissingPage` for a right child
   of 0. A `PageHeader` states only what its page has room for: the type has no other value. `with_fields` gives exactly
-  the header of the same page with other fields, or the first of these faults, and `FreeBlock` for a first free block
-  that two bytes cannot name. `write_to` writes exactly its bytes, and panics only where the page ends before its cell
-  pointers begin. `cell_offset` finds a cell only inside of the cell content. `free_blocks` gives exactly the free
-  blocks up to the first fault, and ends for every damaged page.
+  the header of the same page with other fields, or the first of the faults `CellCount`, `ContentStart`,
+  `FragmentedBytes`, and `FreeBlock`, the last one for a first free block that two bytes cannot name. `write_to` writes
+  exactly its bytes, and panics only where the page ends before its cell pointers begin. `cell_offset` finds a cell only
+  inside of the cell content. `free_blocks` gives exactly the free blocks up to the first fault, and ends for every
+  damaged page.
 - **Cells.** `Cell::parse` gives exactly the parts of the cell in any bytes, or `CellLength` where one runs past the
   usable bytes of the page, or `MissingPage` where a page that the cell names is 0. `NewCell` gives exactly the bytes of
   a new cell and the part of the payload that its overflow chain has to hold.
@@ -60,6 +61,12 @@ key, and on what a damaged record holds, they follow the function of SQLite that
   `PointerMapEntry::read` gives exactly the entry of a page in any bytes, or `PointerMapPage` for a page that has none,
   `PageLength` where the bytes are fewer than the usable ones of the map page, and `PointerMapKind` or
   `PointerMapParent` for an entry that the format does not have. `write_to` writes exactly the 5 bytes of one.
+- **Sets of pages.** A `PageSet` is the set that its calls make: `new` holds no page, `insert` adds exactly the one page
+  and answers whether it is new, `contains` holds for exactly the pages that were added, and `len` is how many they are.
+  Each of them is total for every page, also one out of a damaged file. The pages stand in ascending order, and each is
+  a number from 1 to 2^32 - 1: the type has no other value. A set keeps one bit for each page, in blocks of 32768 pages.
+  It never has more than 131072 blocks, whose list takes about 3 MiB, and each block is empty or has all of its 4 KiB.
+  What a `Vec` keeps in reserve comes on top, and no contract counts it.
 - **The start of a text and its quotes.** For any bytes, `until_nul` gives exactly what stands before the first NUL of a
   text, or all of it without one, `without_leading_spaces` what stands behind the white space at its start, and
   `without_start` what stands behind a given start, or `None` for a text that does not begin with it, which `begins_with`
@@ -120,6 +127,12 @@ total only under the three collations above. Each error is the one that the cont
 - A key that moves between a leaf and an interior page of an index has the bytes that a new one has there.
 - A leaf that is written to a trunk, as `add_leaf` does at its end and `take_leaf` in the place of the one that leaves,
   reads back from there, and every other leaf stays.
+- A page of the pointer map is neither the first page nor the one of the lock bytes, is its own map page, and has no
+  entry, nor has the first page. No two pages share a byte of their entries, and a write leaves the entry of every other
+  page of that map page. The page of the lock bytes has no entry where its map page would stand there and so moves
+  behind it. Elsewhere `PointerMapEntry::read` and `write_to` take it as any other page, and it is for the caller not to
+  ask for it.
+- An insertion into a `PageSet` adds one to `len` exactly where the page is new.
 - After a commit the header states the pages that the commit leaves.
 - A record reads back as the values it was written from, but for a NaN, which is NULL in it, where each of its types and
   the length of its header are numbers of 64 bits. That length counts itself.
@@ -140,10 +153,11 @@ total only under the three collations above. Each error is the one that the cont
   key has a value for each column or for each wanted value. So does the record that is written of a key, where its types
   and the length of its header are numbers of 64 bits.
 
-Not proven yet, so partial, and a `#[total]` caller cannot call them: `PageSet`, the loose `==` of `Value`, and what
-`Debug` and `Display` write. The `Default` of `NewDatabase` is total, but no contract says what it holds, and no law
-says that `compare_damaged_record` and `compare_record` agree on a whole record. Tests alone hold these. No proof says
-that `specs/` says what the document of the format or the functions of SQLite say, which a reader has to compare.
+Not proven yet, so partial, and a `#[total]` caller cannot call them: the loose `==` of `Value`, and what `Debug` and
+`Display` write. The `Default` of `NewDatabase` is total, but no contract says what it holds, and no law says that
+`compare_damaged_record` and `compare_record` agree on a whole record. Tests alone hold these. No proof says that two
+sets of pages are equal by `==` exactly where they have the same pages, nor that `specs/` says what the document of the
+format or the functions of SQLite say, which a reader has to compare.
 
 ## Example
 
