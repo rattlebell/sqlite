@@ -11,7 +11,7 @@ log that may not hold the one may not hold the other.
 ## What is proven
 
 `bell check` proves these claims, which the contracts in `src/text.rt`, `src/settings.rt`, `src/tokens.rt`,
-`src/literals.rt`, `src/tree/name.rt`, and `src/complete.rt` state in the words of `specs/`:
+`src/literals.rt`, and `src/complete.rt` state in the words of `specs/`:
 
 - A `Text` never holds a NUL. `Text::new` returns `None` exactly for bytes that hold one, and else a text of exactly
   these bytes, which `as_bytes` returns.
@@ -26,13 +26,12 @@ log that may not hold the one may not hold the other.
   case of its letters.
 - The tokens of a text stand side by side, each takes a byte at least, and together they are the text up to its first
   NUL. What stands behind that NUL changes none of them.
-- What the parser reads out of a token that is a blob or a number follows `specs/Literals.antt`. A blob gives the bytes
-  that its pairs of digits write. A number gives its form and its digits without the separators, or, exactly where a
-  separator lacks a digit on one of its sides, the text that the message of SQLite shows. The digits are proven for a
-  token of ASCII, which each number is, as the law `number_is_ascii` says. Both readings end, and only a token outside
-  of the text can make them panic, or, where a blob is due, a token that is none.
-- A name that the parser reads says what `unquote` of `sqlite_format` gives, or the word as it is written, and how it
-  was quoted.
+- What the parser reads out of the token of a literal or of a name follows `specs/Literals.antt`. A name and a string say
+  what `unquote` of `sqlite_format` gives, or the word as it is written, and a name also how it was quoted. A blob gives
+  the bytes that its pairs of digits write. A number gives its form and its digits without the separators, or, exactly
+  where a separator lacks a digit on one of its sides, the text that the message of SQLite shows. The digits are proven
+  for a token of ASCII, which each number is, as the law `number_is_ascii` says. Each of these readings ends, and none
+  can panic but that of a blob, and that one only for a token that is no blob.
 - `is_complete` is total, and its answer is the one that the state table of `sqlite3_complete` gives for the parts of
   the text. Both the table and the parts are written down in `specs/Complete.antt`.
 
