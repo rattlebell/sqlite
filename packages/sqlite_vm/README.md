@@ -40,7 +40,8 @@ never panic where the collation is one of SQLite itself:
   integer 0 where there is no number, and else the real. `truth_of` is true exactly where the number is not 0, and
   `text_of` gives the text that SQL writes for a number, and the bytes of a text or a blob. NULL is 0, 0.0, or `None`.
 - **A text that is a number as a whole** becomes that number in `whole_number_of`, and everything else stays as it is,
-  the text `Inf` too. Digits that a NUL ends are an integer only from -2^51 up to below 2^51.
+  the text `Inf` too. Digits that an `i64` holds are exactly their integer. Digits that a NUL ends are an integer only
+  from -2^51 up to below 2^51.
 - **An affinity** converts a value exactly where SQLite does. NULL and a blob stay as they are, and so does a text that
   is no number as a whole. A real becomes an integer only where one equals it, and -0.0 never does.
 - **`CAST`** converts every value but NULL, at any loss: to an integer, a real, and a blob as `integer_of`, `real_of`,
@@ -52,10 +53,11 @@ never panic where the collation is one of SQLite itself:
   Under one of SQLite itself it answers by the order that `ValueOrder::compare` gives the two values once the affinity
   has converted them: NULL before the numbers, which order by their exact values, then the texts by the collation, then
   the blobs.
-- **An operator** has its exact result. Two integers give an integer where an `i64` holds it, and every other pair of
-  numbers the correctly rounded real. A NULL gives NULL, and so do a NaN and a division by 0. `%`, `~`, `&`, `|`, and
-  the shifts take each side as an integer. `NOT`, `AND`, `OR`, and `IS TRUE` with its kind follow the three-valued
-  logic. Nothing fails but `||`, and that exactly where its text would be longer than the limit.
+- **An operator** has its exact result. `+`, `-`, `*`, and `/` of two integers give an integer where an `i64` holds it.
+  For all other numbers they take each side as a real, as `real_of` does, and give the correctly rounded result of the
+  two reals. A NULL gives NULL, and so do a NaN and a division by 0. `%`, `~`, `&`, `|`, and the shifts take each side
+  as an integer. `NOT`, `AND`, `OR`, and `IS TRUE` with its kind follow the three-valued logic. Nothing fails but `||`,
+  and that exactly where its text would be longer than the limit.
 
 `lemmas/Laws.antt` holds laws for the proofs of a caller, who imports it from
 `Rattle.rattlebell__sqlite_vm.specs.Lemmas.Laws`:
@@ -143,8 +145,9 @@ Of the machine. These decisions, and the search for a ring, are functions within
   alone and brings back what was noted as it was opened.
 - **What a record holds** is the value as the affinity of its column converts it, but that a real of a column of the
   affinity `Real` is an integer there exactly where six bytes hold the one equal to it, and never for -0.0.
-- **A seek by rowid** reaches exactly the rowids that its bound takes beside the value as it is, also beside a real
-  between two integers, a text, or a blob, and it looks to the same side.
+- **A seek by rowid** reaches exactly the rowids that its bound takes beside the value, and it looks to the same side. A
+  text that is a number as a whole counts as that number, which is not rounded, so a real can lie between two rowids.
+  Any other text comes after every rowid, and so does a blob. Beside NULL no rowid is reached.
 - **The rowid of a new row** is exactly one more than the largest one of the table, and with `AUTOINCREMENT` than the
   highest one that it ever had where that is more. Behind the largest `i64` the table counts as full with
   `AUTOINCREMENT`, and without it a random rowid is tried, one from 1 to 2^62.
@@ -167,8 +170,8 @@ routine does not have, or where no instruction is left.
 
 `DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one,
 `TableDeclaration::key_instead_of_rowid` answers `None` exactly for a table with a rowid, and `SubtypedValue::from`
-gives the value with nothing noted beside it. `Number::into_value` gives the same number as a value, and
-`ValueOrder::new` holds what it was given. They are total, as are `TableDeclaration::columns` and
+gives the value with nothing noted beside it. `Number::into_value` gives the same number as a value, `lent` lends a
+value as it is, and `ValueOrder::new` holds what it was given. They are total, as are `TableDeclaration::columns` and
 `RegisterRange::len`, so a `#[total]` caller can call them.
 
 Not proven: every other function is partial, and one not named here states no contract, so a `#[total]` caller cannot
