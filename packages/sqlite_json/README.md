@@ -26,8 +26,11 @@ the payload behind that.
 
 ### Not proven yet
 
-- Every function that stands in none of these lists, `register` and `modules` among them, so a `#[total]` caller cannot
-  call one yet.
+- That a public function is total. None is yet, neither `register` nor `modules`, so a `#[total]` caller cannot call
+  one. The claims above are those of `src/element.rt`, inside the package.
+- In that file the number that the payload of an integer writes, which `parse_integer_payload` reads, and the longer
+  header that `stretched_to` gives an element to fill a place. The two have no contract yet.
+- Every function that stands in none of these lists.
 
 No proof says that `specs/` says what JSONB is, which a reader has to compare.
 
