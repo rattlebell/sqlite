@@ -70,7 +70,7 @@ Of the rows of a schema table, in `src/definition/schema_row.rt`, `src/stored/ro
   `SchemaRows::rows`.
 - **`SchemaRows::push`** counts 4 bytes and those of the texts and the blobs of a row, also of one that it refuses. It is
   an error exactly where all that was counted is more than the database has. Then the rows before stay, and each further
-  one is refused too. Otherwise the row stands behind the others.
+  one is refused too. The law `stays_refused` says the latter. Otherwise the row stands behind the others.
 - **All rows that were taken** have together no more bytes than the database, as long as none was refused. The law
   `rows_fit` says so.
 - **A column of a row** that is a text or a blob holds its bytes in UTF-8 up to the first NUL, and NULL gives none.
