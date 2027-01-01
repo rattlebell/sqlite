@@ -18,8 +18,8 @@ below one parent, whose cells are spread over new pages after a change. Of which
 - The cells of each page fit on it with their pointers. Only a page that stands alone can be empty, where there are no
   cells.
 - No other way to spread the cells needs fewer pages.
-- With ascending inserts each page but the last has no room for the cell behind its own. The one before the last can
-  have given its last cell away, where the last page would have none else.
+- With ascending inserts each page but the last has no room for the cell behind its own, or the page behind it holds one
+  cell alone, which came from this one.
 - `TreeFault::FreeBytes` comes back only where a cell is larger than the room of a page, or where there is no way to
   spread the cells.
 
@@ -40,8 +40,8 @@ Of the pages that are spread anew (`sibling_cells.rt`):
   was in the parent.
 - Above the leaves of a table the cell behind a page names that page with the rowid of its last row. Elsewhere it is the
   entry behind the page, and the page below that entry is the last one below the page.
-- A page of another kind than its neighbours is `TreeFault::WrongKind`, and a cell of the parent that is none of its
-  kind a `TreeFault::Format`.
+- A page of another kind than its neighbours is `TreeFault::WrongKind`. A cell between two pages that is no cell of an
+  interior page is `TreeFault::Format`, except between the leaves of a table, where nothing reads it.
 
 Each of these functions ends, and none panics but `replace_dividers`, and that one only where its caller names cells that
 the parent does not have.
