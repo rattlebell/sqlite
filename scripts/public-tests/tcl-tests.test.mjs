@@ -64,13 +64,18 @@ describe('readTclTests', () =>
     });
   }
 
-  it('runs a test that reads the time, and leaves out its answer', () =>
+  const unsteady = [
+    ['CREATE TABLE t(a); SELECT CURRENT_TIME IS NOT FALSE', 'has an answer that depends on the hour of the day'],
+    ['SELECT DISTINCT abs(random())%5 AS r1 FROM t ORDER BY r1', 'has an answer that depends on chance'],
+  ];
+
+  for (const [sql, reason] of unsteady)
   {
-    assert.deepEqual(summarize('do_execsql_test 1 {CREATE TABLE t(a); SELECT CURRENT_TIME IS NOT FALSE} {1}'), [
-      [1, 1, 'has an answer that depends on the hour of the day', false],
-      [1, 'taken', 'CREATE TABLE t(a); SELECT CURRENT_TIME IS NOT FALSE', ''],
-    ]);
-  });
+    it(`runs ${sql}, and leaves out its answer`, () =>
+    {
+      assert.deepEqual(summarize(`do_execsql_test 1 {${sql}} {1}`), [[1, 1, reason, false], [1, 'taken', sql, '']]);
+    });
+  }
 
   it('judges the call of a procedure by its body', () =>
   {

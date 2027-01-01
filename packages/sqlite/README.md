@@ -1029,8 +1029,8 @@ not left out. The counts here are those of a run at version 0.1.0:
 - **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer or
   has none there.
 - **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, and 8,073 stand behind one that is left out
-  and may have changed the database. The other 2,182 compare a plan, use a second connection or file, need what only the
-  test program of SQLite has, or have an answer that depends on the hour of the day. A loop counts as the tests that are
+  and may have changed the database. The other 2,182 have one of the further `reasons` in
+  `scripts/public-tests/tcl-tests.mjs`, each of which a run prints with its count. A loop counts as the tests that are
   written in it.
 
 ## How fast it is
