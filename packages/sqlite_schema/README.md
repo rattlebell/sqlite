@@ -65,7 +65,8 @@ Of types and places:
 - Which text a declared type has once its quotes are gone, and that reading it never panics.
 - That the order of ANALYZE and REINDEX is the one of the hash table of SQLite. No document promises it, and the tests
   hold it against SQLite 3.55.0.
-- That ANALYZE and REINDEX visit what these places name, since they take an `impl Iterator`, which can state nothing.
+- That ANALYZE and REINDEX visit the relation at each place of that order, since the functions that give them these
+  relations return an `impl Iterator`, which can state nothing.
 
 No proof says that `specs/` says what a name or a type means in SQLite, which a reader has to compare.
 
