@@ -8,8 +8,30 @@ resolves no name, and chooses no plan: the planner builds programs with the buil
 
 ## What is proven
 
-`bell check` proves the claims below. They are about what the builder and the machine decide, over values alone, and not
-about how they carry that out. Each contract stands beside its function, in the words of `specs/`.
+`bell check` proves the claims below. Those about the builder and the machine are about what they decide, over values
+alone, and not about how they carry that out. Each contract stands beside its function, in the words of `specs/`.
+
+Of the numbers in texts. These functions are total, for any bytes and any real:
+
+- **The integer that a text begins with** is exactly what `parse_integer` gives, in each encoding. White space may stand
+  before it. An integer that no `i64` holds gives the nearest one that an `i64` does. The extent says `None` exactly
+  where the text begins with no integer, `TooLarge` or `JustTooLarge` where no `i64` holds it, whatever stands behind
+  it, and else `Whole` exactly where nothing but white space does.
+- **The real that a text begins with** is there for `parse_real` exactly where SQLite reads one, and its form and extent
+  are exactly those of SQLite. The real has the sign of the text and is never a NaN. It is exact for an infinity, for a
+  number whose digits are all 0, and for digits alone that write an integer below 2^53.
+- **The digits of a real** are `None` for `RealDigits::of` exactly where it is an infinity or a NaN. Else there is at
+  least one and no more than the count and the limit ask for, where each of these asks for one at least. Where the
+  places that the count asks for all stand before the first digit, nothing is said of how many there are. Neither the
+  first nor the last is a 0, but for the number 0, which has the digit 0 alone. It is negative exactly where the real is
+  below 0.
+- **The text of a real** is `NaN`, `Inf`, or `-Inf`, and for any other real exactly the layout of `%!.17g` with its
+  digits, 17 at most: with a power of ten where more than 3 zeros would stand behind the point before the first digit,
+  or more than 17 digits before the point, and always with a digit on each side of the point.
+
+`lemmas/Laws.antt` holds two laws on them for the proofs of a caller, who imports it from
+`Rattle.rattlebell__sqlite_vm.specs.Lemmas.Laws`: an integer that an `i64` holds reads back from its text in each
+encoding, with nothing left behind it, and the text of a finite real is ASCII and has a point in it.
 
 Of the program that a builder makes:
 
@@ -107,6 +129,12 @@ refuses no sound program, nor which of several faults it answers. Of a built pro
 is named twice, or that the limits on parameters and registers hold. Nor is it proven that the order a key in registers
 goes by, one of `RoutineBuilder::key_order`, has a column for each of its values, and that what is compared with that
 key has no more values than the order has columns.
+
+Where a text has a point, an exponent, or an integer of 2^53 or more, it is not proven how close the real comes to the
+number that stands there, nor that two calls of `parse_real` on that text give the same one. Of a real it is not proven
+which digits it has, nor that it reads back from its text. SQLite does not always take the nearest real, nor the closest
+digits, and no document says how far off it may be. Tests alone try samples of both: that a real other than -0.0 and a
+NaN reads back from its text bit for bit, and that the real of a text and the digits of a real are those of SQLite.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
