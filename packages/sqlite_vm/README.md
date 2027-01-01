@@ -29,9 +29,47 @@ Of the numbers in texts. These functions are total, for any bytes and any real:
   digits, 17 at most: with a power of ten where more than 3 zeros would stand behind the point before the first digit,
   or more than 17 digits before the point, and always with a digit on each side of the point.
 
-`lemmas/Laws.antt` holds two laws on them for the proofs of a caller, who imports it from
-`Rattle.rattlebell__sqlite_vm.specs.Lemmas.Laws`: an integer that an `i64` holds reads back from its text in each
-encoding, with nothing left behind it, and the text of a finite real is ASCII and has a point in it.
+Of the values of SQL. These functions are total, but for `ValueOrder::holds` and `ValueOrder::compare`, which end and
+never panic where the collation is one of SQLite itself:
+
+- **The type of a value** is exactly the one of `typeof`, for which a NaN is NULL, and `ValueType::name` is the word for
+  it.
+- **A value read as another type** counts by the number it begins with where it is a text or a blob. `integer_of` leaves
+  out the fraction of a real and gives the nearest integer that an `i64` holds. `real_of` gives the nearest real of an
+  integer. `number_of` gives an integer where digits alone stand for one that an `i64` holds and no NUL ends them, the
+  integer 0 where there is no number, and else the real. `truth_of` is true exactly where the number is not 0, and
+  `text_of` gives the text that SQL writes for a number, and the bytes of a text or a blob. NULL is 0, 0.0, or `None`.
+- **A text that is a number as a whole** becomes that number in `whole_number_of`, and everything else stays as it is,
+  the text `Inf` too. Digits that an `i64` holds are exactly their integer. Digits that a NUL ends are an integer only
+  from -2^51 up to below 2^51.
+- **An affinity** converts a value exactly where SQLite does. NULL and a blob stay as they are, and so does a text that
+  is no number as a whole. A real becomes an integer only where one equals it, and -0.0 never does.
+- **`CAST`** converts every value but NULL, at any loss: to an integer, a real, and a blob as `integer_of`, `real_of`,
+  and `text_of` read it, and to a text as `text_of` does, without the half of a unit that UTF-16 can end with. Under
+  `NUMERIC` a text or a blob becomes the number it begins with, an integer wherever that is close.
+- **A column of a `STRICT` table** takes a value, in `StrictType::take`, exactly where `StrictType::stored_types` names
+  the type of what the affinity of the column made of it, or leaves every type open.
+- **A comparison** is `None` exactly where a side is NULL and it is neither `Is` nor `IsNot`, whatever the collation is.
+  Under one of SQLite itself it answers by the order that `ValueOrder::compare` gives the two values once the affinity
+  has converted them: NULL before the numbers, which order by their exact values, then the texts by the collation, then
+  the blobs.
+- **An operator** has its exact result. `+`, `-`, `*`, and `/` of two integers give an integer where an `i64` holds it.
+  For all other numbers they take each side as a real, as `real_of` does, and give the correctly rounded result of the
+  two reals. A NULL gives NULL, and so do a NaN and a division by 0. `%`, `~`, `&`, `|`, and the shifts take each side
+  as an integer. `NOT`, `AND`, `OR`, and `IS TRUE` with its kind follow the three-valued logic. Nothing fails but `||`,
+  and that exactly where its text would be longer than the limit.
+
+`lemmas/Laws.antt` holds laws for the proofs of a caller, who imports it from
+`Rattle.rattlebell__sqlite_vm.specs.Lemmas.Laws`:
+
+- An integer that an `i64` holds reads back from its text in each encoding, with nothing left behind it, and the text of
+  a finite real is ASCII and has a point in it.
+- An affinity does not change again what it gave, but for a real that is -2^63. A text such as `-9223372036854775809`
+  becomes that real under `NUMERIC` and `INTEGER`, and the second time they make an integer of it, as SQLite does.
+- Of a comparison and its opposite exactly one holds, whatever the order is, so a `NOT` can go into one.
+- A new rowid lies above the largest one of the table and above the highest one it ever had.
+- A Bloom filter never rules out a key that went in, whatever goes in behind it. Two keys whose values are equal under
+  `BINARY` have the same hash, also an integer and the real equal to it, so where one is in, the other is not ruled out.
 
 Of the program that a builder makes:
 
@@ -105,6 +143,18 @@ Of the machine. These decisions, and the search for a ring, are functions within
 - **The name of a savepoint** means the youngest one that has it, but for the case of A to Z, and is unknown only where
   none has it. A release closes exactly that savepoint and the younger ones. A rollback to it closes the younger ones
   alone and brings back what was noted as it was opened.
+- **What a record holds** is the value as the affinity of its column converts it, but that a real of a column of the
+  affinity `Real` is an integer there exactly where six bytes hold the one equal to it, and never for -0.0.
+- **A seek by rowid** reaches exactly the rowids that its bound takes beside the value, and it looks to the same side. A
+  text that is a number as a whole counts as that number, which is not rounded, so a real can lie between two rowids.
+  Any other text comes after every rowid, and so does a blob. Beside NULL no rowid is reached.
+- **The rowid of a new row** is exactly one more than the largest one of the table, and with `AUTOINCREMENT` than the
+  highest one that it ever had where that is more. Behind the largest `i64` the table counts as full with
+  `AUTOINCREMENT`, and without it a random rowid is tried, one from 1 to 2^62.
+- **What a Bloom filter rules out** is exactly a key whose one bit is not set. Each key that goes in sets its own and
+  takes none away. A filter that has no memory for its first key rules out nothing until it is cleared.
+- **The rows that `LIMIT` and `OFFSET` need** together are exactly their sum, where an offset below 0 counts as 0, or
+  all of them where the limit is not above 0 or no `i64` holds the sum.
 
 Of a call of a routine as it runs. These steps are no part of the API either. Each panics only for a handle that the
 routine does not have, or where no instruction is left.
@@ -120,7 +170,8 @@ routine does not have, or where no instruction is left.
 
 `DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one,
 `TableDeclaration::key_instead_of_rowid` answers `None` exactly for a table with a rowid, and `SubtypedValue::from`
-gives the value with nothing noted beside it. They are total, as are `TableDeclaration::columns` and
+gives the value with nothing noted beside it. `Number::into_value` gives the same number as a value, and
+`ValueOrder::new` holds what it was given. They are total, as are `TableDeclaration::columns` and
 `RegisterRange::len`, so a `#[total]` caller can call them.
 
 Not proven: every other function is partial, and one not named here states no contract, so a `#[total]` caller cannot
@@ -131,10 +182,13 @@ goes by, one of `RoutineBuilder::key_order`, has a column for each of its values
 key has no more values than the order has columns.
 
 Where a text has a point, an exponent, or an integer of 2^53 or more, it is not proven how close the real comes to the
-number that stands there, nor that two calls of `parse_real` on that text give the same one. Of a real it is not proven
-which digits it has, nor that it reads back from its text. SQLite does not always take the nearest real, nor the closest
+number that stands there, nor that two calls of `parse_real` on that text give the same one. So neither is it proven
+that two conversions, comparisons, or operators read the same real from it. Of a real it is not proven which digits it
+has, nor that it reads back from its text. SQLite does not always take the nearest real, nor the closest
 digits, and no document says how far off it may be. Tests alone try samples of both: that a real other than -0.0 and a
 NaN reads back from its text bit for bit, and that the real of a text and the digits of a real are those of SQLite.
+
+Under a collation of the caller nothing is proven of an order, nor that a comparison ends.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
