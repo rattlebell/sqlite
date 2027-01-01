@@ -44,13 +44,27 @@ function of SQLite that each word names.
 - **Two labels are the same** exactly where their bytes are, or, where one of them has escapes, where the two stand for
   the same characters up to the first NUL.
 
+### The check of a damaged blob
+
+`specs/Validity.antt` says which elements are well-formed, as the format and RFC 8259 or JSON5 have them, and where the
+first fault of any other lies, in the order in which `jsonbValidityCheck` of SQLite looks for one.
+
+- **The check is exact.** For any bytes it finds no fault exactly where the element they begin with is well-formed and
+  has at most 1000 levels, itself among them, and else it gives the place of the first fault. It never panics, and it
+  ends on every blob.
+- **A fault lies in the blob.** By the law `fault_is_inside` its place is a byte of the blob, or the end of it, where
+  the last label of an object has no value.
+- **A blob is taken for JSONB** exactly where SQLite takes it for that: one element fills it, and it is well-formed
+  where a short text of JSON could begin like it.
+- As in SQLite a text with escapes of JSON may hold a backslash before a NUL, and in JSON5 any two bytes behind `\x`.
+
 ### Not proven yet
 
 - That a public function is total. None is yet, neither `register` nor `modules`, so a `#[total]` caller cannot call
-  one. The claims above are those of `src/element.rt` and `src/escape.rt`, inside the package.
+  one. The claims above are those of `src/element.rt`, `src/escape.rt`, and `src/validity.rt`, inside the package.
 - In `src/element.rt` the number that the payload of an integer writes, which `parse_integer_payload` reads, and the
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
-- Anything of the functions outside of these two files, which have no contract.
+- Anything of the functions outside of these three files, which have no contract.
 
 No proof says that `specs/` says what the format of JSONB, RFC 8259, JSON5, and the functions of SQLite say, which a
 reader has to compare.
