@@ -31,8 +31,8 @@ the payload behind that.
 [JSON5](https://spec.json5.org) adds. What a damaged escape stands for, and when two labels are the same, follows the
 function of SQLite that each word names.
 
-- **An escape gives exactly the character it names**, and the two halves of a surrogate pair give one. The character
-  behind a line break counts for an escape that is such a break, since that stands for nothing. Any bytes can be read:
+- **An escape gives exactly the character it names**, and the two halves of a surrogate pair give one. A backslash
+  before a line break stands for nothing, so such an escape gives the character behind the break. Any bytes can be read:
   an escape without a meaning gives `INVALID_CHARACTER`, which is the number of U+99999 too.
 - **Every read moves on.** By the law `escape_is_inside` an escape takes at least one byte, and none behind the end of
   its text.
