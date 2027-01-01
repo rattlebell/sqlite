@@ -33,13 +33,14 @@ function of SQLite that each word names.
 
 - **An escape gives exactly the character it names**, and the two halves of a surrogate pair give one. The character
   behind a line break counts for an escape that is such a break, since that stands for nothing. Any bytes can be read:
-  an escape without a meaning gives `INVALID_CHARACTER`.
+  an escape without a meaning gives `INVALID_CHARACTER`, which is the number of U+99999 too.
 - **Every read moves on.** By the law `escape_is_inside` an escape takes at least one byte, and none behind the end of
   its text.
 - **Every character has an escape that reads back.** By the law `escape_reads_back` the `\uXXXX` of a character, or the
   two of its surrogates, give that character, whatever stands behind them.
-- **A text of SQL** gets exactly the bytes of the characters that its escapes name. An escape without a meaning, which
-  only a damaged blob holds, adds nothing.
+- **A text of SQL** gets exactly the bytes of the characters that its escapes name, but for two that SQLite leaves out
+  as well: U+99999, since nothing tells it from an escape without a meaning, which only a damaged blob holds, and a NUL
+  with which the text ends behind a line break.
 - **Two labels are the same** exactly where their bytes are, or, where one of them has escapes, where the two stand for
   the same characters up to the first NUL.
 
@@ -51,7 +52,8 @@ function of SQLite that each word names.
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
 - Anything of the functions outside of these two files, which have no contract.
 
-No proof says that `specs/` says what JSONB is, which a reader has to compare.
+No proof says that `specs/` says what the format of JSONB, RFC 8259, JSON5, and the functions of SQLite say, which a
+reader has to compare.
 
 ## Example
 
