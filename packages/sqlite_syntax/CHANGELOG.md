@@ -2,6 +2,28 @@
 
 What changed for a user of `rattlebell__sqlite_syntax` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0 (#137, #143, #162)
+  - The `SortDirection` of an order is that of this version. A program that names `rattlebell__sqlite_format` itself
+    raises it along, and changes nothing else for this package.
+
+### Features
+
+- prove the tokenizer and is_complete as a whole (#163)
+- prove the signs and the state table of is_complete (#151)
+- prove what a blob and a number say (#142)
+- prove the parts of the scanner (#126)
+- prove the limits and the texts (#123)
+
+### Performance
+
+- look for the separators of a number in the number alone (#163)
+  - Each number was looked through to the end of the text behind it, so the time for a script with many numbers grew with
+    the square of its length.
+
 ## 0.2.0
 
 ### Breaking changes

@@ -2,13 +2,31 @@
 
 What changed for a user of `rattlebell__sqlite_btree` in each release, the newest first.
 
-## 0.2.1
+## 0.3.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0 and `rattlebell__sqlite_pager` 0.3.0 (#137, #143, #162)
+  - `Btree::open` takes a `Pager` of this version. A program that names one of the two packages itself raises it along,
+    and changes nothing else for this package.
 
 ### Features
 
+- prove what an edit of a page changes (#178)
+  - A cell of fewer than 4 bytes, which no page can hold, is an error there, where it was stored or panicked. No call of
+    a `Btree` makes one.
+- prove how cells are spread over sibling pages (#175)
+  - A divider that no page has room for is an error there, where it was put on a page that it does not fit. No call of a
+    `Btree` makes one.
 - read a payload from its start as far as it is needed (#111)
   - `Btree::payload_start` gives a `PayloadStart`: the bytes that stand beside the entry, and the length of the whole.
     `Btree::extend_payload` reads on, page by page.
+
+### Fixes
+
+- refuse an edit that leaves a damaged page without a sound header (#162)
+  - Where the new header would state more than the page has room for, the edit is an error. It wrote a header that no
+    reader takes.
 
 ## 0.2.0
 

@@ -2,7 +2,15 @@
 
 What changed for a user of `rattlebell__sqlite_planner` in each release, the newest first.
 
-## 0.1.1
+## 0.2.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_format` 0.3.0, `rattlebell__sqlite_functions` 0.4.0, `rattlebell__sqlite_schema` 0.3.0,
+  `rattlebell__sqlite_syntax` 0.3.0, and `rattlebell__sqlite_vm` 0.4.0 (#137, #143, #162)
+  - It plans a `PreparedStatement` of this `rattlebell__sqlite_schema` and gives a `Program` of this
+    `rattlebell__sqlite_vm`. A program that names one of the five packages itself raises it along, and changes nothing
+    else for this package.
 
 ### Features
 
@@ -33,8 +41,7 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 - judge damaged records as SQLite does in the checks of a database (#111)
   - `PRAGMA integrity_check` and `foreign_key_check` take a column of the reserved types 10 and 11 for NULL, and a
-    record whose header states a length of 0 for one without columns. Both were errors. The package builds on
-    `rattlebell__sqlite_format` 0.2.1 and `rattlebell__sqlite_vm` 0.3.1 for it.
+    record whose header states a length of 0 for one without columns. Both were errors.
 
 ## 0.1.0
 
