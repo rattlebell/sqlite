@@ -58,7 +58,8 @@ Of the transaction of a connection (`state.rt`):
 - It finds a page in the last frame with it up to the last commit that the connection knows, and behind that among its
   own frames once it writes. One that began while the database file had the whole log finds no page in the log until it
   writes some itself.
-- The right to write, another mark, and its own commit change nothing of what it sees.
+- The right to write, another mark, its own commit, and the end of its writing where it wrote nothing change nothing of
+  what it sees.
 - It writes behind the last commit only where the connection knows the page of each frame up to that, and starts a log
   anew only where that has no commit. The pages of a log with one keep their size.
 - A rollback leaves the header and the frames of the last commit, whatever the transaction wrote, and ends what it may
