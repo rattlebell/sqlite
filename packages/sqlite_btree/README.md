@@ -19,7 +19,7 @@ below one parent, whose cells are spread over new pages after a change. Of which
   cells.
 - No other way to spread the cells needs fewer pages.
 - With ascending inserts each page but the last has no room for the cell behind its own, or the page behind it holds one
-  cell alone, which came from this one.
+  cell alone.
 - `TreeFault::FreeBytes` comes back only where a cell is larger than the room of a page, or where there is no way to
   spread the cells.
 
