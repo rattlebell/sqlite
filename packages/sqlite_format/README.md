@@ -14,8 +14,8 @@ after the document of the file format, and those on the order of values and the 
 [Datatypes In SQLite](https://sqlite.org/datatype3.html). Where these say nothing, on how to read the reserved types of
 a record, its header alone, and the rowid of an index entry, on how many cells a page can have and how few bytes one
 takes, on a version of 0 and what the header of a new database states, on the start of a text and its quotes, on a text
-that is damaged or goes from one encoding to another, on a NUL in a text under `NoCase`, and on how a record compares
-with a key, they follow the function of SQLite that each one names.
+that is damaged or goes from one encoding to another, on a NUL in a text under `NoCase`, on how a record compares with a
+key, and on what a damaged record holds, they follow the function of SQLite that each one names.
 
 - **Numbers.** `get_u16` and `get_u32` return exactly the big-endian number at an offset, or `None` where it runs past
   the end. `put_u16` and `put_u32` write exactly its bytes, leave every other byte as it was, and panic only where the
@@ -84,6 +84,9 @@ with a key, they follow the function of SQLite that each one names.
   `Collation::Custom` the contracts say nothing, since a function of the caller may panic or never end. `KeyOrder::new`
   holds exactly the columns and the encoding that it is given, `columns` gives these columns, and `column_count` how
   many they are.
+- **Records that can be damaged.** `read_damaged_value` gives exactly the value of a column in any bytes, or `None`
+  where the record ends or a fault stands before the end of that value. Under the same three collations
+  `compare_damaged_record` gives exactly the order that SQLite makes of any bytes.
 
 Some of these panic, and only where their contract says so: each `write_…` and `put_…`, `add_leaf`, and `take_leaf` for
 a write past the end of the page or a number that does not fit into its bytes, `CellPayload::local_range` for an end
@@ -130,10 +133,10 @@ total only under the three collations above. Each error is the one that the cont
   key has a value for each column or for each wanted value. So does the record that is written of a key, where its types
   and the length of its header are numbers of 64 bits.
 
-Not proven yet, so partial, and a `#[total]` caller cannot call them: `read_damaged_value`, `compare_damaged_record`,
-`PageSet`, the loose `==` of `Value`, and what `Debug` and `Display` write. The `Default` of `NewDatabase` is total, but
-no contract says what it holds. Tests alone hold these. No proof says that `specs/` says what the document of the format
-or the functions of SQLite say, which a reader has to compare.
+Not proven yet, so partial, and a `#[total]` caller cannot call them: `PageSet`, the loose `==` of `Value`, and what
+`Debug` and `Display` write. The `Default` of `NewDatabase` is total, but no contract says what it holds, and no law
+says that `compare_damaged_record` and `compare_record` agree on a whole record. Tests alone hold these. No proof says
+that `specs/` says what the document of the format or the functions of SQLite say, which a reader has to compare.
 
 ## Example
 
