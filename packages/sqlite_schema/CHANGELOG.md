@@ -14,6 +14,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Features
 
+- prove that a damaged schema table stays within its bounds (#181)
 - prove where a name is looked for and what ATTACH changes (#179)
 - prove how names are found and what affinity a type has (#177)
 - tell how high the conditions and the results of a query are (#112)
