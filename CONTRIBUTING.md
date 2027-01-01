@@ -257,5 +257,5 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - In `tests/rattlebell.json`, the dependency `"<name>_tests": { "path": "./<name>" }`, then `bell install` in `tests/`
   to renew the lock.
 - In `tests/src/main.rt`, in `main`, the call `<name>_tests::run();` on a line of its own.
-- In the README, the row of the package in the table of "The parts of the port", with its state and with the packages
-  its manifest depends on, which `scripts/check.sh` compares.
+- In the README, the row of the package in the table of "The parts of the port", with the packages its manifest depends
+  on, which `scripts/check.sh` compares.
