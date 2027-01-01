@@ -7,7 +7,84 @@ reads and writes what the other wrote. It parses no SQL of its own: what it does
 of the connection. Beside it stands the module `fts5vocab`, whose tables show the terms of a table of FTS5, by column,
 by term, or by instance.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+The section below says what its proofs cover. The functions of the API are partial, so a `#[total]` caller cannot call
+them yet.
+
+## What is proven
+
+`bell check` proves these claims in the words of `specs/`, which follow the functions of `fts5_index.c`,
+`fts5_storage.c`, `fts5_varint.c`, and `fts5_buffer.c` of SQLite that they name, since no document says how FTS5 keeps
+its values. The contracts in `src/` state what one function does, and the lemmas in `lemmas/` what follows.
+
+Of a number in a block (`core/numbers.rt`), for any bytes that a file holds:
+
+- It is read exactly as the varint that stands there, and where the block ends before it does, as if zeros stood behind
+  the end. In a position list and in the sizes of a row such a number is none instead. Of the numbers that SQLite reads
+  into 32 bits the lowest 31 bits count.
+
+Of a position list and of a set of columns (`core/position.rt`):
+
+- Any bytes read as exactly the places that their numbers lead to. The list ends where the bytes break off, and where
+  the number behind a column is no step.
+- Each place takes at least one byte, so a list never has more places than bytes, and a reader of it ends. A reader that
+  begins behind a place goes on as one that read up to there.
+- A place that is written adds exactly its bytes, and one before the last one adds none and changes nothing.
+- Places in ascending order, of which each column and each offset plus 2 is below 2^31, read back as they were. Equal
+  ones count as ascending.
+- A set has exactly the columns that it is given, its complement exactly the others below a bound, and what two sets
+  share is exactly what both have.
+
+Of the record of the structure (`core/index/structure.rt`, `core/store.rt`), for any bytes that a file holds:
+
+- It is a structure exactly where its bytes state one, or it is refused, and the reader ends and never panics. It
+  refuses what SQLite does, and also a segment without a valid id, one with a last leaf and no first one, and one whose
+  last origin is the highest that 64 bits hold, so that the next write could get none.
+- What is read has at most 2,000 levels and at most 2,000 segments. No level merges more segments than it has, the one
+  behind a level that merges has a segment, and the top one merges none.
+- A segment has an id from 1 to 65,535. Its leaves have numbers from 1 to 2,147,483,392, and the first one is never
+  behind the last. The types have no other value.
+- Every structure is written as the format states it, with a 0 for a cookie of more than 31 bits. One that is as sound
+  as what is read, whose tombstone pages fit 31 bits, and whose segments have origins only where the next write gets
+  one reads back as it was, but for such a cookie and for the origin of the next write. That one is the highest of the
+  last origins plus 1, and the record does not hold it.
+
+Of the totals and the sizes of a row (`core/sizes.rt`):
+
+- Any bytes read as totals for any number of columns, and what a short record lacks is 0. Totals read back for the same
+  number of columns.
+- A count that would grow past 64 bits is an error and stays as it was, and so does the count of the rows where a row is
+  taken out and it would fall below 0. That of a column which falls below 0 is an error too, but stays there, as in
+  SQLite. A column that the totals lack is an error that changes nothing.
+- A row that broke off, and one of a table with `contentless_delete=1`, is taken out without a look at any count, as in
+  SQLite. A count can then fall below 0, or begin again at the other end of 64 bits.
+- The sizes of a row are read where the record has one for each column and nothing behind them, and any other record is
+  refused as damage. Sizes below 2^31 read back.
+
+Of a key of the index (`core/index/keys.rt`):
+
+- It is the byte of its index and the bytes of the term. How many bytes two terms share at their start, and how many the
+  first characters of a term take, are exactly what SQLite counts.
+
+Of a text with its locale (`locale.rt`):
+
+- Any bytes behind the mark are read as the locale up to the first NUL and the text behind it, or refused without one. A
+  locale that holds no NUL reads back with its text.
+
+Not proven, only tested:
+
+- That `<` on places answers as their order does, and that a set of columns is made without a panic, since that runs the
+  iterator of the caller. That what two sets share is found in the end, which the library does not state of its `&`.
+- That the numbers of the record fit into memory: a segment is kept only once it was read, and never more than the
+  record said, which is at most 2,000.
+- That no two segments have the same id, which a structure that is read does not promise: a change of the index looks for
+  it first. Which id is free, which levels a merge reads, and how a segment moves up to another level.
+- Which rowid a block has, and that no two blocks have the same one.
+- Which prefix indexes a token goes into, and with which start of it.
+- That the mark of a locale belongs to its connection.
+- The pages of the index: the leaves with their entries, the doclist indexes, and the tombstones.
+- The queries, the tokenizers, the auxiliary functions, and everything that reads or writes a table.
+
+That the files of `specs/` say what SQLite does is for a reader to compare.
 
 ## Example
 
