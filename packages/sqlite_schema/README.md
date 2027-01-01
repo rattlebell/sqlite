@@ -12,8 +12,8 @@ as in `no such column: x`. Treat it as you treat the statement and the schema, w
 ## What is proven
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. But for the databases of a
-connection and the types of places, they are about functions within the package and no part of its API.
-`lemmas/Laws.antt` holds the law for the proofs of a caller, who imports it from
+connection, the rows of a schema table, the name of a relation, and the types of places, they are about functions within
+the package and no part of its API. `lemmas/Laws.antt` holds the laws for the proofs of a caller, who imports them from
 `Rattle.rattlebell__sqlite_schema.specs.Lemmas.Laws`.
 
 Of names, in `src/definition/names.rt` and `src/definition/named_list.rt`:
@@ -62,6 +62,53 @@ Of common tables, in `src/binder/reach.rt`:
 - **A WITH that is entered** stands in front of those that were in reach, with its number and its tables. The query of a
   common table has in reach the WITH that the table stands in and those around it.
 
+Of the rows of a schema table, in `src/definition/schema_row.rt`, `src/stored/root.rt`, and
+`src/definition/index_copies.rt`:
+
+- **`SchemaRows::new`** has no row, and its limit is the number of pages times the size of a page. It is total, as is
+  `SchemaRows::rows`.
+- **`SchemaRows::push`** counts 4 bytes and those of the texts and the blobs of a row, also of one that it refuses. It is
+  an error exactly where all that was counted is more than the database has. Then the rows before stay, and each further
+  one is refused too. Otherwise the row stands behind the others.
+- **All rows that were taken** have together no more bytes than the database, as long as none was refused. The law
+  `rows_fit` says so.
+- **A column of a row** that is a text or a blob holds its bytes in UTF-8 up to the first NUL, and NULL gives none.
+- **The root of a row** is its number where the text has digits alone and fits 32 bits, leading zeros among them, and -1
+  for everything else, also for an empty text. Reading it is total.
+- **A root is within the file** exactly for 0 and for the pages up to the last one. It names a page exactly where it is a
+  number from 1 on that fits 32 bits, and an index never begins at the first page.
+- **What indexes may copy of their tables** ends at 100,000,000 counted bytes: 100 for each term, and the length of each
+  name over 100 bytes. The count never goes back, and it is an error exactly once it is past the limit.
+
+Of the indexes of constraints, in `src/definition/constraint_index.rt`:
+
+- **Constraints over the same columns under the same collations** share one index, whatever their directions. One over
+  others makes exactly one more, behind those that are there. Each index is found by its own columns and collations
+  alone, also after a COLLATE behind the constraint changed them.
+- **The ON CONFLICT clause of a shared index** is the one that either constraint has. Two that differ are refused, and an
+  explicit ABORT is not the same as no clause. A constraint is refused only for such clauses, or where its index would be
+  a new one.
+- **The order of the indexes** holds each of them once. Those that do not replace rows come first, the newest in front,
+  and behind them those that do, the last one to become so in front. Working it out ends and never panics.
+- **The indexes that come out** are as many as were made. Each has the table and the number that it was made under in
+  its name, its uniqueness, and whether it is that of the PRIMARY KEY, and none has a WHERE.
+- **The columns of a key that an index lacks** are found in the order of the key, each where no term of the index is the
+  same column under the same collation. A rowid and an expression are never among them.
+
+Of what the rows of a schema table define, in `src/stored/objects.rt`:
+
+- **Every place that the reader keeps** is one in its lists, however damaged the file is: that of the table of an index
+  and of a relation, and those of the indexes of a table. So none of its looks at a place can panic.
+- **A name** finds the relation or the index that came in under it last, with its place and its table, and none exactly
+  where no row gave that name. The names that triggers took are found in the same way.
+- **The roots** that it keeps are those of its indexes and no others, so it answers exactly whether a table has an index
+  at a root. The indexes of a table never share one where each gets its root only once none of them has it.
+- **A table, a view, an index, and a trigger** stand behind those that came in before. A table brings each index of its
+  constraints with it once.
+- **The schema at the end** holds everything that came in, once, in its order, and under its name. A table has its
+  indexes of CREATE INDEX first, the newest in front, and behind them those of its constraints.
+- **`Relation::name`** is the name of the table, the view, or the virtual table that the relation is. It is total.
+
 Of types and places:
 
 - **The affinity of a declared type** is the one that the five rules of section 3.1 of
@@ -90,6 +137,26 @@ Of types and places:
   states no contract. Proven is that there is one key for each table. For the same reason no proof says that a WITH can
   be entered without a panic.
 - Which fault a common table gets that is read inside its own query.
+- Which text a row of a schema table has for an integer or a real, since `c_text_of` of `sqlite_functions` leaves that
+  open. So its root is proven from that text on. Nor is that text proven to come without a panic.
+- That the counted bytes of indexes are bytes of memory. They are an estimate, and a name of up to 100 bytes counts for
+  nothing. Nor is proven which sum one index adds.
+- That the binder and the parser count all their work. Only the count itself is proven.
+- What the key of the index of a constraint and the columns behind it hold, since a closure of the caller decides that.
+  Nor which index gets the tree of a table WITHOUT ROWID, and that the key of such a table names each column once.
+- What a COLLATE, a NOT NULL, and a value of its own behind a constraint change in its index. Proven is that the index is
+  still found by its own columns and keeps its place in the order.
+- That joining two ON CONFLICT clauses and the search for the columns that an index lacks end, since they compare by an
+  order that the compiler derives and that does not say so. Nor which fault a refused constraint gives.
+- What the reader makes of a row, since it calls the parser and the binder, and that it ends and never panics. Proven is
+  only what it keeps, and there only that no look at a place can panic.
+- That each table with a name of a virtual table in front of it is marked as a shadow table. Proven is that no other
+  relation is.
+- In which order the indexes of the constraints of a table came in. Proven is that each one came in once.
+- That no two indexes of a table share a root in a schema that may be written. There an index keeps the root of its row
+  although another one has it, as in SQLite, and the row counts as damaged.
+- That an index with the root of its row still has the same terms. It can be a copy, and no proof knows that the copy of
+  an expression is equal to it. Proven is that it keeps its name, its table, and its origin.
 - Which text a declared type has once its quotes are gone, and that reading it never panics.
 - That the order of ANALYZE and REINDEX is the one of the hash table of SQLite. No document promises it, and the tests
   hold it against SQLite 3.55.0.
