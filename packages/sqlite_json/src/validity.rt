@@ -2,10 +2,112 @@
 
 //! Whether JSONB is whole and well-formed, element by element.
 
-use crate::element::{Element, ElementType, MAX_DEPTH};
-use crate::escape::{is_json_escape, is_plain, read_escape, INVALID_CHARACTER};
+use crate::element::{Awaited, Element, ElementType, MAX_DEPTH};
+use crate::escape::{hex_digits_length, is_json_escape, is_plain, read_escape, INVALID_CHARACTER};
 
-/// Where an element is wrong.
+/// A payload longer than this is that of no blob that holds a text of JSON, since the first byte of such a text says
+/// less if it is taken for a header.
+const LONGEST_DOUBTFUL_PAYLOAD: usize = 7;
+
+/// Whether `blob` is taken for JSONB, as `jsonArgIsJsonb` in `json.c` tells: its one element has to fill it. A short
+/// one that could be the text of an array, an object, or a number too has to be well-formed as a whole.
+pub(crate) fn is_jsonb(blob: &[u8]) -> bool {
+    let Some(element) = Element::read(blob, 0) else { return false };
+    let Some(element_type) = element.element_type() else { return false };
+    let size = element.payload_size();
+    if element.end() != blob.len() || element_type.is_word() && size > 0 {
+        return false;
+    }
+    let could_be_text = size <= LONGEST_DOUBTFUL_PAYLOAD && matches!(blob, [b'{' | b'[' | b'0'..=b'9', ..]);
+    !could_be_text || find_fault(blob).is_none()
+}
+
+/// The place of the first fault in the element that `jsonb` begins with, or `None` where it is well-formed.
+/// `jsonbValidityCheck` in `json.c` with its own order of the checks, less 1. As there, a text of JSON may hold a
+/// backslash before a NUL, and any bytes behind `\x`.
+pub(crate) fn find_fault(jsonb: &[u8]) -> Option<usize> {
+    let mut walk = Walk::new(jsonb);
+    loop {
+        match walk.next() {
+            Ok(Some(element)) => {
+                if let Some(fault) = fault_in_scalar(jsonb, element) {
+                    return Some(fault);
+                }
+            }
+            Ok(None) => return None,
+            Err(place) => return Some(place),
+        }
+    }
+}
+
+/// A container that the walk is in.
+struct OpenContainer {
+    awaited: Awaited,
+    /// Where it ends.
+    end: usize,
+}
+
+/// A walk over the element that JSONB begins with and all that it holds, each container before its elements. The
+/// containers that it is in stand in a list, where `json.c` calls itself for what one holds, so that no JSONB overflows
+/// the stack.
+struct Walk<'a> {
+    jsonb: &'a [u8],
+    /// The outermost first.
+    containers: Vec<OpenContainer>,
+    /// Where the next element begins. Only the first one begins at 0.
+    place: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(jsonb: &'a [u8]) -> Walk<'a> {
+        Walk { jsonb, containers: Vec::new(), place: 0 }
+    }
+
+    /// The next element, `None` behind the last one, or the place where the JSONB is not whole: an element that reaches
+    /// past the end of its container, a label that is no text or has no value, and a level too many.
+    fn next(&mut self) -> Result<Option<Element>, usize> {
+        self.leave_ended()?;
+        let (awaited, end) = match self.containers.last() {
+            Some(container) => (container.awaited, container.end),
+            None if self.place > 0 => return Ok(None),
+            None => (Awaited::Item, self.jsonb.len()),
+        };
+        let Some(element) = Element::read(self.jsonb, self.place) else { return Err(self.place) };
+        let is_text = element.element_type().is_some_and(ElementType::is_text);
+        // The outermost element is the first level.
+        if element.end() > end || matches!(awaited, Awaited::Label) && !is_text || self.containers.len() >= MAX_DEPTH {
+            return Err(self.place);
+        }
+        if let Some(container) = self.containers.last_mut() {
+            container.awaited = awaited.behind();
+        }
+        match Awaited::first_in(element.element_type()) {
+            Some(awaited) => {
+                self.containers.push(OpenContainer { awaited, end: element.end() });
+                self.place = element.payload_start();
+            }
+            None => self.place = element.end(),
+        }
+        Ok(Some(element))
+    }
+
+    /// Leaves the containers that end where the walk stands, or gives that place where the last label of one has no
+    /// value.
+    fn leave_ended(&mut self) -> Result<(), usize> {
+        while let Some(container) = self.containers.last() {
+            if self.place < container.end {
+                break;
+            }
+            if matches!(container.awaited, Awaited::Value) {
+                return Err(self.place);
+            }
+            self.containers.pop();
+        }
+        Ok(())
+    }
+}
+
+/// Where a scalar is wrong.
 enum Fault {
     /// In its header, or as a whole.
     Header,
@@ -13,192 +115,151 @@ enum Fault {
     Payload(usize),
 }
 
-/// A container that the check is in.
-struct OpenContainer {
-    /// Where it ends.
-    end: usize,
-    is_object: bool,
-    /// Whether the next element in it is a label.
-    is_label_next: bool,
-}
-
-/// The place of the first fault in the element that `jsonb` begins with, or `None` where it is well-formed.
-/// `jsonbValidityCheck` in `json.c` with its own order of the checks, less 1. As there, a text of JSON may hold a
-/// backslash before a NUL, and any bytes behind `\x`. That one calls itself for what a container holds. Here the open
-/// containers stand in a list, so that no JSONB overflows the stack.
-pub(crate) fn find_fault(jsonb: &[u8]) -> Option<usize> {
-    let mut containers: Vec<OpenContainer> = Vec::new();
-    let mut place = 0;
-    loop {
-        let end = containers.last().map_or(jsonb.len(), |container| container.end);
-        let Some(element) = Element::read(jsonb, place).filter(|element| element.end() <= end) else {
-            return Some(place);
-        };
-        if let Some(container) = containers.last_mut() {
-            if container.is_label_next && !element.element_type().is_some_and(ElementType::is_text) {
-                return Some(place);
-            }
-            container.is_label_next = container.is_object && !container.is_label_next;
-        }
-        // The outermost element is the first level.
-        if containers.len() >= MAX_DEPTH {
-            return Some(place);
-        }
-        if element.element_type().is_some_and(ElementType::is_container) {
-            let is_object = element.element_type() == Some(ElementType::Object);
-            containers.push(OpenContainer { end: element.end(), is_object, is_label_next: is_object });
-            place = element.payload_start();
-        } else {
-            if let Some(fault) = fault_in_scalar(jsonb, element) {
-                return Some(fault);
-            }
-            place = element.end();
-        }
-        while let Some(container) = containers.last() {
-            if place < container.end {
-                break;
-            }
-            // The last label of an object has no value.
-            if container.is_object && !container.is_label_next {
-                return Some(place);
-            }
-            containers.pop();
-        }
-        if containers.is_empty() {
-            return None;
-        }
+/// The place of the first fault in `element` but for what a container holds.
+fn fault_in_scalar(jsonb: &[u8], element: Element) -> Option<usize> {
+    match fault_in(element.element_type(), element.size(), element.payload(jsonb))? {
+        Fault::Header => Some(element.start()),
+        Fault::Payload(place) => Some(element.payload_start() + place),
     }
 }
 
-/// The place of the fault in `element`, which is no container.
-fn fault_in_scalar(jsonb: &[u8], element: Element) -> Option<usize> {
-    let payload = element.payload(jsonb);
-    let fault = match element.element_type() {
-        Some(ElementType::Null | ElementType::True | ElementType::False) => {
-            (element.end() - element.start() != 1).then_some(Fault::Header)
-        }
-        Some(ElementType::Integer) => fault_in_integer(payload),
-        Some(ElementType::Integer5) => fault_in_hex_integer(payload),
-        Some(ElementType::Real) => fault_in_real(payload, false),
-        Some(ElementType::Real5) => fault_in_real(payload, true),
-        Some(ElementType::Text) => payload.iter().position(|byte| !is_plain(*byte)).map(Fault::Payload),
-        Some(ElementType::TextEscaped) => fault_in_escapes(payload, false),
-        Some(ElementType::Text5) => fault_in_escapes(payload, true),
-        Some(ElementType::TextRaw | ElementType::Array | ElementType::Object) => None,
-        None => Some(Fault::Header),
-    };
-    fault.map(|fault| match fault {
-        Fault::Header => element.start(),
-        Fault::Payload(place) => element.payload_start() + place,
-    })
+/// The first fault in an element of `size` bytes but for what a container holds.
+fn fault_in(element_type: Option<ElementType>, size: usize, payload: &[u8]) -> Option<Fault> {
+    let Some(element_type) = element_type else { return Some(Fault::Header) };
+    match element_type {
+        ElementType::Null | ElementType::True | ElementType::False if size == 1 => None,
+        ElementType::Null | ElementType::True | ElementType::False => Some(Fault::Header),
+        ElementType::Integer => fault_in_integer(payload),
+        ElementType::Integer5 => fault_in_hex_integer(payload),
+        ElementType::Real => fault_in_real(payload, false),
+        ElementType::Real5 => fault_in_real(payload, true),
+        ElementType::Text => fault_in_text(payload),
+        ElementType::TextEscaped => fault_in_escapes(payload, false),
+        ElementType::Text5 => fault_in_escapes(payload, true),
+        ElementType::TextRaw | ElementType::Array | ElementType::Object => None,
+    }
+}
+
+/// The fault of a payload whose first wrong byte would be at `place`, or `None` where it ends there.
+fn fault_at(payload: &[u8], place: usize) -> Option<Fault> {
+    if place < payload.len() { Some(Fault::Payload(place)) } else { None }
+}
+
+/// The payload of a number behind its sign, and how many bytes that takes.
+fn without_sign(payload: &[u8]) -> (usize, &[u8]) {
+    match payload {
+        [b'-', digits @ ..] => (1, digits),
+        digits => (0, digits),
+    }
+}
+
+/// How many digits `text` begins with.
+fn digits_length(text: &[u8]) -> usize {
+    text.iter().take_while(|byte| byte.is_ascii_digit()).count()
+}
+
+fn begins_with_digit(text: &[u8]) -> bool {
+    matches!(text, [b'0'..=b'9', ..])
 }
 
 fn fault_in_integer(payload: &[u8]) -> Option<Fault> {
-    let first = usize::from(payload.first() == Some(&b'-'));
-    if payload.len() <= first {
-        return Some(Fault::Header);
+    let (first, digits) = without_sign(payload);
+    match digits {
+        [] => Some(Fault::Header),
+        [b'0', _, ..] => Some(Fault::Payload(first)),
+        _ => fault_at(payload, first + digits_length(digits)),
     }
-    if payload[first] == b'0' && payload.len() > first + 1 {
-        return Some(Fault::Payload(first));
-    }
-    find_from(payload, first, |byte| !byte.is_ascii_digit())
 }
 
 fn fault_in_hex_integer(payload: &[u8]) -> Option<Fault> {
-    let first = usize::from(payload.first() == Some(&b'-'));
-    if payload.len() < first + 3 || payload[first] != b'0' {
+    let (first, number) = without_sign(payload);
+    let [b'0', mark, digits @ ..] = number else { return Some(Fault::Header) };
+    if digits.is_empty() {
         return Some(Fault::Header);
     }
-    if !matches!(payload[first + 1], b'x' | b'X') {
+    if !matches!(mark, b'x' | b'X') {
         return Some(Fault::Payload(first + 1));
     }
-    find_from(payload, first + 2, |byte| !byte.is_ascii_hexdigit())
-}
-
-/// The first byte from `first` on that is wrong.
-fn find_from(payload: &[u8], first: usize, is_wrong: impl Fn(&u8) -> bool) -> Option<Fault> {
-    payload[first..].iter().position(|byte| is_wrong(byte)).map(|place| Fault::Payload(first + place))
+    fault_at(payload, first + 2 + hex_digits_length(digits))
 }
 
 fn fault_in_real(payload: &[u8], is_json5: bool) -> Option<Fault> {
-    let first = usize::from(payload.first() == Some(&b'-'));
-    if payload.len() < first + 2 {
-        return Some(Fault::Header);
+    let (first, number) = without_sign(payload);
+    let begins_wrong = match number {
+        [] | [_] => return Some(Fault::Header),
+        [b'.', fraction @ ..] => !is_json5 || !begins_with_digit(fraction),
+        [b'0', behind @ ..] if is_json5 => begins_with_digit(behind),
+        [b'0', behind @ ..] => !matches!(behind, [b'.' | b'e' | b'E', _, ..]),
+        _ => false,
+    };
+    if begins_wrong {
+        return Some(Fault::Payload(first));
     }
-    let is_digit = |index: usize| payload.get(index).is_some_and(u8::is_ascii_digit);
-    let last = payload.len() - 1;
-    let mut place = first;
-    let mut has_point = false;
-    let mut has_exponent = false;
-    match payload[first] {
-        b'.' if !is_json5 || !is_digit(first + 1) => return Some(Fault::Payload(first)),
-        b'.' => {
-            place += 2;
-            has_point = true;
-        }
-        b'0' if is_json5 => {
-            if is_digit(first + 1) {
-                return Some(Fault::Payload(first));
-            }
-        }
-        b'0' => {
-            if payload.len() < first + 3 || !matches!(payload[first + 1], b'.' | b'e' | b'E') {
-                return Some(Fault::Payload(first));
-            }
-            place += 1;
-        }
-        _ => {}
-    }
-    while place <= last {
-        match payload[place] {
-            b'0'..=b'9' => {}
-            b'.' => {
-                if has_point || has_exponent || !is_json5 && !is_digit(place + 1) {
-                    return Some(Fault::Payload(place));
+    let mut rest = number;
+    let (mut has_point, mut has_exponent) = (false, false);
+    loop {
+        let fault = Some(Fault::Payload(payload.len() - rest.len()));
+        rest = match rest {
+            [] => return if has_point || has_exponent { None } else { Some(Fault::Header) },
+            [b'0'..=b'9', behind @ ..] => behind,
+            [b'.', behind @ ..] => {
+                if has_point || has_exponent || !is_json5 && !begins_with_digit(behind) {
+                    return fault;
                 }
                 has_point = true;
+                behind
             }
-            b'e' | b'E' => {
-                if has_exponent || place == first || place == last {
-                    return Some(Fault::Payload(place));
-                }
-                if matches!(payload[place + 1], b'+' | b'-') {
-                    place += 1;
-                    if place == last {
-                        return Some(Fault::Payload(place));
-                    }
+            [b'e' | b'E', behind @ ..] => {
+                if has_exponent || rest.len() == number.len() || behind.is_empty() {
+                    return fault;
                 }
                 has_exponent = true;
+                match behind {
+                    [b'+' | b'-'] => return Some(Fault::Payload(payload.len() - 1)),
+                    [b'+' | b'-', digits @ ..] => digits,
+                    digits => digits,
+                }
             }
-            _ => return Some(Fault::Payload(place)),
-        }
-        place += 1;
+            _ => return fault,
+        };
     }
-    (!has_point && !has_exponent).then_some(Fault::Header)
+}
+
+/// How many bytes at the start of `text` stand for themselves.
+fn plain_length(text: &[u8]) -> usize {
+    text.iter().take_while(|byte| is_plain(**byte)).count()
+}
+
+fn fault_in_text(payload: &[u8]) -> Option<Fault> {
+    fault_at(payload, plain_length(payload))
 }
 
 fn fault_in_escapes(payload: &[u8], is_json5: bool) -> Option<Fault> {
-    let mut place = 0;
-    while place < payload.len() {
-        let fault = Some(Fault::Payload(place));
-        match payload[place] {
-            b'\\' => match payload.get(place + 1) {
-                Some(0) => place += 1,
-                Some(_) if is_json_escape(&payload[place..]) => place += 1,
-                None | Some(b'u') => return fault,
-                Some(_) if !is_json5 => return fault,
-                Some(_) => {
-                    let (character, length) = read_escape(&payload[place..]);
-                    if character == INVALID_CHARACTER {
-                        return fault;
-                    }
-                    place += length - 1;
-                }
-            },
-            byte if !is_plain(byte) && !is_json5 => return fault,
-            _ => {}
-        }
-        place += 1;
+    let mut rest = payload;
+    while let Some((&byte, behind)) = rest.split_first() {
+        let fault = Some(Fault::Payload(payload.len() - rest.len()));
+        rest = if byte == b'\\' {
+            let Some(length) = escape_length(rest, is_json5) else { return fault };
+            rest.get(length..).unwrap_or_default()
+        } else if is_json5 || is_plain(byte) {
+            behind
+        } else {
+            return fault;
+        };
     }
     None
+}
+
+/// How many bytes of `text`, which begins with a backslash, belong to an escape that stands for itself, or `None` for
+/// one that a text may not hold. The digits behind `\u` can be read as plain characters.
+fn escape_length(text: &[u8], is_json5: bool) -> Option<usize> {
+    match text {
+        [_, 0, ..] => Some(2),
+        [_, _, ..] if is_json_escape(text) => Some(2),
+        [_, kind, ..] if is_json5 && *kind != b'u' => {
+            let (character, length) = read_escape(text);
+            if character == INVALID_CHARACTER { None } else { Some(length) }
+        }
+        _ => None,
+    }
 }
