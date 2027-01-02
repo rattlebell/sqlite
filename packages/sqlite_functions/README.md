@@ -99,7 +99,8 @@ what is left, and every other element takes one character. A set is its ranges a
 - **No sum wraps in silence.** `ExactSum::add_integer` gives the exact sum while it is an integer of 64 bits, and marks
   it as overflowed where it is none, which no further integer takes back. By the law `whole_is_exact` a sum from 0 on
   that is not marked is that of all its integers. `sum` fails for a marked one.
-- **A window keeps the bits of its sum.** `ExactSum::subtract_integer` takes an integer out again. By the law
+- **A window keeps the bits of its sum.** `ExactSum::subtract_integer` takes an integer out again. Out of a sum that is
+  not marked it gives the exact difference, or marks it where that is no integer of 64 bits. By the law
   `window_keeps_the_bits` the 64 bits held after any steps are those of the sum of the integers that stayed. So where
   that sum is an integer of 64 bits and the one that is held is not marked, the two are the same.
 
