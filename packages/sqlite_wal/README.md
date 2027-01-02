@@ -126,9 +126,9 @@ gets the next one (`lemmas/CommitCrash.antt`):
 - With `WalSync::Commits` no power loss takes back a commit once the writer tells the index of it.
 - Once a rollback has cut the log and the sync of that cut is done, no power loss brings back what it undid, also where
   a write of the transaction had failed partway.
-- The file is ready for the next transaction behind such a cut, as a new log, and behind a commit. Where the level syncs
-  that step, nothing in the log waits for a sync any more. So with `WalSync::Commits` these claims hold for any number
-  of transactions, one after the other.
+- The file is ready for the next transaction behind such a cut, behind one that a writer makes before its first page, as
+  a new log, and behind a commit. Where the level syncs that step, nothing in the log waits for a sync any more. So with
+  `WalSync::Commits` these claims hold for any number of transactions, one after the other.
 
 The first of these claims rests on an assumption about the checksums that no proof can give, since different bytes can
 have the same one: where frames behind the last commit pass theirs, up to one that commits, they stood there just so at
@@ -186,8 +186,9 @@ Not proven, only tested:
 - What a power loss leaves where something in the log still waits for a sync as a transaction begins. Below
   `WalSync::Commits` that is each commit since the last sync. At `WalSync::Never` it is also the header of a new log and
   the cut of a rollback, so there a commit older than the last one can come back, and one that was undone.
-- That the file is ready where the writer finds nothing to cut, since it looks at the first frame behind the last commit
-  alone. That no frame of an older log has the salts of a new one.
+- That the file is ready in any other case where the writer finds nothing to cut, such as behind a writer that crashed,
+  since it looks at the first frame behind the last commit alone. That no frame of an older log has the salts of a new
+  one.
 - That a writer does each step in the order that it gets them, and tells of it once it is done (`src/commit.rt`). That a
   reader and a checkpoint read a page where its frame has it, and the salts of a log that starts anew
   (`core/log/format`).
