@@ -82,11 +82,26 @@ first fault of any other lies, in the order in which `jsonbValidityCheck` of SQL
 - **The grammar departs from RFC 8259 where SQLite does.** A text in quotes may hold any bytes from 0x80 on, whether
   they are UTF-8 or not.
 
+### A string that is written
+
+`specs/Text.antt` has the string of RFC 8259 for a text of SQL: two quotes, and between them each byte as it is, or its
+escape where the RFC demands one.
+
+- **A text of SQL becomes exactly that string**, whatever bytes it has. No other byte of the text around it changes.
+- **A string ends at its own closing quote and not before.** By the law `string_reads_back` the grammar reads it as one
+  string up to there, whatever stands behind it.
+- **It stands for what was written.** By the law `content_reads_back` its escapes give the text again, byte for byte.
+- **The limit holds.** An append makes no text longer than the limit and one byte, which SQLite finds too long only as a
+  value, or than 100 bytes where the limit is lower. It fails only where what it appends is over the limit and that byte,
+  for a string also where fewer than 5 bytes would be left. A text that failed takes nothing more.
+
 ### Not proven yet
 
 - That a public function is total. None is yet, neither `register` nor `modules`, so a `#[total]` caller cannot call
-  one. The claims above are those of `src/bytes.rt`, `src/element.rt`, `src/escape.rt`, `src/parse.rt`, `src/token.rt`,
-  and `src/validity.rt`, inside the package.
+  one. The claims above are those of `src/bytes.rt`, `src/element.rt`, `src/escape.rt`, `src/parse.rt`, `src/text.rt`,
+  `src/token.rt`, and `src/validity.rt`, inside the package.
+- What else `src/text.rt` does: the text of an element of JSONB, plain and pretty, with its numbers, its texts, and its
+  arrays and objects, and how a window takes a row out of a text.
 - In `src/element.rt` the number that the payload of an integer writes, which `parse_integer_payload` reads, and the
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
 - Which texts are JSON5, and which value one stands for. So a text could be refused that is JSON5, or read as another
@@ -95,7 +110,7 @@ first fault of any other lies, in the order in which `jsonbValidityCheck` of SQL
   above, and that there is no other such text is not proven.
 - Which JSONB `parse_written` of `src/parse.rt` gives for a text that is no such JSON, as the package writes one from a
   damaged blob. Only that it ends on every text and never panics is proven.
-- Anything of the functions outside of these six files, which have no contract.
+- Anything of the functions outside of these seven files, which have no contract.
 
 No proof says that `specs/` says what the format of JSONB, RFC 8259, JSON5, and the functions of SQLite say, which a
 reader has to compare.
