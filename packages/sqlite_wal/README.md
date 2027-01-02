@@ -121,8 +121,7 @@ gets the next one (`lemmas/CommitCrash.antt`):
   all that was written to the log before was durable when the transaction began. That holds at every level, and also in
   the middle of a write, behind a kill there, and while a rollback cuts the log.
 - Behind a kill between two steps, a recovery finds the last commit before until the frame that commits is whole in the
-  file, and the new one from then on, at every level. A connection that still has the index goes by that in place of
-  the file, so it goes on from the commit before where the writer had not told the index of the new one.
+  file, and the new one from then on, at every level.
 - With `WalSync::Commits` no power loss takes back a commit once the writer tells the index of it.
 - Once a rollback has cut the log and the sync of that cut is done, no power loss brings back what it undid, also where
   a write of the transaction had failed partway.
@@ -186,6 +185,8 @@ Not proven, only tested:
 - What a power loss leaves where something in the log still waits for a sync as a transaction begins. Below
   `WalSync::Commits` that is each commit since the last sync. At `WalSync::Never` it is also the header of a new log and
   the cut of a rollback, so there a commit older than the last one can come back, and one that was undone.
+- That a connection which still has the index behind a kill goes by that in place of the file. So it goes on from the
+  commit before where the writer had not told the index of the new one, although a recovery would find that.
 - That the file is ready in any other case where the writer finds nothing to cut, such as behind a writer that crashed,
   since it looks at the first frame behind the last commit alone. That no frame of an older log has the salts of a new
   one.
