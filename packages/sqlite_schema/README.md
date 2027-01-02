@@ -144,12 +144,14 @@ places:
   what it did in double ones.
 
 Of the columns and the constraints that ALTER TABLE puts into such a text and takes out of it, in
-`src/alter/column_text.rt` and `src/alter/constraint_text.rt`. All but taking a column out is total:
+`src/alter/column_text.rt` and `src/alter/constraint_text.rt`. All is total but taking a column out and the search for the
+place of a new one:
 
 - **A new column** comes in at the place that is given, behind a comma and a blank, and every other byte stays as it is.
   In a text that is shorter it stands at the end.
-- **A column that goes** takes one piece of the text with it: what is left is the text up to one place and the text from
-  another one on, and nothing comes in between.
+- **A column that goes** leaves the text up to one place and the text from another one on, and nothing new comes in
+  between. No proof says that the second place is behind the first one: the list below names a text where it is not, and
+  a part of that text stands there twice.
 - **A new constraint** comes in at the end of its column behind a blank. One of the table comes in at the parenthesis
   that closes the table, behind a comma and a blank. Every other byte stays as it is.
 - **A constraint that goes** takes with it what stands from its first token to its end, and the blanks and comments
@@ -210,11 +212,11 @@ Of types and places:
   an expression is equal to it. Proven is that it keeps its name, its table, and its origin.
 - Which names of a stored text a rename is given, since the binder finds them. Proven is what becomes of the text then.
 - At which place of a stored text ALTER TABLE puts a new column in, and which piece goes with one that it takes out, since
-  `Name::span` of `sqlite_syntax` states no contract. Proven is that nothing else changes. Nor that taking a column out
-  ends without a panic. Nor that its piece ends where it begins or behind that. SQLite counts on `CREATE TABLE ` before
-  the name. Where somebody wrote more into the schema table, such as further blanks or a comment, the piece of the last
-  column can end before it begins, and then a part of the text is there twice, as in SQLite: DROP COLUMN `bb` makes
-  `CREATE TABLE      t(aa, bb)` of `CREATE TABLE      t(a, bb)`.
+  `Name::span` of `sqlite_syntax` states no contract. Proven is that everything else stays. Nor that the search for these
+  places ends without a panic. Nor that the piece that goes ends where it begins or behind that. SQLite counts on
+  `CREATE TABLE ` before the name. Where somebody wrote more into the schema table, such as further blanks or a comment,
+  the piece of the last column can end before it begins, and then a part of the text is there twice, as in SQLite: DROP
+  COLUMN `bb` makes `CREATE TABLE      t(aa, bb)` of `CREATE TABLE      t(a, bb)`.
 - That the grammar takes for a constraint what the search by tokens does. Where the two differ, the search decides, as in
   SQLite.
 - Which text a declared type has once its quotes are gone, and that reading it never panics.
