@@ -51,7 +51,8 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 
 - **How an argument is read.** `argument` gives the value at its index. `utf8_text_of` gives the bytes of a text and of
   a blob, which are in the encoding of the database, as a text in UTF-8, and none for NULL. `c_text_of` and
-  `c_text_argument` give the same up to the first NUL. `integer_argument` gives the integer that `sqlite_vm` reads in it.
+  `c_text_argument` give the same up to the first NUL. `integer_argument` gives the integer that `sqlite_vm` reads in
+  an argument.
 
 ### Texts and bytes
 
