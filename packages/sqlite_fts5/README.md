@@ -141,8 +141,8 @@ Of the grammar of a query (`core/query/grammar.rt`, `core/query/parser.rt`), for
 
 - It ends without a panic, however deeply a text is nested. Each level takes room on a stack of 99 symbols, as in
   SQLite, and a query that needs more is refused. Each round of a loop takes a lexeme.
-- It gives the steps that build the query, up to the end or the first fault. Each step finds the parts that it joins,
-  and where there is no fault one part is left, the query. What a step does ends without a panic too.
+- It gives the steps that build the query, and each one finds the parts that it joins. Where there is no fault, it came
+  to the end of the text, and one part is left, the query. What a step does ends without a panic too.
 - Between the steps the tokenizer is asked for the tokens of each text. It can be code of a program, so whether the
   whole reader ends rests on it.
 
