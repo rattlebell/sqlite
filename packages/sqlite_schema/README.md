@@ -152,9 +152,9 @@ Of the columns and the constraints that ALTER TABLE puts into such a text and ta
   another one on, and nothing comes in between.
 - **A new constraint** comes in at the end of its column behind a blank. One of the table comes in at the parenthesis
   that closes the table, behind a comma and a blank. Every other byte stays as it is.
-- **A constraint that goes** takes with it what stands from its first token to its end, and the blanks behind it. One
-  blank takes the place of that, but none does where a comma or a closing parenthesis follows, and then a comma right
-  before the constraint goes too.
+- **A constraint that goes** takes with it what stands from its first token to its end, and the blanks and comments
+  behind it. One blank takes the place of that, but none does where a comma or a closing parenthesis follows, and then a
+  comma right before the constraint goes too.
 - **DROP CONSTRAINT** ends with `no such constraint` exactly where the search finds none of the name, and refuses one
   that is no NOT NULL, no CHECK, and no foreign key. **DROP NOT NULL** leaves the text as it is where the column has
   none.
@@ -211,9 +211,10 @@ Of types and places:
 - Which names of a stored text a rename is given, since the binder finds them. Proven is what becomes of the text then.
 - At which place of a stored text ALTER TABLE puts a new column in, and which piece goes with one that it takes out, since
   `Name::span` of `sqlite_syntax` states no contract. Proven is that nothing else changes. Nor that taking a column out
-  ends without a panic. Nor that its piece ends where it begins or behind that. In a text that somebody wrote into the
-  schema table with more than one blank before the name, the piece of the last column can end before it begins, and then
-  a part of the text is there twice, as in SQLite.
+  ends without a panic. Nor that its piece ends where it begins or behind that. SQLite counts on `CREATE TABLE ` before
+  the name. Where somebody wrote more into the schema table, such as further blanks or a comment, the piece of the last
+  column can end before it begins, and then a part of the text is there twice, as in SQLite: DROP COLUMN `bb` makes
+  `CREATE TABLE      t(aa, bb)` of `CREATE TABLE      t(a, bb)`.
 - That the grammar takes for a constraint what the search by tokens does. Where the two differ, the search decides, as in
   SQLite.
 - Which text a declared type has once its quotes are gone, and that reading it never panics.
