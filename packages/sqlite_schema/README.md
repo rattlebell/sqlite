@@ -129,6 +129,20 @@ before the one they start at or behind the end of the text:
   case of A to Z. As in SQLite, this search begins behind the parenthesis that opens the table or behind something
   illegal before that, and it goes on past the end of the table, up to the next illegal part or the end of the text.
 
+Of the names and strings that ALTER TABLE writes anew in such a text, in `src/alter/edit.rt`, which is given their
+places:
+
+- **A rename, and the change of strings in double quotes to single ones**, writes something else in the place of each
+  token that it is given, and every other byte stays as it is. Without a place the text stays whole. Both are total.
+- **One blank comes in** behind what was written, exactly where that ends with the quote that the text goes on with. The
+  two would mean one quote otherwise.
+- **The places may come in any order**, and more than once, as a name does that was looked at twice. One is passed over
+  where it holds nothing, ends behind the text, or begins before the end of one that was taken. Of several names for one
+  place the first one counts.
+- **A new name** stands there without quotes exactly where the old one begins as a name without quotes does and the
+  caller asks for none, and in double quotes otherwise, each one within it twice. **A string** in single quotes means
+  what it did in double ones.
+
 Of types and places:
 
 - **The affinity of a declared type** is the one that the five rules of section 3.1 of
@@ -178,9 +192,10 @@ Of types and places:
   although another one has it, as in SQLite, and the row counts as damaged.
 - That an index with the root of its row still has the same terms. It can be a copy, and no proof knows that the copy of
   an expression is equal to it. Proven is that it keeps its name, its table, and its origin.
-- Which bytes of a stored text ALTER TABLE changes. Proven is where the columns and the constraints of a table end, and
-  not yet what is put in, taken out, or renamed there. Nor that the grammar takes for a constraint what the search by
-  tokens does: where the two differ, the search decides, as in SQLite.
+- Which names of a stored text a rename is given, since the binder finds them. Proven is what becomes of the text then.
+- What a column or a constraint that ALTER TABLE puts in or takes out changes in a stored text. Proven is where the
+  columns and the constraints of a table end. Nor that the grammar takes for a constraint what the search by tokens
+  does: where the two differ, the search decides, as in SQLite.
 - Which text a declared type has once its quotes are gone, and that reading it never panics.
 - That the order of ANALYZE and REINDEX is the one of the hash table of SQLite. No document promises it, and the tests
   hold it against SQLite 3.55.0.
