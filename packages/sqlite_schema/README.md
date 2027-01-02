@@ -125,8 +125,9 @@ before the one they start at or behind the end of the text:
   without one, and tells where it begins, where it ends, and what it is. It finds none exactly where the parts of the
   table hold none before its end or something illegal, and the text counts as damaged exactly where no parenthesis
   opens the table.
-- **The name of a constraint** is taken exactly where it stands behind a CONSTRAINT in the table, in quotes or without,
-  in whatever case of A to Z.
+- **The name of a constraint** is taken exactly where it stands behind a CONSTRAINT, in quotes or without, in whatever
+  case of A to Z. As in SQLite, this search begins behind the parenthesis that opens the table or behind something
+  illegal before that, and it goes on past the end of the table, up to the next illegal part or the end of the text.
 
 Of types and places:
 
