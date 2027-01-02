@@ -13,8 +13,9 @@ them yet.
 ## What is proven
 
 `bell check` proves these claims in the words of `specs/`, which follow the functions of `fts5_index.c`,
-`fts5_storage.c`, `fts5_varint.c`, and `fts5_buffer.c` of SQLite that they name, since no document says how FTS5 keeps
-its values. The contracts in `src/` state what one function does, and the lemmas in `lemmas/` what follows.
+`fts5_storage.c`, `fts5_varint.c`, `fts5_buffer.c`, and `fts5_expr.c` of SQLite that they name, since no document says
+how FTS5 keeps its values or looks for a phrase. The contracts in `src/` state what one function does, and the lemmas in
+`lemmas/` what follows.
 
 Of a number in a block (`core/numbers.rt`), for any bytes that a file holds:
 
@@ -117,6 +118,15 @@ Of the merge of the doclists of many terms (`core/index/doclist/merge.rt`), for 
 - With `detail=none`, two doclists become the one with the rowids of both, always the lower one of the two that come
   next, and a rowid that both have next once.
 
+Of the places of a phrase (`core/evaluation/places.rt`), for any bytes as the lists of its tokens:
+
+- Each place that the search finds begins the phrase: every token stands in the same column at its distance from it, in
+  a phrase of at most 2^31 tokens. Where the phrase has to begin its column, the place has the offset 0. The search ends
+  without a panic.
+- Where the places of every list ascend, and none comes twice, the search finds each place that begins the phrase, in
+  their order. The list it writes reads back as those places where each offset plus 2 is below 2^31.
+- On a damaged list, whose places go back or repeat, it can pass a place where the phrase stands.
+
 Of a text with its locale (`locale.rt`):
 
 - Any bytes behind the mark are read as the locale up to the first NUL and the text behind it, or refused without one. A
@@ -139,7 +149,8 @@ Not proven, only tested:
   spreads terms and rows over leaves, and which slot of the tombstones a deleted row gets.
 - Which rows and places the merge of doclists with position lists gives, and that equal ones come in the order of
   SQLite.
-- The queries, the tokenizers, the auxiliary functions, and everything that reads or writes a table.
+- How a query is read, which rows it finds, and which places of its phrases `NEAR` leaves. The tokenizers, the auxiliary
+  functions, and everything that reads or writes a table.
 
 That the files of `specs/` say what SQLite does is for a reader to compare.
 
