@@ -95,10 +95,24 @@ pub enum ConstraintSubject {
         /// `Equal`. A plan takes the whole list at once or one value of it at a time. `sqlite3_vtab_in`.
         is_list: bool,
     },
-    /// The most rows the statement reads, `LIMIT`.
+    /// The most rows the statement reads, `LIMIT`. A table whose plan uses it may stop behind that many rows. Where the
+    /// plan uses an `Offset` too and leaves it to the statement, the table has to give the rows of both together. A
+    /// negative number is no limit, also beside an `Offset`, and neither is a sum of the two that no `i64` holds.
     Limit,
-    /// How many rows it passes over before, `OFFSET`.
+    /// How many rows it passes over before, `OFFSET`. A table passes over them exactly where its plan uses this with
+    /// `PlannedArgument::is_checked`. Otherwise it has to give them, and the statement passes over them. A negative
+    /// number counts as 0, also in the sum with a `Limit`.
     Offset,
+}
+
+impl ConstraintSubject {
+    /// Whether it is a column beside a list.
+    #[total]
+    fn is_list(&self) -> bool
+        ensures { result ≡ specs.index_plan.is_list self.now }
+    {
+        matches!(self, ConstraintSubject::Column { is_list: true, .. })
+    }
 }
 
 /// How a column and a value compare in a condition. `SQLITE_INDEX_CONSTRAINT_EQ` and its siblings.
@@ -164,16 +178,25 @@ pub struct UsedColumns(u64);
 
 impl UsedColumns {
     /// Adds a column, which counts from 0.
-    pub fn insert(&mut self, column: usize) {
+    #[total]
+    pub fn insert(&mut self, column: usize)
+        ensures { specs.index_plan.AddsColumn self column }
+    {
         self.0 |= UsedColumns::bit_of(column);
     }
 
     /// Whether the statement may read a column. It never says no to one that is read.
-    pub fn contains(self, column: usize) -> bool {
+    #[total]
+    pub fn contains(self, column: usize) -> bool
+        ensures { result ≡ specs.index_plan.may_read self column }
+    {
         self.0 & UsedColumns::bit_of(column) != 0
     }
 
-    fn bit_of(column: usize) -> u64 {
+    #[total]
+    fn bit_of(column: usize) -> u64
+        ensures { result ≡ 2 ^ specs.index_plan.mark_of column }
+    {
         1 << column.min(63)
     }
 }
@@ -217,7 +240,8 @@ pub struct IndexPlan {
 pub struct PlannedArgument {
     /// Its place in `IndexQuestion::constraints`.
     pub constraint: usize,
-    /// Whether the table gives no row that breaks it, so that nobody checks it again. `omit`.
+    /// Whether the table gives no row that breaks it, so that nobody checks it again. Of an `Offset` it says that the
+    /// table passes over the rows, so that the statement passes over none. `omit`.
     pub is_checked: bool,
     /// Whether `filter` gets the whole list of an `IN` at once, by `FilterCall::list`. Otherwise it is called for each
     /// value of the list.
@@ -242,12 +266,19 @@ impl Default for IndexPlan {
 
 /// A plan that goes with its question. It holds an `f64`, so it has the loose `PartialEq` alone.
 #[derive(Debug, Clone, core::cmp::PartialEq)]
-pub struct CheckedPlan(IndexPlan);
+pub struct CheckedPlan {
+    plan: IndexPlan,
+
+    ghost goes_with_some: { specs.index_plan.GoesWithSome plan },
+}
 
 impl CheckedPlan {
     /// The plan.
-    pub fn plan(&self) -> &IndexPlan {
-        &self.0
+    #[total]
+    pub fn plan(&self) -> &IndexPlan
+        ensures { (result.now ≡ self.now.plan) × specs.index_plan.GoesWithSome result.now }
+    {
+        &self.plan
     }
 }
 
@@ -258,8 +289,10 @@ pub enum PlanAnswer {
     Plan(CheckedPlan),
     /// It has none for the constraints that are usable, though it may have one for others. `SQLITE_CONSTRAINT`.
     Unusable,
-    /// Its plan counts rows for a `LIMIT` or an `OFFSET` that another constraint may still take out, so it would lose
-    /// some. The question has to be asked again with `Limit` and `Offset` not usable.
+    /// Its plan counts rows for a `LIMIT` or an `OFFSET` too early, so it would lose some: another constraint may still
+    /// take rows out, the table gets the values of a list one at a time, or the statement still has to sort the rows.
+    /// The question has to be asked again with `Limit` and `Offset` not usable. SQLite asks again for the first two as
+    /// well, but where only a sort is left it accepts the plan.
     AskWithoutLimit,
 }
 
@@ -274,31 +307,56 @@ pub struct PlanMisfit;
 /// A plan that uses `Limit` has to use every other constraint, and one that uses `Offset` every one but the `Limit`,
 /// wherever they stand. SQLite has the two at the end, the `OFFSET` in front (`sqlite3WhereAddLimit` in `whereexpr.c`),
 /// so there `allConstraintsUsed` looks only at what is in front.
-pub fn check_plan(question: &IndexQuestion, mut plan: IndexPlan) -> Result<PlanAnswer, PlanMisfit> {
-    let mut is_used = vec![false; question.constraints.len()];
+///
+/// Where the question wants an order, such a plan also has to be `is_ordered`. SQLite takes one that is not, sorts the
+/// rows that the table counted, and so gives other rows than the statement asks for.
+#[total]
+pub fn check_plan(question: &IndexQuestion, mut plan: IndexPlan) -> Result<PlanAnswer, PlanMisfit>
+    ensures { specs.index_plan.Answers question.now plan result }
+{
+    let mut constraints: Vec<_> = question.constraints.iter().map(|constraint| (constraint, false)).collect();
     let mut takes_single_values = false;
     for argument in &plan.arguments {
-        let constraint = question.constraints.get(argument.constraint).ok_or(PlanMisfit)?;
-        let is_list = matches!(constraint.subject, ConstraintSubject::Column { is_list: true, .. });
-        let is_used_twice = mem::replace(&mut is_used[argument.constraint], true);
+        let (constraint, is_used) = constraints.get_mut(argument.constraint).ok_or(PlanMisfit)?;
+        let is_list = constraint.subject.is_list();
+        let is_used_twice = mem::replace(is_used, true);
         if !constraint.is_usable || is_used_twice || argument.takes_list && !is_list {
             return Err(PlanMisfit);
         }
         takes_single_values |= is_list && !argument.takes_list;
     }
 
-    let constraints = question.constraints.iter().zip(is_used);
-    let (used, unused) = constraints.partition::<Vec<_>, _>(|(_, is_argument)| *is_argument);
-    let leaves_other = unused.iter().any(|(constraint, _)| !matches!(constraint.subject, ConstraintSubject::Limit));
-    let stops_early = used.iter().any(|(constraint, _)| match constraint.subject {
-        ConstraintSubject::Column { .. } => false,
-        ConstraintSubject::Limit => takes_single_values || !unused.is_empty(),
-        ConstraintSubject::Offset => takes_single_values || leaves_other,
-    });
-    if stops_early {
+    let needs_no_sort = question.order.is_empty() || plan.is_ordered;
+    if loses_rows(&constraints, needs_no_sort && !takes_single_values) {
         return Ok(PlanAnswer::AskWithoutLimit);
     }
     plan.is_ordered &= !takes_single_values;
     plan.has_one_row &= !takes_single_values;
-    Ok(PlanAnswer::Plan(CheckedPlan(plan)))
+    Ok(PlanAnswer::Plan(CheckedPlan { plan }))
+}
+
+/// Whether a plan counts rows for a `LIMIT` or an `OFFSET` too early. It does where a constraint stays unused that may
+/// still take some out, or where the first rows of the table need not be the first ones of the statement, for which
+/// `comes_in_turn` is `false`. Each constraint has a mark whether the plan uses it.
+#[total]
+fn loses_rows(constraints: &[(&IndexConstraint, bool)], comes_in_turn: bool) -> bool
+    ensures {
+        (question : _) (plan : _)
+        → constraints.now ≡ specs.index_plan.marked (specs.index_plan.uses plan.arguments) question.constraints
+        → ((comes_in_turn ≡ true) ↔ specs.index_plan.ComesInTurn question plan)
+        → (result ≡ false) ↔ specs.index_plan.CountsAllRows question plan
+    }
+{
+    let leaves_any = constraints.iter().any(|(_, is_used)| !*is_used);
+    let leaves_other = constraints
+        .iter()
+        .any(|(constraint, is_used)| !*is_used && !matches!(constraint.subject, ConstraintSubject::Limit));
+    constraints.iter().any(|(constraint, is_used)| {
+        *is_used
+            && match constraint.subject {
+                ConstraintSubject::Column { .. } => false,
+                ConstraintSubject::Limit => !comes_in_turn || leaves_any,
+                ConstraintSubject::Offset => !comes_in_turn || leaves_other,
+            }
+    })
 }
