@@ -112,7 +112,8 @@ what is left, and every other element takes one character. A set is its ranges a
   separator. By the law `sliding_holds_what_is_left` that is so whatever came in and went before.
 - **Which text is refused.** One whose separator would make more runs of equal lengths than fit into the memory of the
   function, and more than there are, or one behind 2^64 others. A text that is refused changes nothing.
-- **What is given.** The texts that are held within the limit, and NULL where there is none.
+- **What is given.** `text` and `into_text` give these bytes, and none where no text is left. As a value they fail
+  exactly where they are over the limit, and none is NULL.
 
 ### Tiles
 
@@ -156,8 +157,9 @@ what is left, and every other element takes one character. A set is its ranges a
 - Whether a sum that overflowed is back in the range of an integer once a window takes an integer out of it, which is an
   estimate in reals as in SQLite. Were it wrong, `sum` could fail for an integer, or give one that is off by a multiple
   of 2^64. Nothing is said of a sum with reals.
-- That `sum`, `ntile`, and `group_concat` take in each row of their group or frame, and take out the one that leaves it.
-  For `group_concat` the length that it takes out has to be that of the first text. Tests hold this.
+- That `sum`, `ntile`, and `group_concat` take in each row of their group or frame, take out the one that leaves it, and
+  give what they then hold. For `group_concat` the length that it takes out has to be that of the first text. Tests hold
+  this.
 - That `ntile` refuses a number of tiles that is not positive, and gives NULL where no row came.
 - Which of its three words a `LookupError` is, which function of a name `find_any` chooses, and what
   `FunctionRegistry::new`, `overload`, and `functions` do.
