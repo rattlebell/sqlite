@@ -9,6 +9,7 @@ use sqlite_test_support::crash_sweep::{states_of, sweep, sweep_recoveries, Crash
 use sqlite_test_support::crash_vfs::{Crash, CrashVfs};
 use sqlite_test_support::logs::PAGE_SIZE;
 use sqlite_test_support::pages::page;
+use sqlite_test_support::watched_vfs::{Refusal, WatchedVfs};
 
 use super::support::{marks, open_reader, LoggedDatabase, SYNC_LEVELS};
 
@@ -79,6 +80,8 @@ pub fn run() {
     check_deleted_log_stays_away();
     check_lost_commits_stay_lost();
     check_changes_of_level();
+    check_undone_commit_comes_back();
+    check_older_commit_comes_back();
 }
 
 impl Step {
@@ -326,6 +329,57 @@ fn check_deleted_log_stays_away() {
     }
 }
 
+/// Whether some power loss now leaves the pages with `marks`. Others may leave torn pages or none at all.
+fn can_leave(vfs: &CrashVfs, marks: &[u8]) -> bool {
+    let chain = LogChain { sync: WalSync::Never };
+    let images = images_of(marks);
+    (0..SEEDS).any(|seed| chain.read_state(&vfs.after_crash(Crash::PowerLoss, seed)).as_ref() == Ok(&images))
+}
+
+/// At `WalSync::Never` a commit that failed and was rolled back can come back, even behind a later one: the device may
+/// get the frames of the first and neither the cut behind them nor the frames written over them.
+fn check_undone_commit_comes_back() {
+    let fail_commit = |refusal: Refusal| {
+        let device = CrashVfs::new(1);
+        let vfs = WatchedVfs::new(device.clone());
+        let files: SharedVfs = Arc::new(vfs.clone());
+        let mut database = LoggedDatabase::open(&files).unwrap();
+        database.commit(&[(1, 1), (2, 2)], 2, WalSync::Commits).unwrap();
+        database.begin_write(WalSync::Never).unwrap();
+        vfs.refuse(refusal);
+        let answer = database.commit_in(&[(2, 3)], 2);
+        (device, vfs, database, answer)
+    };
+    let (_, vfs, _, answer) = fail_commit(Refusal::Nothing);
+    assert_eq!(answer, Ok(()));
+    // Behind the last write to the index only the lock is given up.
+    let last_write = vfs.calls() - 1;
+
+    let (device, _, mut database, answer) = fail_commit(Refusal::Once(last_write));
+    assert!(matches!(answer, Err(WalError::Vfs(_))), "{:?}", answer);
+    database.wal.roll_back().unwrap();
+    database.wal.end_read().unwrap();
+    assert_eq!(marks(&database.pages().unwrap()), vec![1, 2]);
+    database.commit(&[(2, 4)], 2, WalSync::Never).unwrap();
+    assert_eq!(marks(&database.pages().unwrap()), vec![1, 4]);
+    assert!(can_leave(&device, &[1, 3]));
+}
+
+/// Where a transaction at `WalSync::Never` starts the log anew, a commit before the last one can come back, although
+/// all of them were durable. The device may lose the new header and the new first frame, and get the new second one.
+/// Then a recovery reads the old log, which now ends where that frame lies over an old one: behind its first commit.
+fn check_older_commit_comes_back() {
+    let vfs = CrashVfs::new(1);
+    let mut database = LogChain { sync: WalSync::Never }.open(&vfs).unwrap();
+    database.commit(&[(1, 1)], 1, WalSync::Commits).unwrap();
+    database.commit(&[(1, 2), (2, 3)], 2, WalSync::Commits).unwrap();
+    checkpoint_all(&mut database, CheckpointMode::Full, WalSync::Commits).unwrap();
+    assert!(!can_leave(&vfs, &[1]));
+    database.commit(&[(1, 4), (2, 5), (3, 6)], 3, WalSync::Never).unwrap();
+    assert_eq!(database.wal.frame_count(), 3);
+    assert!(can_leave(&vfs, &[1]));
+}
+
 /// A step at a level of its own.
 #[derive(Debug, Clone, Copy)]
 enum LeveledStep {
@@ -391,11 +445,13 @@ impl Promise {
 
     /// Whether `pages` are a state that a power loss may leave.
     fn keeps(&self, pages: &[Vec<u8>]) -> bool {
-        self.states[self.oldest..].iter().any(|state| {
-            let images: Vec<Vec<u8>> = state.iter().map(|byte| vec![*byte; PAGE_SIZE]).collect();
-            images == pages
-        })
+        self.states[self.oldest..].iter().any(|state| images_of(state) == pages)
     }
+}
+
+/// The pages whose `marks` these are.
+fn images_of(marks: &[u8]) -> Vec<Vec<u8>> {
+    marks.iter().map(|byte| vec![*byte; PAGE_SIZE]).collect()
 }
 
 /// Runs `step` on `database`, notes in `promise` what it promises, and gives the database on.
