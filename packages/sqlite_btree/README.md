@@ -79,7 +79,8 @@ Of a search among the cells of one page (`walk.rt`):
 
 - In whatever order the cells stand, it ends at one that is equal to what it looks for, or in a gap. The cell in front
   of the gap is less and the one behind it greater, where there is one, and the answer says on which side of the gap
-  the cell stands that the search compared last. It ends where each comparison does.
+  the cell stands that the search compared last. It ends where each comparison does, and fails only with an error that a
+  comparison of one of these cells gave.
 - Where the page is a table of its own, a leaf whose rowids ascend, a search for a row ends at its place in the table:
   at the row where the table has it, and else between the largest smaller rowid and the smallest larger one.
 
@@ -137,7 +138,7 @@ Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `
 - A page of a tree has the header that its bytes state. The entry of a page in the pointer map stands on the map page
   that the format has for it. A file that names the first page or a map page where an entry has to be is damaged there.
 - A cell of such a page is the one that its pointer leads to. A search for a row compares the rowids that the cells of a
-  page state, and ends on that page as `walk.rt` says.
+  page state, and ends on that page as `walk.rt` says. It fails only where it comes to a cell that states no rowid.
 - `create_tree` never answers the first page, and `drop_tree` never drops it. Where another root moves for that, it
   moves to the page of the dropped one.
 - A fault in the bytes of a page is `BtreeError::Corrupt` and names that page.
