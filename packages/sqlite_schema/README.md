@@ -34,6 +34,9 @@ Of names, in `src/definition/names.rt` and `src/definition/named_list.rt`:
 - **A text that the package writes**, be it a word or parts one behind the other, has the bytes it was made of as they
   are where these hold no NUL, and can panic only where they hold one. An owner, a dot, and a name are joined without a
   panic, whatever the two are, and the collation that counts where nothing names another one is `BINARY`.
+- **A text without its quotes** is what stands behind the quote that it begins with, up to the one that ends it or to the
+  end of the text, where two in a row mean one. A text that begins with none stays as it is. Taking the quotes off is
+  total.
 
 Of the databases of a connection, in `src/catalog.rt`, `src/definition/schema.rt`, and `src/definition/table.rt`:
 
@@ -109,6 +112,23 @@ Of what the rows of a schema table define, in `src/stored/objects.rt`:
 - **The schema at the end** holds everything that came in, once, in its order, and under its name. A table has its
   indexes of CREATE INDEX first, the newest in front, and behind them those of its constraints.
 
+Of the stored texts that ALTER TABLE edits, in `src/alter/scan.rt` and `src/alter/constraint_text.rt`. SQLite goes over
+them by their tokens, and a parenthesis counts as one token with all up to the one that closes it. These scans are
+total, also on a damaged text, such as one with a parenthesis that nothing closes, and no place that they give lies
+before the one they start at or behind the end of the text:
+
+- **A column, or a constraint of the table**, ends at the first comma or closing parenthesis behind it. The text counts
+  as damaged exactly where neither comes before something illegal or the end.
+- **What goes of a statement into a stored text** ends behind its last token or closed comment. No semicolon and no open
+  comment behind that comes along.
+- **The search for a constraint** finds the first one of a name, or the first NOT NULL of a column with a name or
+  without one, and tells where it begins, where it ends, and what it is. It finds none exactly where the parts of the
+  table hold none before its end or something illegal, and the text counts as damaged exactly where no parenthesis
+  opens the table.
+- **The name of a constraint** is taken exactly where it stands behind a CONSTRAINT, in quotes or without, in whatever
+  case of A to Z. As in SQLite, this search begins behind the parenthesis that opens the table or behind something
+  illegal before that, and it goes on past the end of the table, up to the next illegal part or the end of the text.
+
 Of types and places:
 
 - **The affinity of a declared type** is the one that the five rules of section 3.1 of
@@ -158,6 +178,9 @@ Of types and places:
   although another one has it, as in SQLite, and the row counts as damaged.
 - That an index with the root of its row still has the same terms. It can be a copy, and no proof knows that the copy of
   an expression is equal to it. Proven is that it keeps its name, its table, and its origin.
+- Which bytes of a stored text ALTER TABLE changes. Proven is where the columns and the constraints of a table end, and
+  not yet what is put in, taken out, or renamed there. Nor that the grammar takes for a constraint what the search by
+  tokens does: where the two differ, the search decides, as in SQLite.
 - Which text a declared type has once its quotes are gone, and that reading it never panics.
 - That the order of ANALYZE and REINDEX is the one of the hash table of SQLite. No document promises it, and the tests
   hold it against SQLite 3.55.0.
@@ -677,6 +700,9 @@ limit. Beside them:
   DROP COLUMN ends there with `error in index k: no tables specified`, or with
   `error in index k after rename: no tables specified` where another table gets a new name. Here it goes on, since the
   index has no fault.
+- **ADD COLUMN in a text that was written by hand** keeps every byte of it. SQLite counts the place of the column
+  in the text of the row that defines the table, and takes for granted that it begins as CREATE TABLE stores it. Where
+  that place falls within a character of the text that gets the column, SQLite loses the rest of the character.
 - **An ALTER TABLE under `TextSettings`** is taken where SQLite refuses the statements that it makes for it. Under
   `is_from_schema` a rename is `unsafe use of sqlite_rename_table()` there, and so on for each other form that calls a
   function of SQLite itself. Without `allows_virtual_tables`, ADD COLUMN with a CHECK is
