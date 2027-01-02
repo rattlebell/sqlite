@@ -84,6 +84,18 @@ Of a search among the cells of one page (`walk.rt`):
 - Where the page is a table of its own, a leaf whose rowids ascend, a search for a row ends at its place in the table:
   at the row where the table has it, and else between the largest smaller rowid and the smallest larger one.
 
+Of a walk over the entries of a tree (`walk.rt`), and of the path that leads it from the root down (`page_path.rt`):
+
+- From a slot between two cells of a page, a walk goes to the cell beside it where that is an entry. A cell that only
+  divides the rows of a table leads it down through the slot on its other side. A slot that it comes to leads down
+  first, except on a leaf, and the end of the page leads up.
+- Whatever pages a file names, a path has at most 20 of them and none twice, and the first page is only ever its root.
+  A page that it refuses leaves it as it is: with 20 pages that is `TreeFault::TooDeep`, and else
+  `TreeFault::UsedTwice`.
+- From the root on in one direction, a path goes down to fewer pages than the database has, however often it goes up
+  between them. The next one is `TreeFault::UsedTwice`.
+- A change at the end of a path stands on each page of that path, from the root on, before it takes its first page.
+
 Of a part of a payload that stands in a cell and the overflow pages of its chain (`payload_part.rt`):
 
 - A walk over the pieces reads exactly the bytes of the part, without a gap and none twice, wherever the payload is cut.
@@ -114,9 +126,8 @@ All of these functions but `FreeSpace::write_to` and the edits of a page are als
 stated, because they rest on functions of `sqlite_format` that state when they panic, but not that they end.
 
 Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `links.rt`, `long_walk.rt`,
-`pointer_map.rt`, `seek.rt`, `tree_page.rt`, `trees.rt`), whatever bytes the file holds:
+`pointer_map.rt`, `tree_page.rt`, `trees.rt`), whatever bytes the file holds:
 
-- A change at the end of a path stands on each page of that path, from the root on, before it takes its first page.
 - A page that is allocated is none of those that the change stands on, and joins them. `Exactly` gives no other page
   than its own. A page that is freed is not the first one, and leaves them. Where either fails, they are the same as
   before.
@@ -145,8 +156,9 @@ Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `
 
 Not proven, only tested: that the pages are as evenly full as in SQLite, that a page which these edits alone filled has
 at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, that the functions on a file never
-panic, and everything else about them, as about the cursors, the vacuum, and the integrity check. The pager states no
-contract on what it reads and writes, so these claims about a file have no proof:
+panic, and everything else about them, as about the search and the walk in a tree, which go by the path and the moves
+above, the cursors, the vacuum, and the integrity check. The pager states no contract on what it reads and writes, so
+these claims about a file have no proof:
 
 - that the set of free pages loses exactly the page that an allocation takes, gains exactly the one that is freed, and
   is as long as the header says,
