@@ -110,8 +110,9 @@ what is left, and every other element takes one character. A set is its ranges a
 
 - **What is held.** Exactly the bytes of the texts that are left, in their order, each but the first behind its
   separator. By the law `sliding_holds_what_is_left` that is so whatever came in and went before.
-- **Which text is refused.** One whose separator would make more runs of equal lengths than fit into the memory of the
-  function, and more than there are, or one behind 2^64 others. A text that is refused changes nothing.
+- **Which text is refused.** The lengths of the separators are kept as runs of equal ones. A text is refused where its
+  separator begins a run for which the function has no memory left, or where it stands behind 2^64 others. Then nothing
+  changes.
 - **What is given.** `text` and `into_text` give these bytes, and none where no text is left. As a value they fail
   exactly where they are over the limit, and none is NULL.
 
@@ -317,6 +318,8 @@ below and these cases:
   lookaside memory it has by default. Another build of SQLite can answer otherwise within a few bytes of the limit.
 - **`group_concat` near the length limit** takes one byte less than the limit. SQLite rounds the size of its allocation,
   so at some limits it takes one byte more.
+- **`ntile` with 2^31 rows or more in a tile** gives the right number of a tile. SQLite keeps 32 bits of the size of a
+  tile, so it gives a wrong one.
 
 What SQLite does and its documents say little of, which holds here too:
 
