@@ -75,9 +75,9 @@ never panic where the collation is one of SQLite itself:
   the constraints its plan uses. It passes over the rows of an `OFFSET` exactly where its plan says `is_checked` of it,
   and it stops at a `LIMIT` that its plan uses, or behind the rows of both where it leaves the `OFFSET` to the
   statement. The statement checks the other constraints, sorts where the plan is not `is_ordered`, passes over the
-  `OFFSET` where the table does not, and stops at the `LIMIT`. Its `OFFSET`, where it is not 0, has to be one of the
-  constraints, and the rows of a plan that is `is_ordered` have to come in order. This also holds where the table is
-  called once for each value of a list.
+  `OFFSET` where the table does not, and stops at the `LIMIT`. Both sides read a negative `LIMIT` as none and a
+  negative `OFFSET` as 0. An `OFFSET` above 0 has to be one of the constraints, and the rows of a plan that is
+  `is_ordered` have to come in order. This also holds where the table is called once for each value of a list.
 - The columns that went into a `UsedColumns` are all in it, and before column 63 no other one is that was not before.
 
 Of the program that a builder makes:
