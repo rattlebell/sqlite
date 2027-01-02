@@ -207,8 +207,12 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   the error `JSON nested too deep`.
 - `FunctionContext::length_limit` binds each value a function gives and the text an aggregate gathers. As in SQLite a
   text can fail some bytes before the limit, up to 100 where the package writes a number of its own. The text of which
-  `jsonb_array`, `jsonb_object`, and the aggregates for JSONB make theirs has no limit, as in SQLite.
-- A `json_group_object` whose text fills the limit but for its last bracket is NULL and no error, as in SQLite.
+  `jsonb_array`, `jsonb_object`, `jsonb_extract` with more than one path, and the aggregates for JSONB make theirs has
+  no limit, as in SQLite.
+- A `json_group_object` whose text fills the limit but for its last bracket is NULL and no error, as in SQLite. SQLite
+  tells of that bracket at the step before, so there the statement can still fail at a later row of the window or at the
+  next group, and a comma over the limit before the last row of a window can give NULL. Here a later row is NULL too,
+  the next group has its own object, and such a comma is always the error.
 - That limit is also the only bound on what `json_pretty` makes of a damaged blob: SQLite writes some bytes of one again
   and again, so a hundred of them can become megabytes. Set a lower limit for blobs of an unknown origin.
 - `json_tree` and `jsonb_tree` go into JSONB of any depth, since the bound of 1000 is one of the text. The walk takes
