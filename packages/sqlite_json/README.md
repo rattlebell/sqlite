@@ -89,9 +89,15 @@ between them each byte as it is, or its escape where the RFC demands one.
 
 - **JSONB becomes JSON of the same value.** Where a well-formed value of JSON or JSON5 stands in a blob, the package
   writes exactly the text of that value, every element in its order, for `json` without a blank and for `json_pretty`
-  with its line breaks and its indent. Containers may nest as deep as the limits below say.
+  with its line breaks and its indent. Containers may nest as deep as the limits below say. By the law `bytes_stand`
+  the bytes of a well-formed value below 4 GiB stand for it wherever they lie in a blob.
+- **The plain and the pretty text have a walk each**, both proven against the one `text_of` with a layout. SQLite treats
+  four things otherwise in the pretty text, each of which would be a branch in every step of a common walk: it stops one
+  level before, and in a damaged blob it writes a label that is an array or an object on one line, takes a value that
+  reaches past its object, and reads the value of a last label without one from behind the object.
 - **That text is JSON, and the parser reads the value back.** By the law `text_reads_back` it is one text of RFC 8259 in
-  any layout of blanks, and stands for the value in the elements that JSON has. By `value_is_plain`,
+  any layout of blanks, and stands for the value in the elements that JSON has. By `standard_is_plain` that one is a
+  value of JSON, and by `stays_sound` it nests no deeper than the other, each label with its value. By `value_is_plain`,
   `plain_is_standard`, and `plain_is_itself` a value that was read from JSON comes back as it was, with each number and
   each text in the characters it had.
 - **JSON5 keeps its values.** By the law `plain_keeps_number` a number is written as the same number: an integer in base
@@ -106,14 +112,14 @@ between them each byte as it is, or its escape where the RFC demands one.
   limit or fails.
 - **The limit holds.** An append makes no text longer than the limit and two bytes, which SQLite finds too long only as
   a value, or than 100 bytes where the limit is lower. It fails only where the text before it and what it appends, with
-  5 bytes more for a string and 100 more for an element of JSONB, are together longer than the limit and one byte. A
-  text that failed takes nothing more.
+  5 bytes more for a string and 100 more for a real of SQL or an element of JSONB, are together longer than the limit
+  and one byte. A text that failed takes nothing more.
 - **What is written is handed out.** That is the text with nothing added and nothing lost, or an error where it failed.
 
 The laws leave out what SQLite does not keep either:
 
-- An escape without all its digits, which the check of JSONB lets pass, and an integer in base 16 that no `i64` holds,
-  which is written as a real close to it. `IsExact` in `specs/Text.antt` names the two.
+- An escape without all its digits and a backslash before a NUL, which the check of JSONB lets pass, and an integer in
+  base 16 that no `i64` holds, which is written as a real. `IsExact` in `specs/Text.antt` names the three.
 - A text of JSON5 that is no UTF-8. An escaped line break can part the bytes of a character there, which join once the
   break is gone. The two halves of a surrogate pair can join in the same way, so `plain_keeps_characters` counts in
   units of UTF-16.
@@ -126,6 +132,8 @@ The laws leave out what SQLite does not keep either:
   `src/token.rt`, and `src/validity.rt`, inside the package.
 - What the writer makes of a damaged blob, beyond its end. As in SQLite it looks at the headers alone, so it can write
   a text that is no JSON from a payload that is none, and the tests compare those bytes with the ones of SQLite.
+- What is written of a whole value with an integer in base 16 that no `i64` holds. Of the integer alone it is proven
+  that the real in its place is a number, and not that it is the one next to it.
 - What `remove_first_element`, with which a window takes a row out of a text, `immediate_error`, and
   `has_outgrown_buffer` of `src/text.rt` do. That `finish` and `text` end without a panic is not proven either, since
   the errors of `sqlite_vm` that they give have no contract.
