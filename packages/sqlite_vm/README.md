@@ -70,11 +70,14 @@ never panic where the collation is one of SQLite itself:
 - A new rowid lies above the largest one of the table and above the highest one it ever had.
 - A Bloom filter never rules out a key that went in, whatever goes in behind it. Two keys whose values are equal under
   `BINARY` have the same hash, also an integer and the real equal to it, so where one is in, the other is not ruled out.
-- No plan of a virtual table loses a row by a `LIMIT` or an `OFFSET` that the table counts too early. Where the table
-  gives only rows that pass the constraints its plan uses, and counts for the `LIMIT` and the `OFFSET` among them, and
-  the statement checks the others and counts for the rest, the statement reads exactly the rows it asks for. Its
-  `OFFSET`, where it is not 0, has to be one of the constraints. This also holds where the table is called once for each
-  value of a list.
+- No plan of a virtual table loses a row by a `LIMIT` or an `OFFSET` that the table counts too early: the statement
+  reads exactly the rows it asks for. The law takes as given what each side does. The table gives only rows that pass
+  the constraints its plan uses. It passes over the rows of an `OFFSET` exactly where its plan says `is_checked` of it,
+  and it stops at a `LIMIT` that its plan uses, or behind the rows of both where it leaves the `OFFSET` to the
+  statement. The statement checks the other constraints, sorts where the plan is not `is_ordered`, passes over the
+  `OFFSET` where the table does not, and stops at the `LIMIT`. Its `OFFSET`, where it is not 0, has to be one of the
+  constraints, and the rows of a plan that is `is_ordered` have to come in order. This also holds where the table is
+  called once for each value of a list.
 - The columns that went into a `UsedColumns` are all in it, and before column 63 no other one is that was not before.
 
 Of the program that a builder makes:
@@ -183,9 +186,11 @@ Of a virtual table. Every function of `TableDeclaration` is total, and so are `C
   `TableDeclaration::with_key` refuse exactly what breaks this, each fault by its own error, and a declaration gives
   back what it was made of. `TableDeclaration::key_instead_of_rowid` is `None` exactly for a table with a rowid.
 - **The plan of a table** is taken exactly where it uses constraints of the question that are usable, each once at most,
-  takes a list at once only where there is one, and counts no row too early. One that counts for a `LIMIT` uses every
-  other constraint, one that counts for an `OFFSET` every one but the `LIMIT`, and neither gets the values of a list one
-  at a time. Where a plan counts too early but is sound beside that, the question is asked again without the two.
+  takes a list at once only where there is one, and counts no row too early. One that uses a `LIMIT` uses every other
+  constraint, one that uses an `OFFSET` every one but the `LIMIT`, and neither gets the values of a list one at a time
+  or leaves rows to sort: it is `is_ordered` where the question wants an order. SQLite takes one that is not and gives
+  other rows than the statement asks for. Where a plan counts too early but is sound beside that, the question is asked
+  again without the two.
 - **A `CheckedPlan`** is what the table answered. Only where it gets the values of a list one at a time, its rows come
   neither in order nor as one at most, whatever the table said.
 - **`UsedColumns`** has each column that went in. From column 63 on it has all where one of them went in.
@@ -211,9 +216,11 @@ NaN reads back from its text bit for bit, and that the real of a text and the di
 
 Under a collation of the caller nothing is proven of an order, nor that a comparison ends.
 
-Of a virtual table it is not proven that its module gives only rows that pass the constraints it took, nor that it
-counts as its plan says. Nor is it proven that the planner hands over every condition of a statement beside its `LIMIT`,
-and that the statement checks what the plan leaves to it. The law on the `LIMIT` takes all of this as given.
+Of a virtual table it is not proven that its module gives only rows that pass the constraints it took, in the order its
+plan says, nor that it counts as its plan says. Nor is it proven that the planner hands over every condition of a
+statement beside its `LIMIT` and none that says less than the statement does, and it can hand over one that does for a
+comparison of rows. Nor is it proven that the statement checks, sorts, and counts what the plan leaves to it. The law on
+the `LIMIT` takes all of this as given.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
