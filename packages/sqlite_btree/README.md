@@ -167,14 +167,26 @@ reads (`page_source.rt`), and the tree can be read whole, with at most 20 pages 
   up before it.
 - `read_whole` gives the bytes that the cell of an entry holds and then those of the pages that its chain names.
 
+Of a cursor whose tree may change (`cursor.rt`), where its calls answer `Ok` and the source says which database it reads:
+
+- Before a change a cursor on an entry is saved: it keeps the key of that entry in place of the path, in a table the
+  rowid and in an index the whole record.
+- Used after the change, it is where a search for that key ends, whatever the change did to the tree. So in a table whose
+  rowids ascend it stands on its row exactly where the table still has that, else in the gap that the row left. In an
+  index it stands on an entry that orders as all the values of its key. That can be a longer key which begins with them.
+- From an entry and from a gap alike, a step goes to the next entry in its direction, and it answers whether there is
+  one.
+- The rowid, the payload, and the cell that it reads are those of the entry where it is. A cursor on an entry stays
+  there while nothing changes, also where a read fails.
+
 The pager states no contract on what it reads, so it does not say which database that is. For a file these claims hold
 as far as the pager gives the pages of that file. `PageList`, the pages of a database in memory, says it, so a source
 can do what they ask.
 
 Not proven, only tested: that the pages are as evenly full as in SQLite, that a page which these edits alone filled has
 at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, that the functions on a file never
-panic, and everything else about them, as about the cursors, the vacuum, and the integrity check. The pager states no
-contract on what it reads and writes, so these claims about a file have no proof:
+panic, and everything else about them, as about where a seek leaves a cursor, the vacuum, and the integrity check. The
+pager states no contract on what it reads and writes, so these claims about a file have no proof:
 
 - that the set of free pages loses exactly the page that an allocation takes, gains exactly the one that is freed, and
   is as long as the header says,
@@ -182,6 +194,7 @@ contract on what it reads and writes, so these claims about a file have no proof
   holds as far as the file is sound,
 - that a page which was written to a file is read from it, and so a payload from the pages of its chain, and that a
   search finds in a file what was put into its tree,
+- that a change saves each cursor on its tree before it writes the first page,
 - that a vacuum carries the content of each page to where its plan says, and mends what names the page,
 - that a walk over a tree comes to each of its pages, that a tree is empty once it is cleared, and that exactly its
   pages are free then.
