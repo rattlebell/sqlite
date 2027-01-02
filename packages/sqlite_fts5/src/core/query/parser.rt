@@ -7,18 +7,15 @@
 //! and asks for room wherever SQLite pushes one. That bounds the recursion too, since each level pushes a symbol. As
 //! there, a lexeme is read before the part in front of it is acted on, which decides what of two faults is told.
 
-use std::lang::rust::native::{Eq, Ord, PartialEq, PartialOrd};
 use std::ops::ControlFlow;
 
 use rattlebell__sqlite_format::until_nul;
 
 use crate::core::declaration::{Detail, TableDefinition};
 use crate::core::position::ColumnSet;
-use crate::core::query::lexer::{take_lexeme, Lexeme, LexemeKind};
-use crate::core::query::tree::{for_each_leaf, Part};
-use crate::core::query::{
-    compared_part, NearGroup, Phrase, PhraseTerm, Query, QueryError, QueryNode, QueryToken,
-};
+use crate::core::query::lexer::{take_lexeme, Lexeme, LexemeKind, Operator};
+use crate::core::query::tree::Part;
+use crate::core::query::{compared_part, Phrase, PhraseTerm, Query, QueryError, QueryToken};
 use crate::core::quoting::{to_text, unquoted};
 use crate::core::tokenizer::{Token, TokenizeReason, Tokenizer};
 
@@ -51,26 +48,6 @@ pub(crate) struct Parser<'a> {
     tokenizer: &'a mut dyn Tokenizer,
     locale: Option<&'a [u8]>,
     splits_phrases: bool,
-    phrases: Vec<Phrase>,
-}
-
-/// An operator between two parts, the one that binds the least first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Operator {
-    Or,
-    And,
-    Not,
-}
-
-impl Operator {
-    fn of(kind: LexemeKind) -> Option<Operator> {
-        match kind {
-            LexemeKind::Or => Some(Operator::Or),
-            LexemeKind::And => Some(Operator::And),
-            LexemeKind::Not => Some(Operator::Not),
-            _ => None,
-        }
-    }
 }
 
 /// How a group of phrases begins, as far as it takes to tell one from a filter over parentheses.
@@ -89,19 +66,21 @@ impl<'a> Parser<'a> {
         request: ParseRequest<'a>,
         definition: &'a TableDefinition,
         tokenizer: &'a mut dyn Tokenizer,
-    ) -> Result<Query, QueryError> {
+    ) -> Result<Query, QueryError>
+        ensures { (query : types.core-query-Query) → result ≡ Ok query → specs.query_tree.IsSound query }
+    {
         let ParseRequest { text, locale, column, splits_phrases } = request;
         let mut rest = until_nul(text);
         let next = take_lexeme(&mut rest)?;
-        let mut parser = Parser { rest, next, definition, tokenizer, locale, splits_phrases, phrases: Vec::new() };
-        let mut root = parser.expression(0, None)?.node;
+        let mut parser = Parser { rest, next, definition, tokenizer, locale, splits_phrases };
+        let mut root = parser.expression(0, None)?;
         if parser.next.kind != LexemeKind::End {
             return Err(parser.next.syntax_error());
         }
         if let Some(column) = column {
             parser.filter(&mut root, &ColumnSet::new([column]))?;
         }
-        Ok(Query { root, phrases: parser.phrases })
+        Ok(root.into_query())
     }
 
     /// Fails where one more symbol does not fit on the stack.
@@ -127,14 +106,13 @@ impl<'a> Parser<'a> {
     /// `expr`: parts with operators that bind more than `outer`, each to its left.
     fn expression(&mut self, below: usize, outer: Option<Operator>) -> Result<Part, QueryError> {
         let mut left = self.operand(below)?;
-        while let Some(operator) = Operator::of(self.next.kind).filter(|operator| Some(*operator) > outer) {
+        while let LexemeKind::Operator(operator) = self.next.kind {
+            if Some(operator) <= outer {
+                break;
+            }
             self.shift(below + 1)?;
             let right = self.expression(below + 2, Some(operator))?;
-            left = match operator {
-                Operator::Or => left.or(right)?,
-                Operator::And => left.and(right)?,
-                Operator::Not => left.without(right)?,
-            };
+            left = left.joined(operator, right)?;
         }
         Ok(left)
     }
@@ -148,7 +126,7 @@ impl<'a> Parser<'a> {
         let mut list = match self.group_start(below)? {
             GroupStart::Filter(columns) if self.next.kind == LexemeKind::OpenParenthesis => {
                 let mut part = self.parenthesized(below + 2)?;
-                self.filter(&mut part.node, &columns)?;
+                self.filter(&mut part, &columns)?;
                 return Ok(part);
             }
             start => self.group(start, below)?,
@@ -157,10 +135,8 @@ impl<'a> Parser<'a> {
             self.next.kind,
             LexemeKind::Text | LexemeKind::Caret | LexemeKind::Minus | LexemeKind::OpenBrace
         ) {
-            let first_phrase = self.phrases.len();
             let start = self.group_start(below + 1)?;
-            let right = self.group(start, below + 1)?;
-            list = self.implicit_and(list, right, first_phrase)?;
+            list = list.beside(self.group(start, below + 1)?)?;
         }
         Ok(list)
     }
@@ -170,26 +146,6 @@ impl<'a> Parser<'a> {
         let part = self.expression(below + 1, None)?;
         self.expect(LexemeKind::CloseParenthesis, below + 2)?;
         Ok(part)
-    }
-
-    /// Both parts, or one of them where the other is a phrase without a token, whose number goes to the next phrase.
-    /// The phrases of `right` begin with number `first_phrase`. `sqlite3Fts5ParseImplicitAnd`.
-    fn implicit_and(&mut self, left: Part, mut right: Part, first_phrase: usize) -> Result<Part, QueryError> {
-        if matches!(right.node, QueryNode::Nothing) {
-            self.phrases.truncate(first_phrase);
-            return Ok(left);
-        }
-        if !matches!(left.node, QueryNode::Nothing) {
-            return left.and(right);
-        }
-        // `left` is the one phrase right before those of `right`, since a list keeps none without a token.
-        self.phrases.remove(first_phrase - 1);
-        for_each_leaf(&mut right.node, &mut |leaf| {
-            if let QueryNode::Near(group) = leaf {
-                group.phrases.iter_mut().for_each(|number| *number -= 1);
-            }
-        });
-        Ok(right)
     }
 
     /// The filter in front of a group, or else its first text. `colset`.
@@ -256,7 +212,7 @@ impl<'a> Parser<'a> {
                     let text = self.expect(LexemeKind::Text, below + 2)?;
                     self.near_group(text, below + 2)?
                 };
-                self.filter(&mut part.node, &columns)?;
+                self.filter(&mut part, &columns)?;
                 Ok(part)
             }
         }
@@ -270,20 +226,18 @@ impl<'a> Parser<'a> {
         if let Some(term) = phrase.terms.first_mut() {
             term.is_first = true;
         }
-        self.phrases.push(phrase);
-        self.near_part(self.phrases.len() - 1, 0)
+        self.near_part(vec![phrase], 0)
     }
 
     /// The phrase that `text` begins, or `NEAR(…)`. `nearset`.
     fn near_group(&mut self, text: Lexeme<'a>, below: usize) -> Result<Part, QueryError> {
-        let first_number = self.phrases.len();
         if self.next.kind != LexemeKind::OpenParenthesis {
             let phrase = self.phrase(text, below)?;
-            self.phrases.push(phrase);
-            return self.near_part(first_number, 0);
+            return self.near_part(vec![phrase], 0);
         }
         self.shift(below + 1)?;
         let first_text = self.expect(LexemeKind::Text, below + 2)?;
+        let mut phrases = Vec::new();
         let mut last = self.phrase(first_text, below + 2)?;
         while self.next.kind == LexemeKind::Text {
             let next_text = self.shift(below + 3)?;
@@ -292,10 +246,10 @@ impl<'a> Parser<'a> {
             if last.terms.is_empty() {
                 last = phrase;
             } else if !phrase.terms.is_empty() {
-                self.phrases.push(std::mem::replace(&mut last, phrase));
+                phrases.push(std::mem::replace(&mut last, phrase));
             }
         }
-        self.phrases.push(last);
+        phrases.push(last);
         let distance = if self.next.kind == LexemeKind::Comma {
             self.shift(below + 3)?;
             Some(self.expect(LexemeKind::Text, below + 4)?)
@@ -307,15 +261,14 @@ impl<'a> Parser<'a> {
         if text.text != b"NEAR" {
             return Err(text.syntax_error());
         }
-        self.near_part(first_number, distance.map_or(Ok(DEFAULT_DISTANCE), read_distance)?)
+        self.near_part(phrases, distance.map_or(Ok(DEFAULT_DISTANCE), read_distance)?)
     }
 
-    /// The part for the phrases from `first_number` on. `sqlite3Fts5ParseNode`.
-    fn near_part(&mut self, first_number: usize, distance: u32) -> Result<Part, QueryError> {
-        let phrases = &self.phrases[first_number..];
-        let first = &phrases[0].terms;
+    /// The part for phrases near each other, where the index knows enough to find them. `sqlite3Fts5ParseNode`.
+    fn near_part(&self, phrases: Vec<Phrase>, distance: u32) -> Result<Part, QueryError> {
+        let first = phrases.first().map_or(&[][..], |phrase| &phrase.terms);
         if self.splits_phrases && first.len() > 1 {
-            return Ok(self.split_last_phrase());
+            return split_phrases(phrases);
         }
         if self.definition.detail != Detail::Full {
             if phrases.len() > 1 {
@@ -325,21 +278,7 @@ impl<'a> Parser<'a> {
                 return Err(QueryError::PhraseUnsupported);
             }
         }
-        if first.is_empty() {
-            return Ok(Part::of(QueryNode::Nothing));
-        }
-        let numbers = (first_number..self.phrases.len()).collect();
-        Ok(Part::of(QueryNode::Near(NearGroup { phrases: numbers, distance })))
-    }
-
-    /// Each token of the last phrase as a phrase of its own, without its synonyms. `fts5ParsePhraseToAnd`.
-    fn split_last_phrase(&mut self) -> Part {
-        let mut parts = Vec::new();
-        for term in self.phrases.pop().unwrap_or_default().terms {
-            parts.push(QueryNode::Near(NearGroup { phrases: vec![self.phrases.len()], distance: 0 }));
-            self.phrases.push(Phrase { terms: vec![PhraseTerm::of(term.token)], columns: None });
-        }
-        Part::of(QueryNode::And(parts))
+        Ok(Part::near(phrases, distance))
     }
 
     /// The texts that `+` joins, the first of which is taken already. `phrase`.
@@ -390,27 +329,22 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Leaves in each group below `node` the columns that `columns` has too. A group that had a filter and is left
-    /// without a column matches nothing. `sqlite3Fts5ParseSetColset`.
-    fn filter(&mut self, node: &mut QueryNode, columns: &ColumnSet) -> Result<(), QueryError> {
+    /// Filters a part, where the index knows the columns. `sqlite3Fts5ParseSetColset`.
+    fn filter(&self, part: &mut Part, columns: &ColumnSet) -> Result<(), QueryError> {
         if self.definition.detail == Detail::None {
             return Err(QueryError::ColumnsUnsupported);
         }
-        for_each_leaf(node, &mut |leaf| {
-            let QueryNode::Near(group) = leaf else { return };
-            // Those of one phrase are those of all.
-            let inner = &self.phrases[group.phrases[0]].columns;
-            let shared = inner.as_ref().map_or_else(|| columns.clone(), |inner| inner.shared_with(columns));
-            let matches_nothing = inner.is_some() && shared.is_empty();
-            for number in &group.phrases {
-                self.phrases[*number].columns = Some(shared.clone());
-            }
-            if matches_nothing {
-                *leaf = QueryNode::Nothing;
-            }
-        });
+        part.filter(columns);
         Ok(())
     }
+}
+
+/// Each token as a phrase of its own, without its synonyms. Only the text of a pattern comes here, which has no `NEAR`,
+/// so there is one phrase and no distance to keep. `fts5ParsePhraseToAnd`.
+fn split_phrases(phrases: Vec<Phrase>) -> Result<Part, QueryError> {
+    let terms = phrases.into_iter().flat_map(|phrase| phrase.terms);
+    let phrases = terms.map(|term| Phrase { terms: vec![PhraseTerm::of(term.token)], columns: None });
+    phrases.map(|phrase| Part::near(vec![phrase], 0)).try_fold(Part::near(Vec::new(), 0), Part::beside)
 }
 
 /// `sqlite3Fts5ParseSetDistance`.

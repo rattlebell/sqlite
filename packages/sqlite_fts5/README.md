@@ -13,8 +13,9 @@ them yet.
 ## What is proven
 
 `bell check` proves these claims in the words of `specs/`, which follow the functions of `fts5_index.c`,
-`fts5_storage.c`, `fts5_varint.c`, and `fts5_buffer.c` of SQLite that they name, since no document says how FTS5 keeps
-its values. The contracts in `src/` state what one function does, and the lemmas in `lemmas/` what follows.
+`fts5_storage.c`, `fts5_varint.c`, `fts5_buffer.c`, `fts5_config.c`, `fts5_expr.c`, and `fts5parse.y` of SQLite that
+they name, since no document says how FTS5 keeps its values or reads a query. The contracts in `src/` state what one
+function does, and the lemmas in `lemmas/` what follows.
 
 Of a number in a block (`core/numbers.rt`), for any bytes that a file holds:
 
@@ -117,6 +118,25 @@ Of the merge of the doclists of many terms (`core/index/doclist/merge.rt`), for 
 - With `detail=none`, two doclists become the one with the rowids of both, always the lower one of the two that come
   next, and a rowid that both have next once.
 
+Of the lexemes of a query (`core/query/lexer.rt`, `core/quoting.rt`), for any bytes:
+
+- What stands at the start of a text is exactly the lexeme that SQLite takes there, the end, or one of two faults: a
+  quote that nothing closes, or a byte that begins no lexeme. Looking for it ends without a panic.
+- Each lexeme but the end takes at least one byte, and none takes more than there are. So whoever takes one behind the
+  other comes to the end, and a text has never more lexemes than bytes. At the end and at a fault nothing is taken.
+- How many bytes a bareword has, and a quoted text, in which a double quote stands for itself, is exact too.
+
+Of the tree of a query (`core/query/tree.rt`, `core/query.rt`):
+
+- Every query that is read from a text or a pattern, made of one phrase, or joined of two others is at most 256 levels
+  deep. Each number in its tree is one of its phrases, and each group names at least one. Two queries join only where
+  both are like that, also where a caller made them by hand, and any other is refused.
+- Two parts of a query join to exactly the node of the operator over both. An AND takes the parts of an AND in its place,
+  and an OR those of an OR, and the phrases of one side count behind those of the other. A join is refused exactly where
+  that node is more than 256 levels deep.
+- A filter of columns takes exactly the groups out whose phrases had columns and share none with it. Of each phrase with
+  a token it leaves the columns that both have, or its own where the phrase had none.
+
 Of a text with its locale (`locale.rt`):
 
 - Any bytes behind the mark are read as the locale up to the first NUL and the text behind it, or refused without one. A
@@ -125,7 +145,7 @@ Of a text with its locale (`locale.rt`):
 Not proven, only tested:
 
 - That `<` on places answers as their order does, and that a set of columns is made without a panic, since that runs the
-  iterator of the caller. That what two sets share is found in the end, which the library does not state of its `&`.
+  iterator of the caller.
 - That the numbers of the record fit into memory: a segment is kept only once it was read, and never more than the
   record said, which is at most 2,000.
 - That no two segments have the same id, which a structure that is read does not promise: a change of the index looks
@@ -139,7 +159,10 @@ Not proven, only tested:
   spreads terms and rows over leaves, and which slot of the tombstones a deleted row gets.
 - Which rows and places the merge of doclists with position lists gives, and that equal ones come in the order of
   SQLite.
-- The queries, the tokenizers, the auxiliary functions, and everything that reads or writes a table.
+- That the reader of a query comes to the end of any text without a panic, and which tree it gives: its recursion calls
+  the tokenizer, which a program can bring.
+- Which rows and which of their places a query finds, the tokenizers, the auxiliary functions, and everything that reads
+  or writes a table.
 
 That the files of `specs/` say what SQLite does is for a reader to compare.
 
