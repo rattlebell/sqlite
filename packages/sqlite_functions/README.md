@@ -51,7 +51,29 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 
 - **How an argument is read.** `argument` gives the value at its index. `utf8_text_of` gives the bytes of a text and of
   a blob, which are in the encoding of the database, as a text in UTF-8, and none for NULL. `c_text_of` and
-  `c_text_argument` give the same up to the first NUL.
+  `c_text_argument` give the same up to the first NUL. `integer_argument` gives the integer that `sqlite_vm` reads in it.
+
+### Texts and bytes
+
+Each of these functions gives NULL where an argument it reads is NULL, but for `hex`, which then gives an empty text.
+
+- **Digits.** `hex` gives two upper-case digits for each byte of a text or a blob as it is stored. `unhex` gives exactly
+  the bytes that the digits write in pairs, between which any ignored character may stand, and NULL where anything else
+  stands there. By the law `encoded_reads_back` the digits of any bytes are read back as these bytes, whatever
+  characters are ignored. `hex` fails exactly where twice the bytes and one, or the digits in the encoding of the
+  database, are over the limit, and `unhex` where its bytes are.
+- **A part.** `substr` takes exactly the places that its documentation names, for every start and count of 64 bits, the
+  smallest and the largest among them: those bytes of a blob, and those characters of a text up to its first NUL. It
+  fails exactly where the part is over the limit.
+- **A place.** `instr` gives either 0 or 1 more than the bytes before a place that holds what it looks for, and of texts
+  the characters before it. Its search ends for every text.
+- **What is replaced.** The text is pieces with the pattern between them, and `replace` gives the same pieces with the
+  replacement between them. A pattern that is empty or begins with a NUL leaves the text as it is. It fails exactly
+  where the length of the text and one, or the result, is over the limit.
+- **Escapes.** `unistr` gives the character of each `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX`, and `\\`, every other
+  byte as it is, and everything from the first NUL on as it stands. It fails exactly where a backslash begins anything
+  else, or where the text that is left is over the limit. By the law `escapes_read_back` a text that `format` or
+  `unistr_quote` wrote with escapes is read back as it was.
 
 ### Patterns
 
@@ -89,15 +111,18 @@ what is left, and every other element takes one character. A set is its ranges a
   lists.
 - Which conversion a letter of a format gives, and which argument a directive takes.
 - What `%j`, `%J`, `%c`, `%r`, `%o`, `%x`, `%X`, `%p`, and the conversions of a real write. The limit binds them too.
-- That `unistr` reads back what is written for it.
-- What text a number is, and so how long one is as a pattern.
+- That a place `instr` gives is the first one, that a 0 means there is none, and that `replace` swaps every occurrence.
+  All three need the theorem of critical factorization, on which the search rests. Tests compare it with a plain search.
+- What text a number is, and so how long one is as a pattern, and what the functions on texts give for one.
 - Whether a sum that overflowed is back in the range of an integer once a window takes an integer out of it, which is an
   estimate in reals as in SQLite. That its 64 bits are the right ones is proven. Nothing is said of a sum with reals,
   nor that `sum` takes in each row of its group.
 - Which error a refusal is, since `CallError` of `sqlite_vm` states no contract.
 - That nothing panics. Every function that the package exports can panic as far as the proofs know, and so can those of
-  the calendar, so a `#[total]` caller cannot call one. Of what is listed above, `matches`, `ExactSum::add_integer`, and
-  `ExactSum::subtract_integer` are total: they end for every input without a panic.
+  the calendar, so a `#[total]` caller cannot call one. These are total, so they end for every input without a panic:
+  `matches`, `ExactSum::add_integer`, `ExactSum::subtract_integer`, and what the functions on texts and bytes compute
+  with once their arguments are read, in `src/core/`: the digits of `hex` and `unhex`, the span of `substr`, the search
+  and the replacement, and the escapes of `unistr`.
 
 No proof says that `specs/` says what the calendar or SQLite is, which a reader has to compare.
 
