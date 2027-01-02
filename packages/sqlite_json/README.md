@@ -206,9 +206,9 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
 - SQLite writes a text of 1001 levels where the last edit of a call made containers, and cannot read it back. Here it is
   the error `JSON nested too deep`.
 - `FunctionContext::length_limit` binds each value a function gives and the text an aggregate gathers. As in SQLite a
-  text can fail some bytes before the limit, up to 100 where the package writes a number of its own. The text of which
-  `jsonb_array`, `jsonb_object`, `jsonb_extract` with more than one path, and the aggregates for JSONB make theirs has
-  no limit, as in SQLite.
+  text can fail some bytes before the limit, up to 100 where the package writes a number of its own. The text from which
+  `jsonb_array`, `jsonb_object`, `jsonb_extract` with more than one path, and the aggregates for JSONB make their JSONB
+  has no limit, as in SQLite.
 - A `json_group_object` whose text fills the limit but for its last bracket is NULL and no error, as in SQLite. SQLite
   tells of that bracket at the step before, so there the statement can still fail at a later row of the window or at the
   next group, and a comma over the limit before the last row of a window can give NULL. Here a later row is NULL too,
