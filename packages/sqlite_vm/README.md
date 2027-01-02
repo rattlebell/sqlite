@@ -215,19 +215,23 @@ records that came in are in memory:
   the one behind it and answers whether there is one.
 
 Of the runs that a sorter writes to its temporary file, each of which is a part of its records. These steps are no part
-of the API. But for what is said of damage, the claims are about a file that gives back what was written to it, and
-about the collations of SQLite itself where they speak of an order or of equal keys:
+of the API. But for what is said of any bytes that a file gives, the claims are about one that gives back what was
+written to it, and about the collations of SQLite itself where they speak of an order or of equal keys:
 
 - **A run** holds its records once each, in the order of their keys, and those with equal keys in the order they came
   in. It lies behind the runs before it, and to write it changes none of them.
 - **What is read of a run** is each of its records as it was written, whatever their lengths and the size of the buffer
   are. Whatever bytes the file gives, a read never goes past the end of its run, and a run that ends within a record is
-  refused as damage. Where the file holds the run, only a failure of the file can end the read early.
+  refused as damage. No bytes make the window over a run panic. Where the file holds the run, only a failure of the file
+  can end the read early.
 - **A merge** gives the records of its runs once each, in the order of their keys, and of two with equal keys first the
   one of the older run.
 - **A pass** makes one run of each 16 neighbours. Together the new runs hold the same records in as many bytes, those
   with equal keys in the order they had, and they lie where none of the old ones does. After the passes at most 16 runs
-  are left, and only the first bytes of the file have changed, at most twice as many as the runs take.
+  are left.
+- **The room in the file** is bounded whatever bytes the file gives. A pass that ends without an error writes at most as
+  many bytes as the runs take that it reads. After such passes only the first bytes of the file have changed, at most
+  twice as many as the runs took before them.
 - **The sort as a whole** puts all records in the order of their keys, and those with equal keys in the order they came
   in: where each part of them went into a run, passes went over the runs, and a merge of what these left gives one
   record after the other until there is none. This is the law `sorts_by_parts` in `lemmas/Passes.antt`.
@@ -260,12 +264,12 @@ comparison of rows. Nor is it proven that the statement checks, sorts, and count
 the `LIMIT` takes all of this as given.
 
 Of a sorter that has put records into its temporary file the calls themselves promise nothing about them. What is proven
-of its runs takes as given that the file gives back what was written: a read of an open file has no contract, and the
-place for one is `TracedFile::read_at` in `rattlebell__sqlite_vfs`. Nor is it proven that the sorter hands every record
-to a run before it forgets it, and that it reads the last merge to its end, which the law on the sort as a whole takes
-as given too. Of a file that gives back other bytes it is not proven how large it becomes, and of a pass not that only
-the file or an interrupt makes it fail. Nor is it proven that `sort` ends without a panic, but each comparison that it
-makes does under the collations of SQLite itself.
+of the records in its runs takes as given that the file gives back what was written: a read of an open file has no
+contract, and the place for one is `TracedFile::read_at` in `rattlebell__sqlite_vfs`. Nor is it proven that the sorter
+hands every record to a run before it forgets it, and that it reads the last merge to its end, which the law on the sort
+as a whole takes as given too. Of a pass it is not proven that only the file or an interrupt makes it fail, nor how much
+it wrote where it did. Nor is it proven that `sort` ends without a panic, but each comparison that it makes does under
+the collations of SQLite itself.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
