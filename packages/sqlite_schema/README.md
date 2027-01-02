@@ -143,6 +143,22 @@ places:
   caller asks for none, and in double quotes otherwise, each one within it twice. **A string** in single quotes means
   what it did in double ones.
 
+Of the columns and the constraints that ALTER TABLE puts into such a text and takes out of it, in
+`src/alter/column_text.rt` and `src/alter/constraint_text.rt`. All but taking a column out is total:
+
+- **A new column** comes in at the place that is given, behind a comma and a blank, and every other byte stays as it is.
+  In a text that is shorter it stands at the end.
+- **A column that goes** takes one piece of the text with it: what is left is the text up to one place and the text from
+  another one on, and nothing comes in between.
+- **A new constraint** comes in at the end of its column behind a blank. One of the table comes in at the parenthesis
+  that closes the table, behind a comma and a blank. Every other byte stays as it is.
+- **A constraint that goes** takes with it what stands from its first token to its end, and the blanks behind it. One
+  blank takes the place of that, but none does where a comma or a closing parenthesis follows, and then a comma right
+  before the constraint goes too.
+- **DROP CONSTRAINT** ends with `no such constraint` exactly where the search finds none of the name, and refuses one
+  that is no NOT NULL, no CHECK, and no foreign key. **DROP NOT NULL** leaves the text as it is where the column has
+  none.
+
 Of types and places:
 
 - **The affinity of a declared type** is the one that the five rules of section 3.1 of
@@ -193,9 +209,13 @@ Of types and places:
 - That an index with the root of its row still has the same terms. It can be a copy, and no proof knows that the copy of
   an expression is equal to it. Proven is that it keeps its name, its table, and its origin.
 - Which names of a stored text a rename is given, since the binder finds them. Proven is what becomes of the text then.
-- What a column or a constraint that ALTER TABLE puts in or takes out changes in a stored text. Proven is where the
-  columns and the constraints of a table end. Nor that the grammar takes for a constraint what the search by tokens
-  does: where the two differ, the search decides, as in SQLite.
+- At which place of a stored text ALTER TABLE puts a new column in, and which piece goes with one that it takes out, since
+  `Name::span` of `sqlite_syntax` states no contract. Proven is that nothing else changes. Nor that taking a column out
+  ends without a panic. Nor that its piece ends where it begins or behind that. In a text that somebody wrote into the
+  schema table with more than one blank before the name, the piece of the last column can end before it begins, and then
+  a part of the text is there twice, as in SQLite.
+- That the grammar takes for a constraint what the search by tokens does. Where the two differ, the search decides, as in
+  SQLite.
 - Which text a declared type has once its quotes are gone, and that reading it never panics.
 - That the order of ANALYZE and REINDEX is the one of the hash table of SQLite. No document promises it, and the tests
   hold it against SQLite 3.55.0.
