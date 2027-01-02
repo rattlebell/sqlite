@@ -70,6 +70,9 @@ Each of these functions gives NULL where an argument it reads is NULL, but for `
 - **What is replaced.** The text is pieces with the pattern between them, and `replace` gives the same pieces with the
   replacement between them. A pattern that is empty or begins with a NUL leaves the text as it is. It fails exactly
   where the length of the text and one, or the result, is over the limit.
+- **What is cut.** `trim`, `ltrim`, and `rtrim` take off a run of characters of the set and nothing else, at each step
+  the first one of the set that fits, and stop where none fits. They fail exactly where 12 bytes for each character of
+  the set, or the text that is left, are over the limit.
 - **Escapes.** `unistr` gives the character of each `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX`, and `\\`, every other
   byte as it is, and everything from the first NUL on as it stands. It fails exactly where a backslash begins anything
   else, or where the text that is left is over the limit. By the law `escapes_read_back` a text that `format` or
@@ -122,7 +125,7 @@ what is left, and every other element takes one character. A set is its ranges a
   the calendar, so a `#[total]` caller cannot call one. These are total, so they end for every input without a panic:
   `matches`, `ExactSum::add_integer`, `ExactSum::subtract_integer`, and what the functions on texts and bytes compute
   with once their arguments are read, in `src/core/`: the digits of `hex` and `unhex`, the span of `substr`, the search
-  and the replacement, and the escapes of `unistr`.
+  and the replacement, the set of `trim`, and the escapes of `unistr`.
 
 No proof says that `specs/` says what the calendar or SQLite is, which a reader has to compare.
 
