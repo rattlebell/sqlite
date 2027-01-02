@@ -105,8 +105,9 @@ All of these functions but `FreeSpace::write_to` and the edits of a page are als
 stated, because they rest on functions of `sqlite_format` that state when they panic, but not that they end.
 
 Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `links.rt`, `long_walk.rt`,
-`pointer_map.rt`, `tree_page.rt`, `trees.rt`), whatever bytes the file holds:
+`pointer_map.rt`, `seek.rt`, `tree_page.rt`, `trees.rt`), whatever bytes the file holds:
 
+- A change at the end of a path stands on each page of that path, from the root on, before it takes its first page.
 - A page that is allocated is none of those that the change stands on, and joins them. `Exactly` gives no other page
   than its own. A page that is freed is not the first one, and leaves them. Where either fails, they are the same as
   before.
@@ -114,8 +115,10 @@ Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `
   would not hold the payload.
 - The pages of a chain that a change gets to write or to free differ from each other. Those that it did not get before
   are none that it stands on.
-- `payload` answers as many bytes as the entry states. `extend_payload` leaves the bytes that were known, reaches the
-  end it was asked for, and does not pass the end of the payload. Where it fails, the start is the same as before.
+- `Btree::extend_payload` leaves the bytes that were known and reaches the end it was asked for. Where it fails, the
+  start is the same as before. That it does not pass the end of the payload is proven of `extend_start`, which it calls.
+- `read_whole`, whose bytes `Btree::payload` answers, gives as many as the entry states. Of `Btree::payload` itself
+  nothing is stated.
 - A read of a part that ends behind the payload is `BtreeError::PastPayload`, before a page is read or a byte of the
   buffer is written.
 - A walk along an overflow chain or the trunk list of the freelist goes from each page to the one that it names, and
