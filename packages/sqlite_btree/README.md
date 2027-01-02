@@ -75,6 +75,14 @@ Of a walk from page to page (`loop_guard.rt`):
 - As long as no page changes, a walk that asks its guard before each page passes at most three times as many pages as
   the file has, whatever page each of them names next. The guard takes no memory for the pages behind the walk.
 
+Of a search among the cells of one page (`walk.rt`):
+
+- In whatever order the cells stand, it ends at one that is equal to what it looks for, or in a gap. The cell in front
+  of the gap is less and the one behind it greater, where there is one, and the answer says on which side of the gap
+  the cell stands that the search compared last. It ends where each comparison does.
+- Where the page is a table of its own, a leaf whose rowids ascend, a search for a row ends at its place in the table:
+  at the row where the table has it, and else between the largest smaller rowid and the smallest larger one.
+
 Of a part of a payload that stands in a cell and the overflow pages of its chain (`payload_part.rt`):
 
 - A walk over the pieces reads exactly the bytes of the part, without a gap and none twice, wherever the payload is cut.
@@ -97,9 +105,9 @@ back (`vacuum_plan.rt`):
 - The free pages that no page moved to stay free, and no other page is called free.
 
 A damaged page makes none of these functions panic. What they read of it and cannot use is an `Err`. An edit that reads
-nothing of the damage succeeds, and the page is as damaged as before. Only the arguments of a caller can make two of the
-functions panic: `replace_dividers` where the parent does not have the cells it names, and `FreeSpace::write_to` where
-the page is too short.
+nothing of the damage succeeds, and the page is as damaged as before. Only the arguments of a caller can make three of
+the functions panic: `replace_dividers` where the parent does not have the cells it names, `FreeSpace::write_to` where
+the page is too short, and `WalkDirection::slot_beside` where no number follows the index.
 
 All of these functions but `FreeSpace::write_to` and the edits of a page are also proven to end. Of those it is not
 stated, because they rest on functions of `sqlite_format` that state when they panic, but not that they end.
@@ -128,6 +136,8 @@ Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `
   the walk.
 - A page of a tree has the header that its bytes state. The entry of a page in the pointer map stands on the map page
   that the format has for it. A file that names the first page or a map page where an entry has to be is damaged there.
+- A cell of such a page is the one that its pointer leads to. A search for a row compares the rowids that the cells of a
+  page state, and ends on that page as `walk.rt` says.
 - `create_tree` never answers the first page, and `drop_tree` never drops it. Where another root moves for that, it
   moves to the page of the dropped one.
 - A fault in the bytes of a page is `BtreeError::Corrupt` and names that page.
@@ -142,6 +152,8 @@ contract on what it reads and writes, so these claims about a file have no proof
 - that a page which is allocated is in no use that the change knows nothing of, such as in another tree, which only
   holds as far as the file is sound,
 - that the pieces of a payload are the pages that its chain names, so that what was written to a file is read from it,
+- that a search finds an entry of a tree of several pages, or of an index, exactly where the tree has it, and that a
+  walk of a cursor gives each entry once and in order,
 - that a vacuum carries the content of each page to where its plan says, and mends what names the page,
 - that a walk over a tree comes to each of its pages, that a tree is empty once it is cleared, and that exactly its
   pages are free then.

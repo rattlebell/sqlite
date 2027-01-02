@@ -7,6 +7,7 @@ use rattlebell__sqlite_pager::Pager;
 
 use crate::core::pages_in_use::PagesInUse;
 use crate::core::tree_fault::{TreeFault, MAX_DEPTH};
+use crate::core::walk::{holds_entries, search_cells, CellPlace, WalkDirection};
 use crate::error::{on_page, BtreeError};
 use crate::overflow::read_whole;
 use crate::tree_page::{is_empty_database, TreePage};
@@ -18,40 +19,6 @@ pub(crate) struct PathStep {
     /// The cell the path stands at, or on the pages above the last the child it goes down to, as `TreePage::child`
     /// counts them.
     pub(crate) index: usize,
-}
-
-/// The way a walk goes through the entries of a tree. A page with `count` cells has as many children and one more: the
-/// child `slot` stands before the cell of that index, the last one behind every cell. A gap of a leaf is counted alike.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WalkDirection {
-    Forwards,
-    Backwards,
-}
-
-impl WalkDirection {
-    /// The slot a walk enters a page of `count` cells by.
-    fn start_slot(self, count: usize) -> usize {
-        match self {
-            WalkDirection::Forwards => 0,
-            WalkDirection::Backwards => count,
-        }
-    }
-
-    /// The slot next to the cell `index` on the way.
-    fn slot_beside(self, index: usize) -> usize {
-        match self {
-            WalkDirection::Forwards => index + 1,
-            WalkDirection::Backwards => index,
-        }
-    }
-
-    /// The cell next to `slot` on the way, or `None` at the end of a page of `count` cells.
-    fn cell_beside(self, slot: usize, count: usize) -> Option<usize> {
-        match self {
-            WalkDirection::Forwards => Some(slot).filter(|index| *index < count),
-            WalkDirection::Backwards => slot.checked_sub(1),
-        }
-    }
 }
 
 /// The way from the root of a tree to one of its entries, or to a gap between them on a leaf. It holds only as long as
@@ -112,16 +79,16 @@ pub(crate) enum Landing {
     Gap {
         /// Its index is that of the next larger entry, or the number of cells.
         path: TreePath,
-        /// The cell of the leaf that the search held against it last, one of the two beside the gap, or `None` for a
-        /// tree without entries. SQLite leaves its cursor there.
-        compared: Option<usize>,
+        /// On which side of the gap the cell of the leaf stands that the search looked at last, or `None` for a tree
+        /// without entries. SQLite leaves its cursor there.
+        compared: Option<WalkDirection>,
     },
 }
 
 /// Looks for the row `rowid`, as `sqlite3BtreeTableMoveto` of `btree.c`. An empty database has no tree, so it gives
 /// `None`.
 pub(crate) fn find_row(pager: &mut Pager, root: PageNumber, rowid: i64) -> Result<Option<Landing>, BtreeError> {
-    find(pager, root, TreeKind::Table, |_, page, index| Ok(page.rowid(index)?.cmp(&rowid)))
+    find(pager, root, TreeKind::Table, |_, page| page.place_of_row(rowid))
 }
 
 /// Looks for a key that orders as `probe` by `order`, as `sqlite3BtreeIndexMoveto` of `btree.c`. An empty database has
@@ -132,7 +99,7 @@ pub(crate) fn find_key(
     order: &KeyOrder,
     probe: &KeyProbe<'_>,
 ) -> Result<Option<Landing>, BtreeError> {
-    find(pager, root, TreeKind::Index, |pager, page, index| compare_cell(pager, page, index, order, probe))
+    find(pager, root, TreeKind::Index, |pager, page| place_of_key(pager, page, order, probe))
 }
 
 /// Looks for a key as `find_key`, from an entry on the last page of the tree whose key or whose page begins before it,
@@ -164,7 +131,7 @@ pub(crate) fn find_key_from(
             Some(Ordering::Equal) => return Ok(Some(Landing::Entry(path))),
             Some(Ordering::Less) => {
                 path.here.index += 1;
-                return Ok(Some(Landing::Gap { path, compared: Some(entry.here.index) }));
+                return Ok(Some(Landing::Gap { path, compared: Some(WalkDirection::Backwards) }));
             }
             Some(Ordering::Greater) | None => {}
         }
@@ -172,8 +139,18 @@ pub(crate) fn find_key_from(
     if entry.above.is_empty() || !matches!(compare(pager, 0), Some(Ordering::Less | Ordering::Equal)) {
         return Ok(None);
     }
-    let order_of = |pager: &mut Pager, page: &TreePage, index: usize| compare_cell(pager, page, index, order, probe);
-    find_below(pager, entry.clone(), page, order_of).map(Some)
+    let place_on = |pager: &mut Pager, page: &TreePage| place_of_key(pager, page, order, probe);
+    find_below(pager, entry.clone(), page, place_on).map(Some)
+}
+
+/// The place of a key that orders as `probe` among the cells of `page`.
+fn place_of_key(
+    pager: &mut Pager,
+    page: &TreePage,
+    order: &KeyOrder,
+    probe: &KeyProbe<'_>,
+) -> Result<CellPlace, BtreeError> {
+    search_cells(page.cell_count(), |index| compare_cell(pager, page, index, order, probe))
 }
 
 /// How the key of the cell `index` orders against `probe`.
@@ -195,18 +172,17 @@ fn compare_cell(
     on_page(page.number, order.compare_record(&record, probe))
 }
 
-/// Goes down from `root` to where `order_of`, which says how a cell orders against what is looked for, turns from less
-/// to greater.
+/// Goes down from `root` to what is looked for, whose place among the cells of a page `place_on` gives.
 fn find(
     pager: &mut Pager,
     root: PageNumber,
     tree: TreeKind,
-    order_of: impl Fn(&mut Pager, &TreePage, usize) -> Result<Ordering, BtreeError>,
+    place_on: impl Fn(&mut Pager, &TreePage) -> Result<CellPlace, BtreeError>,
 ) -> Result<Option<Landing>, BtreeError> {
     let Some((path, page)) = TreePath::at_root(pager, root, tree)? else {
         return Ok(None);
     };
-    find_below(pager, path, page, order_of).map(Some)
+    find_below(pager, path, page, place_on).map(Some)
 }
 
 /// Goes down as `find` from `page`, where `path` ends.
@@ -214,36 +190,19 @@ fn find_below(
     pager: &mut Pager,
     mut path: TreePath,
     mut page: TreePage,
-    order_of: impl Fn(&mut Pager, &TreePage, usize) -> Result<Ordering, BtreeError>,
+    place_on: impl Fn(&mut Pager, &TreePage) -> Result<CellPlace, BtreeError>,
 ) -> Result<Landing, BtreeError> {
-    let tree = path.tree;
     loop {
-        let mut low = 0;
-        let mut high = page.cell_count();
-        let mut is_found = false;
-        let mut compared = None;
-        while low < high && !is_found {
-            // Of two cells in the middle SQLite takes the first, which shows in a tree out of order.
-            let middle = low + (high - low - 1) / 2;
-            compared = Some(middle);
-            match order_of(pager, &page, middle)? {
-                Ordering::Less => low = middle + 1,
-                Ordering::Greater => high = middle,
-                Ordering::Equal => {
-                    low = middle;
-                    is_found = true;
-                }
+        let place = place_on(pager, &page)?;
+        path.here.index = place.slot();
+        match place {
+            CellPlace::Cell(_) if holds_entries(page.header.kind()) => return Ok(Landing::Entry(path)),
+            CellPlace::Gap { compared, .. } if page.is_leaf() => return Ok(Landing::Gap { path, compared }),
+            // The row that a cell inside a table names stands below it.
+            CellPlace::Cell(_) | CellPlace::Gap { .. } => {
+                page = path.descend(pager, page.child(path.here.index)?)?;
             }
         }
-        path.here.index = low;
-        // A cell inside a table only divides the rows, and the one it names stands below it.
-        if is_found && (page.is_leaf() || tree == TreeKind::Index) {
-            return Ok(Landing::Entry(path));
-        }
-        if page.is_leaf() {
-            return Ok(Landing::Gap { path, compared });
-        }
-        page = path.descend(pager, page.child(low)?)?;
     }
 }
 
@@ -320,9 +279,10 @@ impl TreePath {
             };
             // The cell beside the child is the next key of an index. In a table it only divides the rows, and the next
             // one stands in the child on its other side.
-            match self.tree {
-                TreeKind::Table => path.enter(pager, &parent, direction.slot_beside(index), direction)?,
-                TreeKind::Index => path.here.index = index,
+            if holds_entries(parent.header.kind()) {
+                path.here.index = index;
+            } else {
+                path.enter(pager, &parent, direction.slot_beside(index), direction)?;
             }
             *self = path;
             return Ok(true);
