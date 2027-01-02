@@ -79,10 +79,7 @@ never panic where the collation is one of SQLite itself:
   negative `OFFSET` as 0. An `OFFSET` above 0 has to be one of the constraints, and the rows of a plan that is
   `is_ordered` have to come in order. This also holds where the table is called once for each value of a list.
 - The columns that went into a `UsedColumns` are all in it, and before column 63 no other one is that was not before.
-- Records that a sorter gives are the ones that came in, each as often as it did, whatever the collation is. Under those
-  of SQLite itself the keys of records have a total order, and two sorts of the same records give the same list.
-- Of the places of some items there is exactly one order that is sorted by a comparison of two places and takes the
-  lower place first where they are equal, if that comparison is a total order. A stable sort of all places gives it.
+- The keys by which a sorter orders its records have a total order under the collations of SQLite itself.
 
 Of the program that a builder makes:
 
