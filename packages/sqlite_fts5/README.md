@@ -142,9 +142,10 @@ Of the places of a phrase (`core/evaluation/places.rt`), for any bytes as the li
 - Each place that the search finds begins the phrase: every token stands in the same column at its distance from it, in
   a phrase of at most 2^31 tokens. Where the phrase has to begin its column, the place has the offset 0. The search ends
   without a panic.
-- Where the places of every list ascend, and none comes twice, the search finds each place that begins the phrase, in
-  their order. The list it writes reads back as those places where each offset plus 2 is below 2^31.
-- On a damaged list, whose places go back or repeat, it can pass a place where the phrase stands.
+- Where no list goes back to an earlier place, the search finds each place that begins the phrase, in their order, also
+  where a list has a place twice, as for a token that a text has twice there. The list it writes reads back as the
+  places found where each offset plus 2 is below 2^31. Where no list has a place twice, each is found once.
+- On a damaged list, whose places go back, it can pass a place where the phrase stands.
 
 Of a text with its locale (`locale.rt`):
 
@@ -170,8 +171,8 @@ Not proven, only tested:
   SQLite.
 - That the reader of a query comes to the end of any text without a panic, and which tree it gives: its recursion calls
   the tokenizer, which a program can bring.
-- Which rows a query finds, and which places of its phrases `NEAR` leaves. The tokenizers, the auxiliary functions, and
-  everything that reads or writes a table.
+- Which rows a query finds. That the search for `NEAR` ends without a panic, and which places of its phrases it leaves.
+  The tokenizers, the auxiliary functions, and everything that reads or writes a table.
 
 That the files of `specs/` say what SQLite does is for a reader to compare.
 
