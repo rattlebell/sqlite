@@ -81,8 +81,6 @@ Of a search among the cells of one page (`walk.rt`):
   of the gap is less and the one behind it greater, where there is one, and the answer says on which side of the gap
   the cell stands that the search compared last. It ends where each comparison does, and fails only with an error that a
   comparison of one of these cells gave.
-- Where the page is a table of its own, a leaf whose rowids ascend, a search for a row ends at its place in the table:
-  at the row where the table has it, and else between the largest smaller rowid and the smallest larger one.
 
 Of a walk over the entries of a tree (`walk.rt`), and of the path that leads it from the root down (`page_path.rt`):
 
@@ -154,19 +152,36 @@ Of the functions that read and write the file (`allocation.rt`, `overflow.rt`, `
   moves to the page of the dropped one.
 - A fault in the bytes of a page is `BtreeError::Corrupt` and names that page.
 
+Of the search and the walk in a tree (`seek.rt`), where they answer `Ok`, the source of the pages says which database it
+reads (`page_source.rt`), and the tree can be read whole, with at most 20 pages from the root to a leaf:
+
+- A walk from one end of a tree to the other gives each entry once, forwards in the order of the tree and backwards in
+  the reverse. Each step goes to the entry beside the last one. Where there is none the path stays, as after an error.
+- In a table whose rowids ascend, a search for a row ends at the row exactly where the table has it. Else it ends in the
+  gap between the largest smaller rowid and the smallest larger one, and a step from there leads to either.
+- In an index whose keys ascend in the order of the search, a search for a key ends at one that orders as the values it
+  is given, and only where there is none in the gap where it would stand. Several keys can begin with the values of the
+  first columns alone, and then nothing says at which of these it ends. It compares all bytes of a key, also those in
+  overflow pages. Nothing is claimed for a column whose collation is a function of the caller.
+- A search for a key that begins with an entry on the last page of the index ends where one from the root does, or gives
+  up before it.
+- `read_whole` gives the bytes that the cell of an entry holds and then those of the pages that its chain names.
+
+The pager states no contract on what it reads, so it does not say which database that is. For a file these claims hold
+as far as the pager gives the pages of that file. `PageList`, the pages of a database in memory, says it, so a source
+can do what they ask.
+
 Not proven, only tested: that the pages are as evenly full as in SQLite, that a page which these edits alone filled has
 at most 60 fragmented bytes, which cells an edit leaves on a page that is not sound, that the functions on a file never
-panic, and everything else about them, as about the search and the walk in a tree, which go by the path and the moves
-above, the cursors, the vacuum, and the integrity check. The pager states no contract on what it reads and writes, so
-these claims about a file have no proof:
+panic, and everything else about them, as about the cursors, the vacuum, and the integrity check. The pager states no
+contract on what it reads and writes, so these claims about a file have no proof:
 
 - that the set of free pages loses exactly the page that an allocation takes, gains exactly the one that is freed, and
   is as long as the header says,
 - that a page which is allocated is in no use that the change knows nothing of, such as in another tree, which only
   holds as far as the file is sound,
-- that the pieces of a payload are the pages that its chain names, so that what was written to a file is read from it,
-- that a search finds an entry of a tree of several pages, or of an index, exactly where the tree has it, and that a
-  walk of a cursor gives each entry once and in order,
+- that a page which was written to a file is read from it, and so a payload from the pages of its chain, and that a
+  search finds in a file what was put into its tree,
 - that a vacuum carries the content of each page to where its plan says, and mends what names the page,
 - that a walk over a tree comes to each of its pages, that a tree is empty once it is cleared, and that exactly its
   pages are free then.

@@ -3,14 +3,14 @@
 use std::cmp::Ordering;
 
 use rattlebell__sqlite_format::{KeyOrder, KeyProbe, PageNumber, TreeKind};
-use rattlebell__sqlite_pager::Pager;
 
 use crate::core::page_path::PagePath;
 use crate::core::tree_fault::TreeFault;
 use crate::core::walk::{holds_entries, search_cells, CellPlace, WalkDirection, WalkMove};
 use crate::error::{on_page, BtreeError};
 use crate::overflow::read_whole;
-use crate::tree_page::{is_empty_database, TreePage};
+use crate::page_source::PageSource;
+use crate::tree_page::TreePage;
 
 /// The way from the root of a tree to one of its entries. It holds only as long as the tree does not change.
 #[derive(Debug, Clone)]
@@ -39,32 +39,90 @@ pub(crate) enum Landing {
     Gap(TreeGap),
 }
 
+/// What a search looks for.
+#[derive(Clone, Copy)]
+enum Sought<'a> {
+    /// The row of a table with this rowid.
+    Row(i64),
+    /// A key of an index that orders as the probe.
+    Key(&'a KeyOrder, &'a KeyProbe<'a>),
+}
+
+impl Sought<'_> {
+    /// The kind of the tree that it stands in.
+    fn tree(self) -> TreeKind
+        ensures { result ≡ specs.seek.tree_of self }
+    {
+        match self {
+            Sought::Row(_) => TreeKind::Table,
+            Sought::Key(..) => TreeKind::Index,
+        }
+    }
+
+    /// Its place among the cells of `page`.
+    fn place_on<P: PageSource>(self, pager: &mut P, page: &TreePage) -> Result<CellPlace, BtreeError>
+        ensures {
+            specs.results.WhenOk (specs.seek.IsPlacedOn (P-PageSource.database pager.old) page.now self) result
+        }
+        ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+    {
+        match self {
+            Sought::Row(rowid) => page.place_of_row(rowid),
+            Sought::Key(order, probe) => {
+                let mut order_of = |index| compare_cell(pager, page, index, order, probe);
+                search_cells(page.cell_count(), &mut order_of)
+            }
+        }
+    }
+}
+
 /// Looks for the row `rowid`, as `sqlite3BtreeTableMoveto` of `btree.c`. An empty database has no tree, so it gives
 /// `None`.
-pub(crate) fn find_row(pager: &mut Pager, root: PageNumber, rowid: i64) -> Result<Option<Landing>, BtreeError> {
-    find(pager, root, TreeKind::Table, |_, page| page.place_of_row(rowid))
+pub(crate) fn find_row<P: PageSource>(
+    pager: &mut P,
+    root: PageNumber,
+    rowid: i64,
+) -> Result<Option<Landing>, BtreeError>
+    ensures { specs.results.WhenOk (specs.seek.FindsRow (P-PageSource.database pager.old) root rowid) result }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
+    find(pager, root, Sought::Row(rowid))
 }
 
 /// Looks for a key that orders as `probe` by `order`, as `sqlite3BtreeIndexMoveto` of `btree.c`. An empty database has
 /// no tree, so it gives `None`.
-pub(crate) fn find_key(
-    pager: &mut Pager,
+pub(crate) fn find_key<P: PageSource>(
+    pager: &mut P,
     root: PageNumber,
     order: &KeyOrder,
     probe: &KeyProbe<'_>,
-) -> Result<Option<Landing>, BtreeError> {
-    find(pager, root, TreeKind::Index, |pager, page| place_of_key(pager, page, order, probe))
+) -> Result<Option<Landing>, BtreeError>
+    ensures {
+        specs.results.WhenOk
+          (specs.seek.FindsKey (P-PageSource.database pager.old) root order.now probe.now)
+          result
+    }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
+    find(pager, root, Sought::Key(order, probe))
 }
 
 /// Looks for a key as `find_key`, from an entry on the last page of the tree whose key or whose page begins before it,
 /// and gives `None` from another one. `sqlite3BtreeIndexMoveto` begins so where it can. That saves the way from the
 /// root, and in a damaged tree out of order it can find a key that `find_key` does not.
-pub(crate) fn find_key_from(
-    pager: &mut Pager,
+pub(crate) fn find_key_from<P: PageSource>(
+    pager: &mut P,
     entry: &TreePath,
     order: &KeyOrder,
     probe: &KeyProbe<'_>,
-) -> Result<Option<Landing>, BtreeError> {
+) -> Result<Option<Landing>, BtreeError>
+    ensures {
+        specs.results.WhenOk
+          (specs.seek.FindsKeyFrom (P-PageSource.database pager.old) entry.now.pages order.now probe.now)
+          result
+    }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
     let (tree, here) = (entry.pages.tree(), entry.pages.here());
     for step in entry.pages.above() {
         if step.index < TreePage::read(pager, step.page, tree)?.cell_count() {
@@ -75,13 +133,8 @@ pub(crate) fn find_key_from(
     if !page.is_leaf() {
         return Ok(None);
     }
-    // A key that goes on in overflow pages, or that is damaged, is left to the search from the root.
-    let compare = |pager: &mut Pager, index: usize| {
-        let has_overflow = page.cell(index).ok()?.payload?.first_overflow.is_some();
-        if has_overflow { None } else { compare_cell(pager, &page, index, order, probe).ok() }
-    };
     if here.index + 1 == page.cell_count() {
-        match compare(pager, here.index) {
+        match compare_short(pager, &page, here.index, order, probe) {
             Some(Ordering::Equal) => return Ok(Some(Landing::Entry(entry.clone()))),
             Some(Ordering::Less) => {
                 let mut pages = entry.pages.clone();
@@ -91,31 +144,52 @@ pub(crate) fn find_key_from(
             Some(Ordering::Greater) | None => {}
         }
     }
-    if entry.pages.above().is_empty() || !matches!(compare(pager, 0), Some(Ordering::Less | Ordering::Equal)) {
+    if entry.pages.above().is_empty() {
         return Ok(None);
     }
-    let place_on = |pager: &mut Pager, page: &TreePage| place_of_key(pager, page, order, probe);
-    find_below(pager, entry.pages.clone(), page, place_on).map(Some)
+    match compare_short(pager, &page, 0, order, probe) {
+        Some(Ordering::Less | Ordering::Equal) => {
+            Ok(Some(find_below(pager, entry.pages.clone(), page, Sought::Key(order, probe))?))
+        }
+        Some(Ordering::Greater) | None => Ok(None),
+    }
 }
 
-/// The place of a key that orders as `probe` among the cells of `page`.
-fn place_of_key(
-    pager: &mut Pager,
-    page: &TreePage,
-    order: &KeyOrder,
-    probe: &KeyProbe<'_>,
-) -> Result<CellPlace, BtreeError> {
-    search_cells(page.cell_count(), |index| compare_cell(pager, page, index, order, probe))
-}
-
-/// How the key of the cell `index` orders against `probe`.
-fn compare_cell(
-    pager: &mut Pager,
+/// How the key of the cell `index` orders against `probe`, as `compare_cell`. A key that goes on in overflow pages, or
+/// that is damaged, gives `None` and is left to the search from the root.
+fn compare_short<P: PageSource>(
+    pager: &mut P,
     page: &TreePage,
     index: usize,
     order: &KeyOrder,
     probe: &KeyProbe<'_>,
-) -> Result<Ordering, BtreeError> {
+) -> Option<Ordering>
+    ensures {
+        specs.results.WhenSome
+          (specs.seek.IsCompared (P-PageSource.database pager.old) page.now order.now probe.now index)
+          result
+    }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
+    let has_overflow = page.cell(index).ok()?.payload?.first_overflow.is_some();
+    if has_overflow { None } else { compare_cell(pager, page, index, order, probe).ok() }
+}
+
+/// How the key of the cell `index` orders against `probe`.
+fn compare_cell<P: PageSource>(
+    pager: &mut P,
+    page: &TreePage,
+    index: usize,
+    order: &KeyOrder,
+    probe: &KeyProbe<'_>,
+) -> Result<Ordering, BtreeError>
+    ensures {
+        specs.results.WhenOk
+          (specs.seek.IsCompared (P-PageSource.database pager.old) page.now order.now probe.now index)
+          result
+    }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
     let cell = page.cell(index)?;
     let Some(payload) = cell.payload else {
         return Err(BtreeError::corrupt(page.number, TreeFault::WrongKind));
@@ -127,28 +201,31 @@ fn compare_cell(
     on_page(page.number, order.compare_record(&record, probe))
 }
 
-/// Goes down from `root` to what is looked for, whose place among the cells of a page `place_on` gives.
-fn find(
-    pager: &mut Pager,
-    root: PageNumber,
-    tree: TreeKind,
-    place_on: impl Fn(&mut Pager, &TreePage) -> Result<CellPlace, BtreeError>,
-) -> Result<Option<Landing>, BtreeError> {
-    let Some((pages, page)) = at_root(pager, root, tree)? else {
+/// Goes down from `root` to what it looks for.
+fn find<P: PageSource>(pager: &mut P, root: PageNumber, sought: Sought<'_>) -> Result<Option<Landing>, BtreeError>
+    ensures { specs.results.WhenOk (specs.seek.Finds (P-PageSource.database pager.old) root sought) result }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
+    let Some((pages, page)) = at_root(pager, root, sought.tree())? else {
         return Ok(None);
     };
-    find_below(pager, pages, page, place_on).map(Some)
+    Ok(Some(find_below(pager, pages, page, sought)?))
 }
 
 /// Goes down as `find` from `page`, where `pages` ends.
-fn find_below(
-    pager: &mut Pager,
+fn find_below<P: PageSource>(
+    pager: &mut P,
     mut pages: PagePath,
     mut page: TreePage,
-    place_on: impl Fn(&mut Pager, &TreePage) -> Result<CellPlace, BtreeError>,
-) -> Result<Landing, BtreeError> {
+    sought: Sought<'_>,
+) -> Result<Landing, BtreeError>
+    ensures {
+        specs.results.WhenOk (specs.seek.FindsBelow (P-PageSource.database pager.old) pages page sought) result
+    }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
     loop {
-        let place = place_on(pager, &page)?;
+        let place = sought.place_on(pager, &page)?;
         pages.go_to(place.slot());
         match place {
             CellPlace::Cell(_) if holds_entries(page.header.kind()) => return Ok(Landing::Entry(TreePath { pages })),
@@ -164,8 +241,15 @@ fn find_below(
 }
 
 /// The path that stands at the root, with its page, or `None` in an empty database.
-fn at_root(pager: &mut Pager, root: PageNumber, tree: TreeKind) -> Result<Option<(PagePath, TreePage)>, BtreeError> {
-    if is_empty_database(pager) {
+fn at_root<P: PageSource>(
+    pager: &mut P,
+    root: PageNumber,
+    tree: TreeKind,
+) -> Result<Option<(PagePath, TreePage)>, BtreeError>
+    ensures { specs.results.WhenOk (specs.seek.Roots (P-PageSource.database pager.old) root tree) result }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
+    if pager.is_empty() {
         return Ok(None);
     }
     let page = TreePage::read(pager, root, tree)?;
@@ -177,7 +261,12 @@ fn at_root(pager: &mut Pager, root: PageNumber, tree: TreeKind) -> Result<Option
 }
 
 /// Goes on to the page `child` below the one where `pages` ends, and reads it.
-fn descend(pager: &mut Pager, pages: &mut PagePath, child: PageNumber) -> Result<TreePage, BtreeError> {
+fn descend<P: PageSource>(pager: &mut P, pages: &mut PagePath, child: PageNumber) -> Result<TreePage, BtreeError>
+    ensures {
+        specs.results.WhenOk (specs.seek.Descends (P-PageSource.database pager.old) child pages.old pages.new) result
+    }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
     on_page(child, pages.enter(child, pager.page_count()))?;
     let page = TreePage::read(pager, child, pages.tree())?;
     if page.cell_count() == 0 {
@@ -188,12 +277,21 @@ fn descend(pager: &mut Pager, pages: &mut PagePath, child: PageNumber) -> Result
 
 /// Moves `pages` from `slot` of the page where it ends to the first entry behind it in `direction` and answers whether
 /// there is one. Without one, and after an error, it stays.
-fn walk_from(
-    pager: &mut Pager,
+fn walk_from<P: PageSource>(
+    pager: &mut P,
     pages: &mut PagePath,
     slot: usize,
     direction: WalkDirection,
-) -> Result<bool, BtreeError> {
+) -> Result<bool, BtreeError>
+    ensures {
+        specs.results.WhenOk
+            (λ has_entry. specs.seek.WalksFrom (P-PageSource.database pager.old) direction slot pages.old
+                (specs.seek.moved_if has_entry pages.new))
+            result
+    }
+    ensures stays { specs.seek.Stays pages.old pages.new result }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
     pages.turn(direction);
     let page = TreePage::read(pager, pages.here().page, pages.tree())?;
     let next = direction.at_slot(page.header.kind(), slot, page.cell_count());
@@ -212,13 +310,21 @@ fn walk_from(
 
 /// Walks on in `direction` with the move `next` on `page`, where `pages` ends, to the first entry and answers whether
 /// there is one. Without one it ends at the root.
-fn follow(
-    pager: &mut Pager,
+fn follow<P: PageSource>(
+    pager: &mut P,
     pages: &mut PagePath,
     mut page: TreePage,
     mut next: WalkMove,
     direction: WalkDirection,
-) -> Result<bool, BtreeError> {
+) -> Result<bool, BtreeError>
+    ensures {
+        specs.results.WhenOk
+            (λ has_entry. specs.seek.Follows (P-PageSource.database pager.old) direction pages.old page next
+                (specs.seek.moved_if has_entry pages.new))
+            result
+    }
+    ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+{
     loop {
         match next {
             WalkMove::Stand(index) => {
@@ -248,12 +354,20 @@ fn follow(
 
 impl TreePath {
     /// The path to the entry a walk in `direction` begins with, or `None` for a tree without entries.
-    pub(crate) fn to_start(
-        pager: &mut Pager,
+    pub(crate) fn to_start<P: PageSource>(
+        pager: &mut P,
         root: PageNumber,
         tree: TreeKind,
         direction: WalkDirection,
-    ) -> Result<Option<TreePath>, BtreeError> {
+    ) -> Result<Option<TreePath>, BtreeError>
+        ensures {
+            specs.results.WhenOk
+                (λ found. specs.seek.Starts (P-PageSource.database pager.old) direction root tree
+                    (specs.seek.pages_of found))
+                result
+        }
+        ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+    {
         let Some((mut pages, page)) = at_root(pager, root, tree)? else {
             return Ok(None);
         };
@@ -270,7 +384,16 @@ impl TreePath {
 
     /// Moves from the entry it stands at to the next one in `direction` and answers whether there is one. Without one,
     /// and after an error, it stays.
-    pub(crate) fn step(&mut self, pager: &mut Pager, direction: WalkDirection) -> Result<bool, BtreeError> {
+    pub(crate) fn step<P: PageSource>(&mut self, pager: &mut P, direction: WalkDirection) -> Result<bool, BtreeError>
+        ensures {
+            specs.results.WhenOk
+                (λ has_entry. specs.seek.Steps (P-PageSource.database pager.old) direction self.old.pages
+                    (specs.seek.moved_if has_entry self.new.pages))
+                result
+        }
+        ensures stays { specs.seek.Stays self.old.pages self.new.pages result }
+        ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+    {
         let slot = direction.slot_beside(self.pages.here().index);
         walk_from(pager, &mut self.pages, slot, direction)
     }
@@ -283,7 +406,19 @@ impl TreeGap {
     }
 
     /// The path to the next entry in `direction`, or `None` where there is none.
-    pub(crate) fn step(mut self, pager: &mut Pager, direction: WalkDirection) -> Result<Option<TreePath>, BtreeError> {
+    pub(crate) fn step<P: PageSource>(
+        mut self,
+        pager: &mut P,
+        direction: WalkDirection,
+    ) -> Result<Option<TreePath>, BtreeError>
+        ensures {
+            specs.results.WhenOk
+                (λ found. specs.seek.StepsOut (P-PageSource.database pager.old) direction self.pages
+                    (specs.seek.pages_of found))
+                result
+        }
+        ensures same { P-PageSource.database pager.new ≡ P-PageSource.database pager.old }
+    {
         let slot = self.pages.here().index;
         let has_entry = walk_from(pager, &mut self.pages, slot, direction)?;
         Ok(if has_entry { Some(TreePath { pages: self.pages }) } else { None })
