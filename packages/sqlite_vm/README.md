@@ -79,6 +79,7 @@ never panic where the collation is one of SQLite itself:
   negative `OFFSET` as 0. An `OFFSET` above 0 has to be one of the constraints, and the rows of a plan that is
   `is_ordered` have to come in order. This also holds where the table is called once for each value of a list.
 - The columns that went into a `UsedColumns` are all in it, and before column 63 no other one is that was not before.
+- The keys by which a sorter orders its records have a total order under the collations of SQLite itself.
 
 Of the program that a builder makes:
 
@@ -195,6 +196,24 @@ Of a virtual table. Every function of `TableDeclaration` is total, and so are `C
   neither in order nor as one at most, whatever the table said.
 - **`UsedColumns`** has each column that went in. From column 63 on it has all where one of them went in.
 
+Of a sorter. `Sorter::order` is total and gives the order it was made with. The last three claims hold as long as all
+records that came in are in memory:
+
+- **A record** is refused as `SorterError::Record` exactly where it does not read as values without a fault, or has
+  fewer of them than the key has columns. This changes nothing. Any other error of `insert` is a failure of the sorter.
+- **A failure** is repeated by `insert`, `sort`, and `next` until `clear`, and they change nothing meanwhile. An error
+  of the file becomes `SorterError::Vfs`. `Sorter::new` and `clear` give a sorter without a record and without a
+  failure, and no call changes its order or its settings.
+- **What a sorter holds** is every record that came in since it was made, in that order. `clear` forgets them, and so
+  does the first `insert` behind a `sort`. They leave the memory only where they would count for more than
+  `SorterSettings::memory_limit` together with the next one, each with 48 bytes beside its own. A record alone never
+  does.
+- **The sorted records** are each of these once. Under the collations of SQLite itself they come in the order of their
+  keys, and those with equal keys in the order they came in. `sort` goes to the first of them and answers whether there
+  is one, also when it is called again, and returns no error.
+- **The record it stands on** is what `record` gives, and `None` before `sort` and behind the last one. `next` goes to
+  the one behind it and answers whether there is one.
+
 `DatabaseId::is_attached` answers `true` exactly for a database that is neither the main nor the temporary one, and
 `SubtypedValue::from` gives the value with nothing noted beside it. `Number::into_value` gives the same number as a
 value, and `ValueOrder::new` holds what it was given. They are total, as is `RegisterRange::len`, so a `#[total]` caller
@@ -221,6 +240,10 @@ plan says, nor that it counts as its plan says. Nor is it proven that the planne
 statement beside its `LIMIT` and none that says less than the statement does, and it can hand over one that does for a
 comparison of rows. Nor is it proven that the statement checks, sorts, and counts what the plan leaves to it. The law on
 the `LIMIT` takes all of this as given.
+
+Of a sorter nothing is proven about the records once some of them went to its temporary file: neither that it gives each
+of them, nor in which order, nor that the file gives back what was written. Nor is it proven that `sort` ends without a
+panic, but each comparison that it makes does under the collations of SQLite itself.
 
 That the machine asks for each decision with what is true of the transaction, and does as it says, is tested and not
 proven, and so is that the builder hands the search for a ring every call of the instructions. Nor is it proven that the
