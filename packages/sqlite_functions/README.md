@@ -99,6 +99,39 @@ what is left, and every other element takes one character. A set is its ranges a
 - **No sum wraps in silence.** `ExactSum::add_integer` gives the exact sum while it is an integer of 64 bits, and marks
   it as overflowed where it is none, which no further integer takes back. By the law `whole_is_exact` a sum from 0 on
   that is not marked is that of all its integers. `sum` fails for a marked one.
+- **A window keeps the bits of its sum.** `ExactSum::subtract_integer` takes an integer out again. By the law
+  `window_keeps_the_bits` the 64 bits held after any steps are those of the sum of the integers that stayed. So where
+  that sum is an integer of 64 bits and the one that is held is not marked, the two are the same.
+
+### Texts of a window
+
+`group_concat` and `string_agg` keep the texts of their rows in `JoinedTexts` of `src/core/joined_texts.rt`:
+
+- **What is held.** Exactly the bytes of the texts that are left, in their order, each but the first behind its
+  separator. By the law `sliding_holds_what_is_left` that is so whatever came in and went before.
+- **Which text is refused.** One whose separator would make more runs of equal lengths than fit into the memory of the
+  function, and more than there are, or one behind 2^64 others. A text that is refused changes nothing.
+- **What is given.** The texts that are held within the limit, and NULL where there is none.
+
+### Tiles
+
+- **Which tile a row is in.** `tile_of`, by which `ntile` numbers the rows, gives each row of a partition its tile, from
+  1 to the number of tiles, for all numbers of rows and tiles of 64 bits. By the laws `all_tiles_all_rows`, `one_tile`,
+  `sizes_are_even`, and `larger_tiles_first` the tiles hold every row once, no two sizes differ by more than one, and
+  the larger tiles come first.
+
+### The choice of a function
+
+- **Which function a call means.** `FunctionRegistry::find` gives the function with the exact number of arguments, and
+  where there is none the one that wants the most of those that take the call. One of the application that takes the
+  call goes before every built-in one. It fails exactly where neither has one, and what it gives has the name asked for
+  and takes the number of arguments. By the laws `no_better_function` and `no_function` no other one of the same origin
+  would go before it.
+- **What changes the choice.** `register` and `remove` change the one function they name, of one origin alone, and give
+  back what stood there. `take_built_in` changes the built-in ones alone. `find_any` gives a function of the name, one
+  of the application first, and none only where there is none.
+- **What a function can be.** A definition has a name of 1 to 255 bytes in lower case and at most 1000 arguments.
+  `FunctionDefinition::new` refuses one for exactly the reason that its error names.
 
 ### The limit
 
@@ -120,15 +153,22 @@ what is left, and every other element takes one character. A set is its ranges a
 - That a place `instr` gives is the first one, that a 0 means there is none, and that `replace` swaps every occurrence.
   All three need the theorem of critical factorization, on which the search rests. Tests compare it with a plain search.
 - Whether a sum that overflowed is back in the range of an integer once a window takes an integer out of it, which is an
-  estimate in reals as in SQLite. That its 64 bits are the right ones is proven. Nothing is said of a sum with reals,
-  nor that `sum` takes in each row of its group.
+  estimate in reals as in SQLite. Were it wrong, `sum` could fail for an integer, or give one that is off by a multiple
+  of 2^64. Nothing is said of a sum with reals.
+- That `sum`, `ntile`, and `group_concat` take in each row of their group or frame, and take out the one that leaves it.
+  For `group_concat` the length that it takes out has to be that of the first text. Tests hold this.
+- That `ntile` refuses a number of tiles that is not positive, and gives NULL where no row came.
+- Which of its three words a `LookupError` is, which function of a name `find_any` chooses, and what
+  `FunctionRegistry::new`, `overload`, and `functions` do.
 - Which error a refusal is, since `CallError` of `sqlite_vm` states no contract.
-- That nothing panics. Every function that the package exports can panic as far as the proofs know, and so can those of
-  the calendar, so a `#[total]` caller cannot call one. `argument` does panic behind the last argument: the planner
-  compares their number with that of the function, and no type of a call carries it on. These are total, so they end for
-  every input without a panic: `matches`, `ExactSum::add_integer`, `ExactSum::subtract_integer`, and what the functions
-  on texts and bytes compute with once their arguments are read, in `src/core/`: the digits of `hex` and `unhex`, the
-  span of `substr`, the search and the replacement, the set of `trim`, and the escapes of `unistr`.
+- That nothing panics. These are total, so they end for every input without a panic: `matches`, `ExactSum::add_integer`,
+  `ExactSum::subtract_integer`, `tile_of`, the functions of `JoinedTexts`, `FunctionRegistry::find`, `find_any`, and
+  `remove`, `ArgumentCount::accepts`, `FunctionDefinition::name`, `arguments`, and `with_properties`, and what the
+  functions on texts and bytes compute with once their arguments are read, in `src/core/`: the digits of `hex` and
+  `unhex`, the span of `substr`, the search and the replacement, the set of `trim`, and the escapes of `unistr`. Every
+  other function that the package exports can panic as far as the proofs know, and so can those of the calendar, so a
+  `#[total]` caller cannot call one. `argument` does panic behind the last argument: the planner compares their number
+  with that of the function, and no type of a call carries it on.
 
 No proof says that `specs/` says what the calendar or SQLite is, which a reader has to compare.
 
