@@ -12,8 +12,10 @@ const buildShortQuestions = (_, encoding) =>
   const paths = ['$', '$[0]', '$.a'].map((path) => encodeText(path, encoding));
   const words = firstBytes.flatMap((first) => payloads.map((payload) => `b:${first}${payload}`));
 
+  const names = ['json', 'json_pretty', 'json_error_position', 'json_valid', 'json_type'];
+
   return words.flatMap((word) => [
-    ...['json', 'json_error_position', 'json_valid', 'json_type'].map((name) => ({ name: name, words: [word] })),
+    ...names.map((name) => ({ name: name, words: [word] })),
     ...['i:4', 'i:8'].map((flags) => ({ name: 'json_valid', words: [word, flags] })),
     ...paths.map((path) => ({ name: 'json_extract', words: [word, path] })),
   ]).map(buildCall);
