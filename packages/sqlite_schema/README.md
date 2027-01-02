@@ -700,6 +700,9 @@ limit. Beside them:
   DROP COLUMN ends there with `error in index k: no tables specified`, or with
   `error in index k after rename: no tables specified` where another table gets a new name. Here it goes on, since the
   index has no fault.
+- **ADD COLUMN in a text that was written by hand** keeps every byte of it. SQLite puts the column in at a place that it
+  counted in the row that defines the table and for the text that CREATE TABLE stores, and where that lies within a
+  character of this text, the rest of the character is lost there.
 - **An ALTER TABLE under `TextSettings`** is taken where SQLite refuses the statements that it makes for it. Under
   `is_from_schema` a rename is `unsafe use of sqlite_rename_table()` there, and so on for each other form that calls a
   function of SQLite itself. Without `allows_virtual_tables`, ADD COLUMN with a CHECK is
