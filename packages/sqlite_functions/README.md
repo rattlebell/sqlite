@@ -50,13 +50,14 @@ is. The contracts of `src/core/calendar.rt` hold for every date from -4713-11-24
 ### Arguments
 
 - **How an argument is read.** `argument` gives the value at its index. `utf8_text_of` gives the bytes of a text and of
-  a blob, which are in the encoding of the database, as a text in UTF-8, and none for NULL. `c_text_of` and
-  `c_text_argument` give the same up to the first NUL. `integer_argument` gives the integer that `sqlite_vm` reads in
-  an argument.
+  a blob, which are in the encoding of the database, as a text in UTF-8, the text that SQL writes for a number, and none
+  for NULL. `c_text_of` and `c_text_argument` give the same up to the first NUL. `integer_argument` gives the integer
+  that `sqlite_vm` reads in an argument.
 
 ### Texts and bytes
 
-Each of these functions gives NULL where an argument it reads is NULL, but for `hex`, which then gives an empty text.
+Each of these functions gives NULL where an argument it reads is NULL, but for `hex`, which then gives an empty text. A
+number is the text that SQL writes for it, and a NaN is NULL.
 
 - **Digits.** `hex` gives two upper-case digits for each byte of a text or a blob as it is stored. `unhex` gives exactly
   the bytes that the digits write in pairs, between which any ignored character may stand, and NULL where anything else
@@ -69,11 +70,12 @@ Each of these functions gives NULL where an argument it reads is NULL, but for `
 - **A place.** `instr` gives either 0 or 1 more than the bytes before a place that holds what it looks for, and of texts
   the characters before it. Its search ends for every text.
 - **What is replaced.** The text is pieces with the pattern between them, and `replace` gives the same pieces with the
-  replacement between them. A pattern that is empty or begins with a NUL leaves the text as it is. It fails exactly
-  where the length of the text and one, or the result, is over the limit.
+  replacement between them. It fails exactly where the length of the text and one, or the result, is over the limit. A
+  pattern that is empty or begins with a NUL leaves the text as it is, also for a replacement that is NULL, and only a
+  text over the limit fails there.
 - **What is cut.** `trim`, `ltrim`, and `rtrim` take off a run of characters of the set and nothing else, at each step
-  the first one of the set that fits, and stop where none fits. They fail exactly where 12 bytes for each character of
-  the set, or the text that is left, are over the limit.
+  the first one of the set that fits, and stop where none fits. They fail exactly where the text that is left is over
+  the limit, or, where a second argument is the set, 12 bytes for each of its characters are.
 - **Escapes.** `unistr` gives the character of each `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX`, and `\\`, every other
   byte as it is, and everything from the first NUL on as it stands. It fails exactly where a backslash begins anything
   else, or where the text that is left is over the limit. By the law `escapes_read_back` a text that `format` or
@@ -117,16 +119,16 @@ what is left, and every other element takes one character. A set is its ranges a
 - What `%j`, `%J`, `%c`, `%r`, `%o`, `%x`, `%X`, `%p`, and the conversions of a real write. The limit binds them too.
 - That a place `instr` gives is the first one, that a 0 means there is none, and that `replace` swaps every occurrence.
   All three need the theorem of critical factorization, on which the search rests. Tests compare it with a plain search.
-- What text a number is, and so how long one is as a pattern, and what the functions on texts give for one.
 - Whether a sum that overflowed is back in the range of an integer once a window takes an integer out of it, which is an
   estimate in reals as in SQLite. That its 64 bits are the right ones is proven. Nothing is said of a sum with reals,
   nor that `sum` takes in each row of its group.
 - Which error a refusal is, since `CallError` of `sqlite_vm` states no contract.
 - That nothing panics. Every function that the package exports can panic as far as the proofs know, and so can those of
-  the calendar, so a `#[total]` caller cannot call one. These are total, so they end for every input without a panic:
-  `matches`, `ExactSum::add_integer`, `ExactSum::subtract_integer`, and what the functions on texts and bytes compute
-  with once their arguments are read, in `src/core/`: the digits of `hex` and `unhex`, the span of `substr`, the search
-  and the replacement, the set of `trim`, and the escapes of `unistr`.
+  the calendar, so a `#[total]` caller cannot call one. `argument` does panic behind the last argument: the planner
+  compares their number with that of the function, and no type of a call carries it on. These are total, so they end for
+  every input without a panic: `matches`, `ExactSum::add_integer`, `ExactSum::subtract_integer`, and what the functions
+  on texts and bytes compute with once their arguments are read, in `src/core/`: the digits of `hex` and `unhex`, the
+  span of `substr`, the search and the replacement, the set of `trim`, and the escapes of `unistr`.
 
 No proof says that `specs/` says what the calendar or SQLite is, which a reader has to compare.
 
