@@ -91,9 +91,11 @@ escape where the RFC demands one.
 - **A string ends at its own closing quote and not before.** By the law `string_reads_back` the grammar reads it as one
   string up to there, whatever stands behind it.
 - **It stands for what was written.** By the law `content_reads_back` its escapes give the text again, byte for byte.
-- **The limit holds.** An append makes no text longer than the limit and one byte, which SQLite finds too long only as a
-  value, or than 100 bytes where the limit is lower. It fails only where what it appends is over the limit and that byte,
-  for a string also where fewer than 5 bytes would be left. A text that failed takes nothing more.
+- **The limit holds.** An append makes no text longer than the limit and two bytes, which SQLite finds too long only as
+  a value, or than 100 bytes where the limit is lower. It fails only where the text before it, what it appends, and for
+  a string 5 bytes more are together longer than the limit and one byte. A text that failed takes nothing more.
+- **What is written is handed out.** That is the text with nothing added and nothing lost, or an error where it failed.
+  Before an element stands a comma, unless the text is empty or ends with an opening bracket.
 
 ### Not proven yet
 
@@ -101,7 +103,11 @@ escape where the RFC demands one.
   one. The claims above are those of `src/bytes.rt`, `src/element.rt`, `src/escape.rt`, `src/parse.rt`, `src/text.rt`,
   `src/token.rt`, and `src/validity.rt`, inside the package.
 - What else `src/text.rt` does: the text of an element of JSONB, plain and pretty, with its numbers, its texts, and its
-  arrays and objects, and how a window takes a row out of a text.
+  arrays and objects, and a real of SQL. `remove_first_element`, with which a window takes a row out of a text,
+  `immediate_error`, and `has_outgrown_buffer` have no contract. That `finish` and `text` end without a panic is not
+  proven either, since the errors of `sqlite_vm` that they give have none.
+- That a text fails at the very byte at which SQLite does, where it is one or two bytes over the limit. The tests have
+  cases of that edge.
 - In `src/element.rt` the number that the payload of an integer writes, which `parse_integer_payload` reads, and the
   longer header that `stretched_to` gives an element to fill a place. The two have no contract yet.
 - Which texts are JSON5, and which value one stands for. So a text could be refused that is JSON5, or read as another
@@ -199,8 +205,9 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   the tables need less than 32 kB of stack, however deep a value nests.
 - SQLite writes a text of 1001 levels where the last edit of a call made containers, and cannot read it back. Here it is
   the error `JSON nested too deep`.
-- `FunctionContext::length_limit` binds each value a function gives and what an aggregate gathers. As in SQLite a text
-  can fail some bytes before the limit, up to 100 where the package writes a number of its own.
+- `FunctionContext::length_limit` binds each value a function gives and the text an aggregate gathers. As in SQLite a
+  text can fail some bytes before the limit, up to 100 where the package writes a number of its own. The text of which
+  `jsonb_array`, `jsonb_object`, and the aggregates for JSONB make theirs has no limit, as in SQLite.
 - A `json_group_object` whose text fills the limit but for its last bracket is NULL and no error, as in SQLite.
 - That limit is also the only bound on what `json_pretty` makes of a damaged blob: SQLite writes some bytes of one again
   and again, so a hundred of them can become megabytes. Set a lower limit for blobs of an unknown origin.
