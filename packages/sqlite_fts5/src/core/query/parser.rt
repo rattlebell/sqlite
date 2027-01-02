@@ -1,32 +1,20 @@
 #![dialect(Rust)]
 
-//! The parser of the query language: `fts5parse.y` by recursive descent.
+//! From the steps of a query to the query: what `fts5_expr.c` does as the parser of SQLite reads a text.
 //!
-//! The parser of SQLite keeps the symbols it has not joined yet on a stack of a fixed size and refuses a query that
-//! needs more of them. So each function here takes `below`, how many symbols that stack holds before the part it reads,
-//! and asks for room wherever SQLite pushes one. That bounds the recursion too, since each level pushes a symbol. As
-//! there, a lexeme is read before the part in front of it is acted on, which decides what of two faults is told.
+//! The grammar tells the steps, and the `Builder` carries each one out. Both end for any text. Only between them, in
+//! `parse`, the tokenizer is asked for the tokens of a text, which is code of a program.
 
 use std::ops::ControlFlow;
 
-use rattlebell__sqlite_format::until_nul;
-
 use crate::core::declaration::{Detail, TableDefinition};
 use crate::core::position::ColumnSet;
-use crate::core::query::lexer::{take_lexeme, Lexeme, LexemeKind, Operator};
+use crate::core::query::grammar::{read_query, Script, Step};
+use crate::core::query::lexer::Operator;
 use crate::core::query::tree::Part;
 use crate::core::query::{compared_part, Phrase, PhraseTerm, Query, QueryError, QueryToken};
-use crate::core::quoting::{to_text, unquoted};
+use crate::core::quoting::unquoted;
 use crate::core::tokenizer::{Token, TokenizeReason, Tokenizer};
-
-/// How many symbols fit on the stack of SQLite: `YYSTACKDEPTH` without the entry at its bottom.
-const STACK_SIZE: usize = 99;
-
-/// The distance of a `NEAR` that names none. `FTS5_DEFAULT_NEARDIST`.
-const DEFAULT_DISTANCE: u32 = 10;
-
-/// From here on no further digit of a distance counts. `sqlite3Fts5ParseSetDistance`.
-const DISTANCE_LIMIT: u32 = 214_748_363;
 
 /// What to parse.
 pub(crate) struct ParseRequest<'a> {
@@ -39,324 +27,188 @@ pub(crate) struct ParseRequest<'a> {
     pub(crate) splits_phrases: bool,
 }
 
-/// `Fts5Parse`.
-pub(crate) struct Parser<'a> {
-    rest: &'a [u8],
-    /// The lexeme that nothing took yet.
-    next: Lexeme<'a>,
-    definition: &'a TableDefinition,
-    tokenizer: &'a mut dyn Tokenizer,
-    locale: Option<&'a [u8]>,
+/// Carries out the steps of a query in their order, so that what comes first in the text is told first: a fault of the
+/// tokenizer or of the builder before one of the grammar that stands behind it. `sqlite3Fts5ExprNew`.
+pub(crate) fn parse(
+    request: ParseRequest<'_>,
+    definition: &TableDefinition,
+    tokenizer: &mut dyn Tokenizer,
+) -> Result<Query, QueryError>
+    ensures { (query : types.core-query-Query) → result ≡ Ok query → specs.query_tree.IsSound query }
+{
+    let ParseRequest { text, locale, column, splits_phrases } = request;
+    let Script { steps, fault } = read_query(text, &definition.columns);
+    let mut builder = Builder::new(definition.detail, splits_phrases);
+    for step in steps {
+        match step {
+            Step::Text { text, is_prefix } => {
+                let mut tokens = Vec::new();
+                let mut take = |token: Token<'_>| {
+                    let text = token.indexed_text();
+                    let query_length = compared_part(text, definition.has_token_data).len();
+                    let token_of_query = QueryToken { text: text.to_vec(), query_length };
+                    tokens.push(CollectedToken { token: token_of_query, is_colocated: token.is_colocated });
+                    ControlFlow::Continue(())
+                };
+                tokenizer
+                    .tokenize(&unquoted(text), locale, TokenizeReason::Query { is_prefix }, &mut take)
+                    .map_err(QueryError::Tokenizer)?;
+                builder.add_tokens(tokens, is_prefix);
+            }
+            Step::PhraseEnd { is_first } => builder.end_phrase(is_first),
+            Step::Group { distance } => builder.end_group(distance)?,
+            Step::Filter(columns) => builder.filter(&columns)?,
+            Step::Join(operator) => builder.join(operator)?,
+        }
+    }
+    match fault {
+        Some(fault) => Err(fault),
+        None => builder.finish(column),
+    }
+}
+
+/// A token as the tokenizer gave it for a text of the query.
+struct CollectedToken {
+    token: QueryToken,
+    /// Whether it stands at the place of the token before it.
+    is_colocated: bool,
+}
+
+/// What the steps so far made of a query. `Fts5Parse`.
+struct Builder {
+    detail: Detail,
     splits_phrases: bool,
+    /// Those of the open phrase.
+    terms: Vec<PhraseTerm>,
+    /// The phrases of the open group. One without a token stands only alone.
+    group: Vec<Phrase>,
+    /// Those that nothing joined yet, the last one on top.
+    parts: Vec<Part>,
 }
 
-/// How a group of phrases begins, as far as it takes to tell one from a filter over parentheses.
-enum GroupStart<'a> {
-    /// The columns of a filter, with the colon behind them.
-    Filter(ColumnSet),
-    /// The first text of the group.
-    Text(Lexeme<'a>),
-    /// A `^`, which nothing took yet.
-    Caret,
-}
-
-impl<'a> Parser<'a> {
-    /// `sqlite3Fts5ExprNew`.
-    pub(crate) fn parse(
-        request: ParseRequest<'a>,
-        definition: &'a TableDefinition,
-        tokenizer: &'a mut dyn Tokenizer,
-    ) -> Result<Query, QueryError>
-        ensures { (query : types.core-query-Query) → result ≡ Ok query → specs.query_tree.IsSound query }
+impl Builder {
+    #[total]
+    fn new(detail: Detail, splits_phrases: bool) -> Builder
+        ensures { result.parts ≡ [] }
     {
-        let ParseRequest { text, locale, column, splits_phrases } = request;
-        let mut rest = until_nul(text);
-        let next = take_lexeme(&mut rest)?;
-        let mut parser = Parser { rest, next, definition, tokenizer, locale, splits_phrases };
-        let mut root = parser.expression(0, None)?;
-        if parser.next.kind != LexemeKind::End {
-            return Err(parser.next.syntax_error());
-        }
-        if let Some(column) = column {
-            parser.filter(&mut root, &ColumnSet::new([column]))?;
-        }
-        Ok(root.into_query())
+        Builder { detail, splits_phrases, terms: Vec::new(), group: Vec::new(), parts: Vec::new() }
     }
 
-    /// Fails where one more symbol does not fit on the stack.
-    fn check_room(&self, below: usize) -> Result<(), QueryError> {
-        if below < STACK_SIZE { Ok(()) } else { Err(QueryError::ParserStackOverflow) }
-    }
-
-    /// Takes the next lexeme.
-    fn shift(&mut self, below: usize) -> Result<Lexeme<'a>, QueryError> {
-        self.check_room(below)?;
-        let next = take_lexeme(&mut self.rest)?;
-        Ok(std::mem::replace(&mut self.next, next))
-    }
-
-    /// Takes the next lexeme, which has to be a `kind`.
-    fn expect(&mut self, kind: LexemeKind, below: usize) -> Result<Lexeme<'a>, QueryError> {
-        if self.next.kind != kind {
-            return Err(self.next.syntax_error());
-        }
-        self.shift(below)
-    }
-
-    /// `expr`: parts with operators that bind more than `outer`, each to its left.
-    fn expression(&mut self, below: usize, outer: Option<Operator>) -> Result<Part, QueryError> {
-        let mut left = self.operand(below)?;
-        while let LexemeKind::Operator(operator) = self.next.kind {
-            if Some(operator) <= outer {
-                break;
-            }
-            self.shift(below + 1)?;
-            let right = self.expression(below + 2, Some(operator))?;
-            left = left.joined(operator, right)?;
-        }
-        Ok(left)
-    }
-
-    /// An `expr` without an operator: one in parentheses, with a filter or without, or an `exprlist`, groups that stand
-    /// side by side.
-    fn operand(&mut self, below: usize) -> Result<Part, QueryError> {
-        if self.next.kind == LexemeKind::OpenParenthesis {
-            return self.parenthesized(below);
-        }
-        let mut list = match self.group_start(below)? {
-            GroupStart::Filter(columns) if self.next.kind == LexemeKind::OpenParenthesis => {
-                let mut part = self.parenthesized(below + 2)?;
-                self.filter(&mut part, &columns)?;
-                return Ok(part);
-            }
-            start => self.group(start, below)?,
-        };
-        while matches!(
-            self.next.kind,
-            LexemeKind::Text | LexemeKind::Caret | LexemeKind::Minus | LexemeKind::OpenBrace
-        ) {
-            let start = self.group_start(below + 1)?;
-            list = list.beside(self.group(start, below + 1)?)?;
-        }
-        Ok(list)
-    }
-
-    fn parenthesized(&mut self, below: usize) -> Result<Part, QueryError> {
-        self.expect(LexemeKind::OpenParenthesis, below)?;
-        let part = self.expression(below + 1, None)?;
-        self.expect(LexemeKind::CloseParenthesis, below + 2)?;
-        Ok(part)
-    }
-
-    /// The filter in front of a group, or else its first text. `colset`.
-    fn group_start(&mut self, below: usize) -> Result<GroupStart<'a>, QueryError> {
-        let columns = match self.next.kind {
-            LexemeKind::Caret => return Ok(GroupStart::Caret),
-            LexemeKind::Text => {
-                let text = self.shift(below)?;
-                if self.next.kind != LexemeKind::Colon {
-                    return Ok(GroupStart::Text(text));
-                }
-                ColumnSet::new([self.column(text)?])
-            }
-            LexemeKind::Minus => {
-                self.shift(below)?;
-                let columns = if self.next.kind == LexemeKind::OpenBrace {
-                    self.braced_columns(below + 1)?
-                } else {
-                    ColumnSet::new([self.named_column(below + 1)?])
-                };
-                columns.inverted(self.definition.columns.len() as u32)
-            }
-            _ => self.braced_columns(below)?,
-        };
-        self.expect(LexemeKind::Colon, below + 1)?;
-        Ok(GroupStart::Filter(columns))
-    }
-
-    /// `{a b}`.
-    fn braced_columns(&mut self, below: usize) -> Result<ColumnSet, QueryError> {
-        self.expect(LexemeKind::OpenBrace, below)?;
-        let mut columns = vec![self.named_column(below + 1)?];
-        while self.next.kind == LexemeKind::Text {
-            columns.push(self.named_column(below + 2)?);
-        }
-        self.expect(LexemeKind::CloseBrace, below + 2)?;
-        Ok(ColumnSet::new(columns))
-    }
-
-    fn named_column(&mut self, below: usize) -> Result<u32, QueryError> {
-        let name = self.expect(LexemeKind::Text, below)?;
-        self.column(name)
-    }
-
-    /// The first column of a name, where the case of A to Z does not matter. `sqlite3Fts5ParseColset`.
-    fn column(&self, name: Lexeme<'_>) -> Result<u32, QueryError> {
-        let name = unquoted(name.text);
-        let mut columns = self.definition.columns.iter();
-        match columns.position(|column| column.name.as_bytes().eq_ignore_ascii_case(&name)) {
-            Some(number) => Ok(number as u32),
-            None => Err(QueryError::NoSuchColumn(to_text(&name))),
-        }
-    }
-
-    /// The rest of a group. `cnearset`.
-    fn group(&mut self, start: GroupStart<'a>, below: usize) -> Result<Part, QueryError> {
-        match start {
-            GroupStart::Text(text) => self.near_group(text, below),
-            GroupStart::Caret => self.first_phrase(below),
-            GroupStart::Filter(columns) => {
-                let mut part = if self.next.kind == LexemeKind::Caret {
-                    self.first_phrase(below + 2)?
-                } else {
-                    let text = self.expect(LexemeKind::Text, below + 2)?;
-                    self.near_group(text, below + 2)?
-                };
-                self.filter(&mut part, &columns)?;
-                Ok(part)
+    /// Adds the tokens of a text to the open phrase. Its last term is a prefix or none from then on, also where the
+    /// text gave no token. `sqlite3Fts5ParseTerm`, `fts5ParseTokenize`.
+    #[total]
+    fn add_tokens(&mut self, tokens: Vec<CollectedToken>, is_prefix: bool)
+        ensures { self.new.parts ≡ self.old.parts }
+    {
+        for CollectedToken { token, is_colocated } in tokens {
+            match self.terms.last_mut() {
+                Some(term) if is_colocated => term.synonyms.insert(0, token),
+                _ => self.terms.push(PhraseTerm::of(token)),
             }
         }
-    }
-
-    /// A phrase behind `^`, whose first token has to be that of the column. `sqlite3Fts5ParseSetCaret`.
-    fn first_phrase(&mut self, below: usize) -> Result<Part, QueryError> {
-        self.expect(LexemeKind::Caret, below)?;
-        let text = self.expect(LexemeKind::Text, below + 1)?;
-        let mut phrase = self.phrase(text, below + 1)?;
-        if let Some(term) = phrase.terms.first_mut() {
-            term.is_first = true;
-        }
-        self.near_part(vec![phrase], 0)
-    }
-
-    /// The phrase that `text` begins, or `NEAR(…)`. `nearset`.
-    fn near_group(&mut self, text: Lexeme<'a>, below: usize) -> Result<Part, QueryError> {
-        if self.next.kind != LexemeKind::OpenParenthesis {
-            let phrase = self.phrase(text, below)?;
-            return self.near_part(vec![phrase], 0);
-        }
-        self.shift(below + 1)?;
-        let first_text = self.expect(LexemeKind::Text, below + 2)?;
-        let mut phrases = Vec::new();
-        let mut last = self.phrase(first_text, below + 2)?;
-        while self.next.kind == LexemeKind::Text {
-            let next_text = self.shift(below + 3)?;
-            let phrase = self.phrase(next_text, below + 3)?;
-            // One without a token counts for nothing beside another. `sqlite3Fts5ParseNearset`.
-            if last.terms.is_empty() {
-                last = phrase;
-            } else if !phrase.terms.is_empty() {
-                phrases.push(std::mem::replace(&mut last, phrase));
-            }
-        }
-        phrases.push(last);
-        let distance = if self.next.kind == LexemeKind::Comma {
-            self.shift(below + 3)?;
-            Some(self.expect(LexemeKind::Text, below + 4)?)
-        } else {
-            self.check_room(below + 3)?;
-            None
-        };
-        self.expect(LexemeKind::CloseParenthesis, below + 4)?;
-        if text.text != b"NEAR" {
-            return Err(text.syntax_error());
-        }
-        self.near_part(phrases, distance.map_or(Ok(DEFAULT_DISTANCE), read_distance)?)
-    }
-
-    /// The part for phrases near each other, where the index knows enough to find them. `sqlite3Fts5ParseNode`.
-    fn near_part(&self, phrases: Vec<Phrase>, distance: u32) -> Result<Part, QueryError> {
-        let first = phrases.first().map_or(&[][..], |phrase| &phrase.terms);
-        if self.splits_phrases && first.len() > 1 {
-            return split_phrases(phrases);
-        }
-        if self.definition.detail != Detail::Full {
-            if phrases.len() > 1 {
-                return Err(QueryError::NearUnsupported);
-            }
-            if first.len() > 1 || first.first().is_some_and(|term| term.is_first) {
-                return Err(QueryError::PhraseUnsupported);
-            }
-        }
-        Ok(Part::near(phrases, distance))
-    }
-
-    /// The texts that `+` joins, the first of which is taken already. `phrase`.
-    fn phrase(&mut self, text: Lexeme<'a>, below: usize) -> Result<Phrase, QueryError> {
-        let mut phrase = Phrase::default();
-        let is_prefix = self.star(below + 1)?;
-        self.add_terms(&mut phrase, text, is_prefix)?;
-        while self.next.kind == LexemeKind::Plus {
-            self.shift(below + 1)?;
-            let text = self.expect(LexemeKind::Text, below + 2)?;
-            let is_prefix = self.star(below + 3)?;
-            self.add_terms(&mut phrase, text, is_prefix)?;
-        }
-        Ok(phrase)
-    }
-
-    /// Whether a `*` stands next. SQLite pushes a symbol also for none. `star_opt`.
-    fn star(&mut self, below: usize) -> Result<bool, QueryError> {
-        if self.next.kind == LexemeKind::Star {
-            self.shift(below)?;
-            return Ok(true);
-        }
-        self.check_room(below)?;
-        Ok(false)
-    }
-
-    /// Adds the tokens of a text to a phrase. The last term of the phrase is a prefix or none from then on, also where
-    /// the text gave no token. `sqlite3Fts5ParseTerm`, `fts5ParseTokenize`.
-    fn add_terms(&mut self, phrase: &mut Phrase, text: Lexeme<'_>, is_prefix: bool) -> Result<(), QueryError> {
-        let has_token_data = self.definition.has_token_data;
-        let terms = &mut phrase.terms;
-        let mut take = |token: Token<'_>| {
-            let text = token.indexed_text();
-            let query_length = compared_part(text, has_token_data).len();
-            let token_of_query = QueryToken { text: text.to_vec(), query_length };
-            match terms.last_mut() {
-                Some(term) if token.is_colocated => term.synonyms.insert(0, token_of_query),
-                _ => terms.push(PhraseTerm::of(token_of_query)),
-            }
-            ControlFlow::Continue(())
-        };
-        self.tokenizer
-            .tokenize(&unquoted(text.text), self.locale, TokenizeReason::Query { is_prefix }, &mut take)
-            .map_err(QueryError::Tokenizer)?;
-        if let Some(term) = phrase.terms.last_mut() {
+        if let Some(term) = self.terms.last_mut() {
             term.is_prefix = is_prefix;
         }
+    }
+
+    /// Takes the open phrase into the group. With `is_first` its first token has to be that of the column. A phrase
+    /// without a token counts for nothing beside another. `sqlite3Fts5ParseSetCaret`, `sqlite3Fts5ParseNearset`.
+    #[total]
+    fn end_phrase(&mut self, is_first: bool)
+        ensures { self.new.parts ≡ self.old.parts }
+    {
+        let mut terms = std::mem::take(&mut self.terms);
+        if is_first {
+            if let Some(term) = terms.first_mut() {
+                term.is_first = true;
+            }
+        }
+        if let Some(last) = self.group.last() {
+            if terms.is_empty() {
+                return;
+            }
+            if last.terms.is_empty() {
+                self.group.clear();
+            }
+        }
+        self.group.push(Phrase { terms, columns: None });
+    }
+
+    /// Makes a part of the group, where the index knows enough to find its phrases. `sqlite3Fts5ParseNode`.
+    #[total]
+    fn end_group(&mut self, distance: u32) -> Result<(), QueryError>
+        ensures { result ≡ Ok tt → length self.new.parts ≡ length self.old.parts + 1 }
+    {
+        let phrases = std::mem::take(&mut self.group);
+        let first = phrases.first().map_or(&[][..], |phrase| &phrase.terms);
+        let part = if self.splits_phrases && first.len() > 1 {
+            split_phrases(phrases)?
+        } else {
+            if !matches!(self.detail, Detail::Full) {
+                if phrases.len() > 1 {
+                    return Err(QueryError::NearUnsupported);
+                }
+                if first.len() > 1 || first.first().is_some_and(|term| term.is_first) {
+                    return Err(QueryError::PhraseUnsupported);
+                }
+            }
+            Part::near(phrases, distance)
+        };
+        self.parts.push(part);
         Ok(())
     }
 
-    /// Filters a part, where the index knows the columns. `sqlite3Fts5ParseSetColset`.
-    fn filter(&self, part: &mut Part, columns: &ColumnSet) -> Result<(), QueryError> {
-        if self.definition.detail == Detail::None {
+    /// Filters the last part, where the index knows the columns. `sqlite3Fts5ParseSetColset`.
+    #[total]
+    fn filter(&mut self, columns: &ColumnSet) -> Result<(), QueryError>
+        requires { 1 ≤ length self.old.parts }
+        ensures { result ≡ Ok tt → length self.new.parts ≡ length self.old.parts }
+    {
+        if matches!(self.detail, Detail::None) {
             return Err(QueryError::ColumnsUnsupported);
         }
-        part.filter(columns);
+        self.parts.last_mut().unwrap().filter(columns);
         Ok(())
+    }
+
+    /// Joins the last two parts under `operator`, or side by side without one.
+    #[total]
+    fn join(&mut self, operator: Option<Operator>) -> Result<(), QueryError>
+        requires { 2 ≤ length self.old.parts }
+        ensures { result ≡ Ok tt → length self.new.parts ≡ length self.old.parts - 1 }
+    {
+        let right = self.parts.pop().unwrap();
+        let left = self.parts.pop().unwrap();
+        self.parts.push(match operator {
+            Some(operator) => left.joined(operator, right)?,
+            None => left.beside(right)?,
+        });
+        Ok(())
+    }
+
+    /// The query that the last part is, in `column` alone where there is one.
+    #[total]
+    fn finish(mut self, column: Option<u32>) -> Result<Query, QueryError>
+        requires { length self.parts ≡ 1 }
+        ensures { (query : types.core-query-Query) → result ≡ Ok query → specs.query_tree.IsSound query }
+    {
+        if let Some(column) = column {
+            self.filter(&ColumnSet::new(&[column]))?;
+        }
+        Ok(self.parts.pop().unwrap().into_query())
     }
 }
 
 /// Each token as a phrase of its own, without its synonyms. Only the text of a pattern comes here, which has no `NEAR`,
 /// so there is one phrase and no distance to keep. `fts5ParsePhraseToAnd`.
+#[total]
 fn split_phrases(phrases: Vec<Phrase>) -> Result<Part, QueryError> {
-    let terms = phrases.into_iter().flat_map(|phrase| phrase.terms);
-    let phrases = terms.map(|term| Phrase { terms: vec![PhraseTerm::of(term.token)], columns: None });
-    phrases.map(|phrase| Part::near(vec![phrase], 0)).try_fold(Part::near(Vec::new(), 0), Part::beside)
-}
-
-/// `sqlite3Fts5ParseSetDistance`.
-fn read_distance(text: Lexeme<'_>) -> Result<u32, QueryError> {
-    let mut distance = 0;
-    for byte in text.text {
-        if !byte.is_ascii_digit() {
-            return Err(QueryError::ExpectedInteger(to_text(text.text)));
-        }
-        if distance < DISTANCE_LIMIT {
-            distance = distance * 10 + u32::from(byte - b'0');
+    let mut all = Part::near(Vec::new(), 0);
+    for phrase in phrases {
+        for term in phrase.terms {
+            let alone = Phrase { terms: vec![PhraseTerm::of(term.token)], columns: None };
+            all = all.beside(Part::near(vec![alone], 0))?;
         }
     }
-    Ok(distance)
+    Ok(all)
 }

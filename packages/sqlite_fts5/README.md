@@ -33,7 +33,7 @@ Of a position list and of a set of columns (`core/position.rt`):
 - Places in ascending order, of which each column and each offset plus 2 is below 2^31, read back as they were. Equal
   ones count as ascending.
 - A set has exactly the columns that it is given, its complement exactly the others below a bound, and what two sets
-  share is exactly what both have.
+  share is exactly what both have. Each is made without a panic.
 
 Of the record of the structure (`core/index/structure.rt`, `core/store.rt`), for any bytes that a file holds:
 
@@ -137,6 +137,15 @@ Of the tree of a query (`core/query/tree.rt`, `core/query.rt`):
 - A filter of columns takes exactly the groups out whose phrases had columns and share none with it. Of each phrase with
   a token it leaves the columns that both have, or its own where the phrase had none.
 
+Of the grammar of a query (`core/query/grammar.rt`, `core/query/parser.rt`), for any bytes:
+
+- It ends without a panic, however deeply a text is nested. Each level takes room on a stack of 99 symbols, as in
+  SQLite, and a query that needs more is refused. Each round of a loop takes a lexeme.
+- It gives the steps that build the query, and each one finds the parts that it joins. Where there is no fault, it came
+  to the end of the text, and one part is left, the query. What a step does ends without a panic too.
+- Between the steps the tokenizer is asked for the tokens of each text. It can be code of a program, so whether the
+  whole reader ends rests on it.
+
 Of the places of a phrase (`core/evaluation/places.rt`), for any bytes as the lists of its tokens:
 
 - Each place that the search finds begins the phrase: every token stands in the same column at its distance from it, in
@@ -154,8 +163,7 @@ Of a text with its locale (`locale.rt`):
 
 Not proven, only tested:
 
-- That `<` on places answers as their order does, and that a set of columns is made without a panic, since that runs the
-  iterator of the caller.
+- That `<` on places answers as their order does.
 - That the numbers of the record fit into memory: a segment is kept only once it was read, and never more than the
   record said, which is at most 2,000.
 - That no two segments have the same id, which a structure that is read does not promise: a change of the index looks
@@ -169,8 +177,7 @@ Not proven, only tested:
   spreads terms and rows over leaves, and which slot of the tombstones a deleted row gets.
 - Which rows and places the merge of doclists with position lists gives, and that equal ones come in the order of
   SQLite.
-- That the reader of a query comes to the end of any text without a panic, and which tree it gives: its recursion calls
-  the tokenizer, which a program can bring.
+- Which tree the reader of a query gives for a text, and that it tells the first fault in the words of SQLite.
 - Which rows a query finds. That the search for `NEAR` ends without a panic, and which places of its phrases it leaves.
   The tokenizers, the auxiliary functions, and everything that reads or writes a table.
 
